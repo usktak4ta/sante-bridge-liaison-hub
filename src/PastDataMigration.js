@@ -208,7 +208,7 @@ function transformPastSheetRow(row, facilityMasterList) {
   // row[6]: 受入・送出形態（外来 / 入院 / 検査）
   const visitType = normalizeVisitTypeValue(row[6]);
 
-  // row[7], row[8]: 当院診療科・医師（現役11名・9診療科正規化）
+  // row[7], row[8]: 当院診療科・医師（現役11名・7診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 
