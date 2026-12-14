@@ -214,9 +214,7 @@ const SANTE_CONFIG = Object.freeze({
     ],
     OUR_DEPT_OPTIONS: [
       '脳神経内科外科',
-      '内科（一般）',
-      '循環器内科',
-      '消化器内科',
+      '内科',
       '血管外科',
       '整形外科',
       'リハビリテーション科',
@@ -1656,7 +1654,7 @@ function normalizeReferralDeptOption(rawDept) {
 }
 
 /**
- * 当院担当診療科および担当医師名を正規化する（現役医師11名・7診療科対応）
+ * 当院担当診療科および担当医師名を正規化する（現役医師11名・5診療科対応）
  * 退職医（野田明生・佐藤恭一）や選択肢外の医師・診療科はドロップダウン値から除外し、
  * 備考欄への退避テキスト（extraNote）として返すことで GAIA_FO01 エラーを防止する
  *
@@ -1701,11 +1699,10 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
   if (['溝上泰一朗', '尤郁偉', '劉軒', '上床武史', '田中淳'].includes(doc)) dept = '脳神経内科外科';
   else if (['奈田慎一'].includes(doc)) dept = '血管外科';
   else if (['吉原智仁', '泉政寛', '佐々木威治'].includes(doc)) dept = '整形外科';
-  else if (['大江健介'].includes(doc)) dept = dept.includes('循環器') ? '循環器内科' : '内科（一般）';
-  else if (['村山賢一郎'].includes(doc)) dept = dept.includes('消化器') ? '消化器内科' : '内科（一般）';
+  else if (['大江健介', '村山賢一郎'].includes(doc)) dept = '内科';
   // 退職医（野田明生・佐藤恭一）は診療科だけ補完し、医師名は後段で備考へ退避
   else if (doc === '野田明生') dept = '整形外科';
-  else if (doc === '佐藤恭一') dept = dept.includes('循環器') ? '循環器内科' : '内科（一般）';
+  else if (doc === '佐藤恭一') dept = '内科';
   else {
     if (dept.includes('血管外科') || dept.includes('血外')) dept = '血管外科';
     else if (
@@ -1720,10 +1717,15 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
       dept = '脳神経内科外科';
     }
     else if (dept.includes('整形') || String(inquiryCol || '').includes('整形')) dept = '整形外科';
-    else if (dept.includes('循環器')) dept = '循環器内科';
-    else if (dept.includes('消化器') || (dept === '外科' && String(remarksCol || '').includes('胃カメラ'))) dept = '消化器内科';
     else if (dept.includes('リハ')) dept = 'リハビリテーション科';
-    else if (dept.includes('内科') || dept === '外科') dept = '内科（一般）';
+    else if (
+      dept.includes('内科') ||
+      dept.includes('循環器') ||
+      dept.includes('消化器') ||
+      dept === '外科'
+    ) {
+      dept = '内科';
+    }
   }
   const validDepts = SANTE_CONFIG.KINTONE.OUR_DEPT_OPTIONS;
   const validDoctors = SANTE_CONFIG.KINTONE.OUR_DOCTOR_OPTIONS;
@@ -2990,7 +2992,7 @@ function transformPastSheetRow(row, facilityMasterList) {
   // row[6]: 受入・送出形態（外来 / 入院 / 検査）
   const visitType = normalizeVisitTypeValue(row[6]);
 
-  // row[7], row[8]: 当院診療科・医師（現役11名・7診療科正規化）
+  // row[7], row[8]: 当院診療科・医師（現役11名・5診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 

@@ -1343,14 +1343,14 @@ function recordPass(category, description) {
   assert.strictEqual(nodaRes.doctor, '');
   assert.strictEqual(nodaRes.extraNote, '旧/他担当医:野田明生');
 
-  // 退職医2: 佐藤恭一 → 文脈により「内科（一般）」または「循環器内科」、医師空、extraNote に「旧/他担当医:佐藤恭一」
+  // 退職医2: 佐藤恭一 → 循環器記載あり・なしにかかわらず「内科」、医師空、extraNote に「旧/他担当医:佐藤恭一」
   const satoGeneralRes = sandbox.normalizeOurDeptAndDoctor('内科', '佐藤恭一', '', '');
-  assert.strictEqual(satoGeneralRes.dept, '内科（一般）');
+  assert.strictEqual(satoGeneralRes.dept, '内科');
   assert.strictEqual(satoGeneralRes.doctor, '');
   assert.strictEqual(satoGeneralRes.extraNote, '旧/他担当医:佐藤恭一');
 
   const satoCardioRes = sandbox.normalizeOurDeptAndDoctor('循環器内科', '佐藤恭一', '', '');
-  assert.strictEqual(satoCardioRes.dept, '循環器内科');
+  assert.strictEqual(satoCardioRes.dept, '内科');
   assert.strictEqual(satoCardioRes.doctor, '');
   assert.strictEqual(satoCardioRes.extraNote, '旧/他担当医:佐藤恭一');
 
@@ -1386,19 +1386,17 @@ function recordPass(category, description) {
     'normalizeOurDeptAndDoctor で現役11名が通過し、野田明生・佐藤恭一等の退職医は診療科のみ補完して医師フィールド省略＋備考退避されること'
   );
 
-  // 5-1b. 当院担当診療科の「脳神経内科外科」7択統一 ＆ 担当医略称正規化補強
+  // 5-1b. 当院担当診療科の現行5択統一（「脳神経内科外科」「内科」統一）＆ 担当医略称正規化補強
   assert.deepStrictEqual(
     Array.from(santeConfig.KINTONE.OUR_DEPT_OPTIONS),
     [
       '脳神経内科外科',
-      '内科（一般）',
-      '循環器内科',
-      '消化器内科',
+      '内科',
       '血管外科',
       '整形外科',
       'リハビリテーション科',
     ],
-    'OUR_DEPT_OPTIONS が「脳神経内科外科」統一後の7択と完全一致すること'
+    'OUR_DEPT_OPTIONS が「脳神経内科外科」「内科」統一後の現行5択と完全一致すること'
   );
   assert.deepStrictEqual(
     Array.from(santeConfig.KINTONE.REFERRAL_DEPT_OPTIONS),
@@ -1425,29 +1423,44 @@ function recordPass(category, description) {
     });
   });
 
+  // 大江健介（循環器記載あり・なし）・村山賢一郎（消化器・胃カメラ記載あり・なし）がいずれも「内科」に統一されること
+  [
+    { rawDept: '', rawDoc: '大江健介', remarks: '' },
+    { rawDept: '循環器内科', rawDoc: '大江健介', remarks: '' },
+    { rawDept: '内科（一般）', rawDoc: '大江健介', remarks: '' },
+    { rawDept: '', rawDoc: '村山賢一郎', remarks: '' },
+    { rawDept: '消化器内科', rawDoc: '村山賢一郎', remarks: '' },
+    { rawDept: '外科', rawDoc: '村山賢一郎', remarks: '胃カメラ希望' },
+  ].forEach(({ rawDept, rawDoc, remarks }) => {
+    const res = sandbox.normalizeOurDeptAndDoctor(rawDept, rawDoc, '', remarks);
+    assert.strictEqual(res.dept, '内科', `${rawDoc}（科:${rawDept || '空'} / 備考:${remarks || '空'}）が「内科」になること`);
+    assert.strictEqual(res.doctor, rawDoc);
+    assert.strictEqual(res.extraNote, '');
+  });
+
   // 現役11名の姓のみ・略称表記（および既存誤字補正）が正式氏名と診療科へ正規化されること
   const aliasCases = [
-    { rawDept: '', rawDoc: '村山', expectedDoc: '村山賢一郎', expectedDept: '内科（一般）' },
-    { rawDept: '消化器内科', rawDoc: '村山', expectedDoc: '村山賢一郎', expectedDept: '消化器内科' },
-    { rawDept: '', rawDoc: '上床Dr', expectedDoc: '上床武史', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '田中Dr', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '田中Dr.', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '田中準', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '溝上先生', expectedDoc: '溝上泰一朗', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '尤医師', expectedDoc: '尤郁偉', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '劉 Ｄｒ', expectedDoc: '劉軒', expectedDept: '脳神経内科外科' },
-    { rawDept: '', rawDoc: '奈田', expectedDoc: '奈田慎一', expectedDept: '血管外科' },
-    { rawDept: '', rawDoc: '吉原Dr', expectedDoc: '吉原智仁', expectedDept: '整形外科' },
-    { rawDept: '', rawDoc: '泉', expectedDoc: '泉政寛', expectedDept: '整形外科' },
-    { rawDept: '', rawDoc: '佐々木', expectedDoc: '佐々木威治', expectedDept: '整形外科' },
-    { rawDept: '', rawDoc: '佐々木威浩', expectedDoc: '佐々木威治', expectedDept: '整形外科' },
-    { rawDept: '', rawDoc: '大江', expectedDoc: '大江健介', expectedDept: '内科（一般）' },
-    { rawDept: '循環器内科', rawDoc: '大江Dr', expectedDoc: '大江健介', expectedDept: '循環器内科' },
-    { rawDept: '', rawDoc: '大江陽介', expectedDoc: '大江健介', expectedDept: '内科（一般）' },
-    { rawDept: '', rawDoc: '大江健一', expectedDoc: '大江健介', expectedDept: '内科（一般）' },
+    { rawDept: '', rawDoc: '村山', remarks: '', expectedDoc: '村山賢一郎', expectedDept: '内科' },
+    { rawDept: '消化器内科', rawDoc: '村山', remarks: '胃カメラ', expectedDoc: '村山賢一郎', expectedDept: '内科' },
+    { rawDept: '', rawDoc: '上床Dr', remarks: '', expectedDoc: '上床武史', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '田中Dr', remarks: '', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '田中Dr.', remarks: '', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '田中準', remarks: '', expectedDoc: '田中淳', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '溝上先生', remarks: '', expectedDoc: '溝上泰一朗', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '尤医師', remarks: '', expectedDoc: '尤郁偉', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '劉 Ｄｒ', remarks: '', expectedDoc: '劉軒', expectedDept: '脳神経内科外科' },
+    { rawDept: '', rawDoc: '奈田', remarks: '', expectedDoc: '奈田慎一', expectedDept: '血管外科' },
+    { rawDept: '', rawDoc: '吉原Dr', remarks: '', expectedDoc: '吉原智仁', expectedDept: '整形外科' },
+    { rawDept: '', rawDoc: '泉', remarks: '', expectedDoc: '泉政寛', expectedDept: '整形外科' },
+    { rawDept: '', rawDoc: '佐々木', remarks: '', expectedDoc: '佐々木威治', expectedDept: '整形外科' },
+    { rawDept: '', rawDoc: '佐々木威浩', remarks: '', expectedDoc: '佐々木威治', expectedDept: '整形外科' },
+    { rawDept: '', rawDoc: '大江', remarks: '', expectedDoc: '大江健介', expectedDept: '内科' },
+    { rawDept: '循環器内科', rawDoc: '大江Dr', remarks: '', expectedDoc: '大江健介', expectedDept: '内科' },
+    { rawDept: '', rawDoc: '大江陽介', remarks: '', expectedDoc: '大江健介', expectedDept: '内科' },
+    { rawDept: '', rawDoc: '大江健一', remarks: '', expectedDoc: '大江健介', expectedDept: '内科' },
   ];
-  aliasCases.forEach(({ rawDept, rawDoc, expectedDoc, expectedDept }) => {
-    const res = sandbox.normalizeOurDeptAndDoctor(rawDept, rawDoc, '', '');
+  aliasCases.forEach(({ rawDept, rawDoc, remarks, expectedDoc, expectedDept }) => {
+    const res = sandbox.normalizeOurDeptAndDoctor(rawDept, rawDoc, '', remarks);
     assert.strictEqual(res.doctor, expectedDoc, `略称「${rawDoc}」が「${expectedDoc}」へ正規化されること`);
     assert.strictEqual(res.dept, expectedDept, `略称「${rawDoc}」の診療科が「${expectedDept}」になること`);
     assert.strictEqual(res.extraNote, '', `略称「${rawDoc}」で extraNote が空であること`);
@@ -1456,10 +1469,10 @@ function recordPass(category, description) {
   // 同姓の架空別人名（例: 溝上太郎）は誤って現役医師へ補正されず備考退避されること
   const otherMizogami = sandbox.normalizeOurDeptAndDoctor('内科', '溝上太郎', '', '');
   assert.strictEqual(otherMizogami.doctor, '');
-  assert.strictEqual(otherMizogami.dept, '内科（一般）');
+  assert.strictEqual(otherMizogami.dept, '内科');
   assert.strictEqual(otherMizogami.extraNote, '旧/他担当医:溝上太郎');
 
-  // 医師名空欄で旧3科・略称が「脳神経内科外科」へ統一され、「血管外科」「血外」は「血管外科」のまま維持されること
+  // 医師名空欄で旧脳神経3科・略称が「脳神経内科外科」へ、旧内科3科・循環器・消化器・外科が「内科」へ統一され、「血管外科」「血外」は「血管外科」のまま維持されること
   ['脳神経内科外科', '脳神経外科', '脳神経内科', '脳血管内科', '脳外', '脳内', '血管内科'].forEach(
     (rawNeuroDept) => {
       const res = sandbox.normalizeOurDeptAndDoctor(rawNeuroDept, '', '', '');
@@ -1472,26 +1485,35 @@ function recordPass(category, description) {
       assert.strictEqual(res.extraNote, '');
     }
   );
+  ['内科', '内科（一般）', '循環器内科', '消化器内科', '循環器', '消化器', '外科'].forEach(
+    (rawInternalDept) => {
+      const res = sandbox.normalizeOurDeptAndDoctor(rawInternalDept, '', '', '胃カメラ');
+      assert.strictEqual(
+        res.dept,
+        '内科',
+        `医師空欄の「${rawInternalDept}」が「内科」に統一されること`
+      );
+      assert.strictEqual(res.doctor, '');
+      assert.strictEqual(res.extraNote, '');
+    }
+  );
   ['血管外科', '血外'].forEach((vascDept) => {
     const res = sandbox.normalizeOurDeptAndDoctor(vascDept, '', '', '');
     assert.strictEqual(
       res.dept,
       '血管外科',
-      `医師空欄の「${vascDept}」が脳神経内科外科に誤吸収されず「血管外科」のまま維持されること`
+      `医師空欄の「${vascDept}」が脳神経内科外科や内科に誤吸収されず「血管外科」のまま維持されること`
     );
     assert.strictEqual(res.doctor, '');
     assert.strictEqual(res.extraNote, '');
   });
   assert.strictEqual(sandbox.normalizeOurDeptAndDoctor('整形外科', '', '', '').dept, '整形外科');
-  assert.strictEqual(sandbox.normalizeOurDeptAndDoctor('循環器内科', '', '', '').dept, '循環器内科');
-  assert.strictEqual(sandbox.normalizeOurDeptAndDoctor('消化器内科', '', '', '').dept, '消化器内科');
   assert.strictEqual(
     sandbox.normalizeOurDeptAndDoctor('リハビリテーション科', '', '', '').dept,
     'リハビリテーション科'
   );
-  assert.strictEqual(sandbox.normalizeOurDeptAndDoctor('内科', '', '', '').dept, '内科（一般）');
 
-  // buildKintonePostRecordPayload / transformPastSheetRow でも略称・旧3科が統一正規化されること
+  // buildKintonePostRecordPayload / transformPastSheetRow でも略称・旧科名が現行5択へ統一正規化されること
   const aliasPayload = sandbox.buildKintonePostRecordPayload({
     visitDate: '2026-10-31',
     patientId: '12345',
@@ -1535,8 +1557,8 @@ function recordPass(category, description) {
   assert.strictEqual(pastNeuroRow.rowArray[12], '田中淳');
 
   recordPass(
-    '脳神経内科外科3科統一・担当医略称正規化',
-    'OUR_DEPT_OPTIONSが7択になり、脳神経系5名・旧3科表記が「脳神経内科外科」へ統一され、現役11名の略称（村山・上床Dr・田中Dr等）補正・血管外科維持・退職医退避が正常動作すること'
+    '当院担当診療科5択統一・担当医略称正規化',
+    'OUR_DEPT_OPTIONSが現行5択になり、脳神経系5名・旧脳神経3科が「脳神経内科外科」、内科系（大江・村山・佐藤恭一および旧内科3科）が「内科」へ統一され、現役11名の略称補正・血管外科維持・退職医退避が正常動作すること'
   );
 
   // 5-2. タスク2: 前方紹介時の「返書不要（医師判断）」初期自動判定
@@ -1709,7 +1731,7 @@ function recordPass(category, description) {
       '高橋 次郎',
       '検査',         // EXAM
       '循環器内科',
-      '佐藤恭一',     // 退職医 -> 循環器内科 + 備考退避
+      '佐藤恭一',     // 退職医 -> 内科 + 備考退避
       '',
       '未',
       '',
@@ -1750,6 +1772,8 @@ function recordPass(category, description) {
   assert.strictEqual(postedRecords[0]['当院担当診療科'].value, '整形外科');
   assert.strictEqual(postedRecords[0]['担当医師'], undefined, '退職医は担当医師フィールドが省略されること');
   assert.strictEqual(postedRecords[1]['更新用キー'], undefined, '部分一致のみの施設は更新用キーが省略されること');
+  assert.strictEqual(postedRecords[1]['当院担当診療科'].value, '内科', '循環器内科＋佐藤恭一（退職医）の過去データも「内科」へ統一されること');
+  assert.strictEqual(postedRecords[1]['担当医師'], undefined, '退職医（佐藤恭一）は担当医師フィールドが省略されること');
   assert.strictEqual(postedRecords[1]['返書日'], undefined, '空の返書日はPOSTペイロードから省略されること');
 
   recordPass(
@@ -2225,7 +2249,7 @@ function recordPass(category, description) {
     '内科',
     '内科',
     '佐藤一郎',
-    '内科（一般）',
+    '内科',
     '大江健介',
     '2026-05-15',
     '作成・送付完了',
@@ -2600,7 +2624,7 @@ function recordPass(category, description) {
       '○○中央病院',
       '内科',
       '佐藤一郎',
-      '内科（一般）',
+      '内科',
       '大江健介',
       '未作成',
       '',
