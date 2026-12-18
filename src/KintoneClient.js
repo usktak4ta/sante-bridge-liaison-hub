@@ -229,7 +229,8 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
     setField(fc.DIRECTION, phaseVal);
   }
 
-  const visitTypeVal = String(item.visitType || '').trim();
+  const rawVisitType = String(item.visitType || '').trim();
+  const visitTypeVal = rawVisitType ? normalizeVisitTypeForPhase(rawVisitType, phaseVal) : '';
   if (visitTypeVal) {
     setField(fc.VISIT_TYPE, visitTypeVal);
   }

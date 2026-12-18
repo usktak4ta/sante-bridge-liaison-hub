@@ -119,7 +119,9 @@ function generateFirstReportDoc(recordData, facilityMasterList) {
     '{{受入・送出形態}}': visitType,
     '{{当院担当診療科}}': String(recordData.ourDept || ''),
     '{{担当医師}}': String(recordData.ourDoctor || ''),
-    '{{備考}}': String(recordData.remarks || ''),
+    // 院内備考（[ID要確認]・OCR注記・退職医メモ・返書不要メモ等）の外部第一報FAX誤露出を防止するため空文字で置換
+    '{{備考}}': '',
+    '{{備考・連絡事項}}': '',
   };
 
   replacePlaceholdersInDocument(doc, replacements);

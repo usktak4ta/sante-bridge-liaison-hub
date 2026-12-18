@@ -13,6 +13,7 @@ const SANTE_CONFIG = Object.freeze({
     FACILITY_MASTER: '施設マスター',
     LEDGER_SUFFIX: '年度_連携台帳', // 例: 2026年度_連携台帳
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
+    UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
   },
 
   // タブ①: 紹介・逆紹介入力 シート座標定義

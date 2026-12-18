@@ -22,6 +22,7 @@ const SANTE_CONFIG = Object.freeze({
     FACILITY_MASTER: '施設マスター',
     LEDGER_SUFFIX: '年度_連携台帳', // 例: 2026年度_連携台帳
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
+    UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
   },
 
   // タブ①: 紹介・逆紹介入力 シート座標定義
@@ -921,9 +922,32 @@ function applyLedgerSheetFormatting(sheet) {
   sheet.setFrozenRows(1);
   sheet.setFrozenColumns(5);
 
-  // N列（返書ステータス: 14列目）へのプルダウン入力規則・条件付き書式設定
+  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
+  const faxStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.FAX_STATUS; // 17 (Q列)
   const replyStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REPLY_STATUS; // 14 (N列)
   const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const faxStatusRange = sheet.getRange(2, faxStatusCol, maxRows - 1, 1);
+
+  const faxStatusValidation = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      [
+        SANTE_CONFIG.FAX_STATUS.UNSENT,
+        SANTE_CONFIG.FAX_STATUS.SENT,
+        SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED,
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  faxStatusRange.setDataValidation(faxStatusValidation);
+
+  const unsentFaxRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenTextEqualTo(SANTE_CONFIG.FAX_STATUS.UNSENT)
+    .setBackground('#FFF2CC')
+    .setRanges([faxStatusRange])
+    .build();
+
+  // N列（返書ステータス: 14列目）へのプルダウン入力規則・条件付き書式設定
   const statusRange = sheet.getRange(2, replyStatusCol, maxRows - 1, 1);
 
   const replyStatusValidation = SpreadsheetApp.newDataValidation()
@@ -958,14 +982,16 @@ function applyLedgerSheetFormatting(sheet) {
     .setRanges([statusRange])
     .build();
 
-  // 既存の他列ルールは維持しつつ、N列の重複ルールを防いで設定
+  // 既存の他列ルールは維持しつつ、N列・Q列の重複ルールを防いで設定
   const existingRules = sheet.getConditionalFormatRules() || [];
   const filteredRules = existingRules.filter((rule) => {
     const ranges = rule.getRanges();
-    return !ranges.some((r) => r.getColumn() === replyStatusCol);
+    return !ranges.some(
+      (r) => r.getColumn() === replyStatusCol || r.getColumn() === faxStatusCol
+    );
   });
 
-  filteredRules.push(uncreatedRule, completedRule, notRequiredRule);
+  filteredRules.push(uncreatedRule, completedRule, notRequiredRule, unsentFaxRule);
   sheet.setConditionalFormatRules(filteredRules);
 }
 
@@ -1170,20 +1196,23 @@ function isLock4UnrepliedForward(ledgerPhase, ledgerReplyStatus, ledgerReplyDate
 
 /**
  * 18行目（🎯 返書消込ターゲットID）の表示文字列を生成する
- * フォーマット: `kintone#<レコードID> / 台帳#<行番号> (<受診日>受診分)`
+ * フォーマット: `kintone#<レコードID> (<受診日>受診分)`
+ * （台帳ソート後もズレないよう行番号は含めない）
  * @param {string|number} kintoneRecordId
- * @param {number} ledgerRowNumber
- * @param {string} visitDate
+ * @param {number|string=} ledgerRowNumber 後方互換用の任意引数（2引数呼び出し時は visitDate として解釈）
+ * @param {string=} visitDate
  * @return {string}
  */
 function formatTargetRecordInfo(kintoneRecordId, ledgerRowNumber, visitDate) {
   const recId = String(kintoneRecordId || '').trim();
-  const dateStr = formatDateYMD(visitDate) || '日付不明';
-  return `kintone#${recId} / 台帳#${ledgerRowNumber} (${dateStr}受診分)`;
+  const rawDate = visitDate !== undefined ? visitDate : typeof ledgerRowNumber === 'string' ? ledgerRowNumber : '';
+  const dateStr = formatDateYMD(rawDate) || '日付不明';
+  return `kintone#${recId} (${dateStr}受診分)`;
 }
 
 /**
  * 18行目（🎯 返書消込ターゲットID）の文字列をパースし、消込に必要な識別子を抽出する
+ * 新書式 `kintone#<ID> (<受診日>受診分)` および旧書式 `kintone#<ID> / 台帳#<行番号> (<受診日>受診分)` の両対応
  * @param {string} targetInfoStr
  * @return {{
  *   kintoneRecordId: string,
@@ -1534,7 +1563,54 @@ function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
 }
 
 /**
- * 年度別台帳タブの最下行へ新規登録レコード群を一括追記する
+ * 年度別連携台帳シートのデータ行（A2:R<lastRow>）を
+ * C列（受診日）昇順 → A列（kintoneレコードID）昇順で並び替える
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @return {boolean} ソートを実施した場合 true
+ */
+function sortLedgerSheetByVisitDate(sheet) {
+  if (!sheet) return false;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 3) return false;
+
+  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 18 (A〜R列)
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const dataRange = sheet.getRange(2, 1, lastRow - 1, numCols);
+  const rows = dataRange.getValues();
+
+  rows.sort((a, b) => {
+    const dateA = formatDateYMD(a[idx.VISIT_DATE]);
+    const dateB = formatDateYMD(b[idx.VISIT_DATE]);
+    if (!dateA && dateB) return 1;
+    if (dateA && !dateB) return -1;
+    if (dateA !== dateB) {
+      return dateA.localeCompare(dateB);
+    }
+
+    const idStrA = String(
+      a[idx.KINTONE_RECORD_ID] !== undefined && a[idx.KINTONE_RECORD_ID] !== null
+        ? a[idx.KINTONE_RECORD_ID]
+        : ''
+    ).trim();
+    const idStrB = String(
+      b[idx.KINTONE_RECORD_ID] !== undefined && b[idx.KINTONE_RECORD_ID] !== null
+        ? b[idx.KINTONE_RECORD_ID]
+        : ''
+    ).trim();
+    const idNumA = /^\d+$/.test(idStrA) ? parseInt(idStrA, 10) : NaN;
+    const idNumB = /^\d+$/.test(idStrB) ? parseInt(idStrB, 10) : NaN;
+    if (!isNaN(idNumA) && !isNaN(idNumB) && idNumA !== idNumB) {
+      return idNumA - idNumB;
+    }
+    return idStrA.localeCompare(idStrB);
+  });
+
+  dataRange.setValues(rows);
+  return true;
+}
+
+/**
+ * 年度別台帳タブの最下行へ新規登録レコード群を一括追記し、受診日昇順で自動ソートする
  * @param {Array<{
  *   kintoneRecordId: string,
  *   registeredAt: string,
@@ -1617,16 +1693,20 @@ function appendRecordsToLedger(recordsToAppend, ss) {
     sheet
       .getRange(startRow, 1, rowValues.length, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
       .setValues(rowValues);
+
+    // 追記直後に受診日昇順 → kintoneレコードID昇順で自動並び替え
+    sortLedgerSheetByVisitDate(sheet);
   });
 
   return appendedMeta;
 }
 
 /**
- * 年度別台帳の指定行（またはkintoneレコードID一致行）の返書ステータス・返書日を更新する
+ * 年度別台帳の該当レコード（A列の kintoneレコードID 動的検索）の返書ステータス・返書日を更新する
+ * （台帳ソート後も安全に一致行を特定するため、常時 A列の kintoneレコードID 検索で更新行を決定する）
  * @param {Array<{
  *   kintoneRecordId: string,
- *   ledgerRowNumber: number,
+ *   ledgerRowNumber?: number,
  *   fiscalYear: number,
  *   replyDate: string
  * }>} updates
@@ -1638,49 +1718,50 @@ function updateLedgerReplyRecords(updates, ss) {
 
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
   const colNum = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM;
-  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   let updatedCount = 0;
 
   updates.forEach((upd) => {
-    const sheet = getOrCreateLedgerSheet(upd.fiscalYear, spreadsheet);
-    const lastRow = sheet.getLastRow();
-    if (lastRow < 2) return;
+    const targetId = String(upd.kintoneRecordId || '').trim();
+    if (!targetId) return;
 
-    let targetRow = upd.ledgerRowNumber;
-
-    // 指定行番号のkintoneレコードIDが一致するか検証し、ズレていればkintoneレコードIDで再検索
-    if (targetRow >= 2 && targetRow <= lastRow) {
-      const idAtRow = String(
-        sheet.getRange(targetRow, colNum.KINTONE_RECORD_ID).getValue() || ''
-      ).trim();
-      if (idAtRow !== String(upd.kintoneRecordId).trim()) {
-        targetRow = 0;
-      }
-    } else {
-      targetRow = 0;
+    const candidateSheets = [];
+    const primarySheet = getOrCreateLedgerSheet(upd.fiscalYear, spreadsheet);
+    if (primarySheet) candidateSheets.push(primarySheet);
+    if (upd.fiscalYear) {
+      const prevSheet = spreadsheet.getSheetByName(getLedgerSheetName(upd.fiscalYear - 1));
+      if (prevSheet) candidateSheets.push(prevSheet);
     }
 
-    if (targetRow === 0 && upd.kintoneRecordId) {
+    let matchedSheet = null;
+    let targetRow = 0;
+
+    for (let s = 0; s < candidateSheets.length; s++) {
+      const sheet = candidateSheets[s];
+      const lastRow = sheet.getLastRow();
+      if (lastRow < 2) continue;
+
       const idValues = sheet
         .getRange(2, colNum.KINTONE_RECORD_ID, lastRow - 1, 1)
         .getValues();
       for (let i = 0; i < idValues.length; i++) {
-        if (String(idValues[i][0]).trim() === String(upd.kintoneRecordId).trim()) {
+        if (String(idValues[i][0] || '').trim() === targetId) {
+          matchedSheet = sheet;
           targetRow = i + 2;
           break;
         }
       }
+      if (targetRow >= 2) break;
     }
 
-    if (targetRow >= 2) {
+    if (matchedSheet && targetRow >= 2) {
       // N列(14): 返書ステータス = "作成・送付完了", O列(15): 返書日 = 今回の日付
-      sheet
+      matchedSheet
         .getRange(targetRow, colNum.REPLY_STATUS, 1, 2)
         .setValues([[SANTE_CONFIG.REPLY_STATUS.COMPLETED, upd.replyDate]]);
       updatedCount++;
     } else {
       Logger.log(
-        `警告: 台帳上で消込対象レコードが見つかりませんでした (kintone#${upd.kintoneRecordId}, 行#${upd.ledgerRowNumber})`
+        `警告: 台帳上で消込対象レコードが見つかりませんでした (kintone#${targetId})`
       );
     }
   });
@@ -2191,6 +2272,318 @@ function syncFacilityMasterFromKintone(options) {
   }
 }
 
+/**
+ * `📋 未返書・FAX未送信一覧` ダッシュボードタブを作成・更新する
+ * 現在年度の連携台帳（`getLedgerSheetName()`）を参照するリアルタイム数式（COUNTIFS / FILTER / SORT）で構成し、
+ * 左ブロック（A〜L: 未返書一覧）と右ブロック（N〜T: 第一報FAX未送信一覧）を横並び配置（M列スペーサー）にすることで
+ * 動的配列の `#REF!` 衝突を構造的に防止する
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {GoogleAppsScript.Spreadsheet.Sheet}
+ */
+function setupUnrepliedDashboardSheet(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const dashboardName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
+    '📋 未返書・FAX未送信一覧';
+  const ledgerSheetName = getLedgerSheetName();
+  const L = `'${ledgerSheetName.replace(/'/g, "''")}'`;
+
+  let sheet = spreadsheet.getSheetByName(dashboardName);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(dashboardName);
+  } else if (sheet.clear) {
+    sheet.clear();
+  }
+
+  // 1行目: タイトルバー＋案内
+  const titleRange = sheet.getRange(1, 1, 1, 10); // A1:J1
+  titleRange
+    .setValue('📋 未返書・第一報FAX未送信 一覧ダッシュボード')
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setFontSize(13);
+  if (titleRange.merge) titleRange.merge();
+
+  const noteRange = sheet.getRange(1, 11, 1, 10); // K1:T1
+  noteRange
+    .setValue(`※自動集計シートです。ステータス変更は「${ledgerSheetName}」タブで行ってください`)
+    .setBackground('#0F4C5C')
+    .setFontColor('#E0F2F1')
+    .setFontSize(10)
+    .setHorizontalAlignment('right');
+  if (noteRange.merge) noteRange.merge();
+
+  // 3〜9行目（A〜D列）: KPI サマリーカード
+  const kpiTitleRange = sheet.getRange(3, 1, 1, 4); // A3:D3
+  kpiTitleRange
+    .setValue('📊 KPI サマリー')
+    .setBackground('#1F4E78')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (kpiTitleRange.merge) kpiTitleRange.merge();
+
+  sheet
+    .getRange(4, 1, 1, 4)
+    .setValues([['指標', '', '', '件数']])
+    .setBackground('#D9E1F2')
+    .setFontWeight('bold');
+  if (sheet.getRange(4, 1, 1, 3).merge) sheet.getRange(4, 1, 1, 3).merge();
+  sheet.getRange(4, 4).setHorizontalAlignment('right');
+
+  const forwardStr = SANTE_CONFIG.PHASES.FORWARD;
+  const uncreatedStr = SANTE_CONFIG.REPLY_STATUS.UNCREATED;
+  const inpatientStr = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const unsentFaxStr = SANTE_CONFIG.FAX_STATUS.UNSENT;
+
+  const kpiItems = [
+    {
+      row: 5,
+      label: '⏳ 未返書 合計件数',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#F8F9FA',
+    },
+    {
+      row: 6,
+      label: '🚨 うち 外来・検査（要優先）',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#FEF7E0',
+    },
+    {
+      row: 7,
+      label: '🏥 うち 入院（経過フォロー）',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#E8F0FE',
+    },
+    {
+      row: 8,
+      label: '📠 第一報FAX 未送信件数',
+      formula: `=COUNTIFS(${L}!$Q$2:$Q,"${unsentFaxStr}")`,
+      bg: '#FFF2CC',
+    },
+  ];
+
+  kpiItems.forEach((item) => {
+    const labelRange = sheet.getRange(item.row, 1, 1, 3);
+    labelRange.setValue(item.label).setFontWeight('bold').setBackground(item.bg);
+    if (labelRange.merge) labelRange.merge();
+
+    sheet
+      .getRange(item.row, 4)
+      .setFormula(item.formula)
+      .setFontWeight('bold')
+      .setFontSize(12)
+      .setHorizontalAlignment('right')
+      .setBackground(item.bg);
+  });
+
+  const refLabelRange = sheet.getRange(9, 1, 1, 2);
+  refLabelRange.setValue('📚 参照台帳').setBackground('#F1F3F4').setFontWeight('bold');
+  if (refLabelRange.merge) refLabelRange.merge();
+  const refValRange = sheet.getRange(9, 3, 1, 2);
+  refValRange.setValue(ledgerSheetName).setBackground('#F1F3F4').setHorizontalAlignment('right');
+  if (refValRange.merge) refValRange.merge();
+
+  sheet
+    .getRange(3, 1, 7, 4)
+    .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
+
+  // 3〜16行目（F〜I列）: 担当医師別 未返書内訳表（現役11名＋未割当（空欄）＋合計）
+  sheet
+    .getRange(3, 6, 1, 4) // F3:I3
+    .setValues([['担当医師', '外来・検査', '入院', '合計']])
+    .setBackground('#1F4E78')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const doctors = SANTE_CONFIG.KINTONE.OUR_DOCTOR_OPTIONS || [];
+  const docStartRow = 4;
+  doctors.forEach((docName, idx) => {
+    const r = docStartRow + idx;
+    sheet.getRange(r, 6).setValue(docName);
+    sheet
+      .getRange(r, 7)
+      .setFormula(
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      );
+    sheet
+      .getRange(r, 8)
+      .setFormula(
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      );
+    sheet.getRange(r, 9).setFormula(`=G${r}+H${r}`).setFontWeight('bold');
+  });
+
+  // 未割当（空欄）行（15行目）
+  const unassignedRow = docStartRow + doctors.length; // 15
+  sheet.getRange(unassignedRow, 6).setValue('未割当（空欄）');
+  sheet
+    .getRange(unassignedRow, 7)
+    .setFormula(
+      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+    );
+  sheet
+    .getRange(unassignedRow, 8)
+    .setFormula(
+      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+    );
+  sheet.getRange(unassignedRow, 9).setFormula(`=G${unassignedRow}+H${unassignedRow}`).setFontWeight('bold');
+
+  // 合計行（16行目）
+  const totalRow = unassignedRow + 1; // 16
+  sheet
+    .getRange(totalRow, 6)
+    .setValue('合計')
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 7)
+    .setFormula(`=SUM(G${docStartRow}:G${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 8)
+    .setFormula(`=SUM(H${docStartRow}:H${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 9)
+    .setFormula(`=SUM(I${docStartRow}:I${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+
+  sheet
+    .getRange(3, 6, totalRow - 3 + 1, 4)
+    .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
+
+  // 17行目〜 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
+  const leftSectionHeader = sheet.getRange(17, 1, 1, 12); // A17:L17
+  leftSectionHeader
+    .setValue('🚨 未返書一覧（外来・検査優先・受診日昇順）')
+    .setBackground('#7F2B2B')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (leftSectionHeader.merge) leftSectionHeader.merge();
+
+  const unrepliedHeaders = [
+    '区分',
+    '経過日数',
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '連携先医師名',
+    '当院担当診療科',
+    '担当医師',
+    '備考・連絡事項',
+    'kintoneレコードID',
+  ];
+  sheet
+    .getRange(18, 1, 1, unrepliedHeaders.length) // A18:L18
+    .setValues([unrepliedHeaders])
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const unrepliedListFormula =
+    `=IFERROR(CHOOSECOLS(SORT(FILTER({` +
+    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}",2,1)),` +
+    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}","🏥 入院","🚨 外来・検査")),` +
+    `ARRAYFORMULA(IF(${L}!C2:C="","",IFERROR(INT(TODAY()-VALUE(${L}!C2:C)),""))),` +
+    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!K2:K,${L}!L2:L,${L}!M2:M,${L}!R2:R,${L}!A2:A` +
+    `},(${L}!F2:F="${forwardStr}")*((${L}!N2:N="${uncreatedStr}")+((${L}!N2:N="")*(${L}!O2:O="")))),` +
+    `1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13),` +
+    `"🎉 現在、未返書はありません")`;
+  sheet.getRange(19, 1).setFormula(unrepliedListFormula);
+
+  // 17行目〜 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
+  const rightSectionHeader = sheet.getRange(17, 14, 1, 7); // N17:T17
+  rightSectionHeader
+    .setValue('📠 第一報FAX未送信一覧（受診日昇順）')
+    .setBackground('#7F6000')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (rightSectionHeader.merge) rightSectionHeader.merge();
+
+  const unsentFaxHeaders = [
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '担当医師',
+    '第一報URL',
+  ];
+  sheet
+    .getRange(18, 14, 1, unsentFaxHeaders.length) // N18:T18
+    .setValues([unsentFaxHeaders])
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const unsentFaxListFormula =
+    `=IFNA(SORT(FILTER({` +
+    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!M2:M,${L}!P2:P` +
+    `},${L}!Q2:Q="${unsentFaxStr}"),1,TRUE),"✅ 未送信の第一報FAXはありません")`;
+  sheet.getRange(19, 14).setFormula(unsentFaxListFormula);
+
+  // 条件付き書式（A19:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
+  const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const unrepliedListRange = sheet.getRange(19, 1, maxRows - 18, 12);
+
+  const urgentOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=AND($A19="🚨 外来・検査",$B19>=14)')
+    .setBackground('#FCE8E6')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  const normalOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$A19="🚨 外来・検査"')
+    .setBackground('#FEF7E0')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  const inpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$A19="🏥 入院"')
+    .setBackground('#E8F0FE')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  sheet.setConditionalFormatRules([
+    urgentOutpatientRule,
+    normalOutpatientRule,
+    inpatientRule,
+  ]);
+
+  sheet.setColumnWidth(13, 24); // M列スペーサー
+  sheet.setFrozenRows(18);
+
+  if (!ss && spreadsheet) {
+    spreadsheet.toast(
+      `「${dashboardName}」を ${ledgerSheetName} 参照で作成・更新しました。`,
+      '📋 ダッシュボード更新完了',
+      6
+    );
+  }
+
+  return sheet;
+}
+
 // ============================================================================
 // FILE: src/DocGenerator.js
 // ============================================================================
@@ -2315,7 +2708,9 @@ function generateFirstReportDoc(recordData, facilityMasterList) {
     '{{受入・送出形態}}': visitType,
     '{{当院担当診療科}}': String(recordData.ourDept || ''),
     '{{担当医師}}': String(recordData.ourDoctor || ''),
-    '{{備考}}': String(recordData.remarks || ''),
+    // 院内備考（[ID要確認]・OCR注記・退職医メモ・返書不要メモ等）の外部第一報FAX誤露出を防止するため空文字で置換
+    '{{備考}}': '',
+    '{{備考・連絡事項}}': '',
   };
 
   replacePlaceholdersInDocument(doc, replacements);
@@ -2619,7 +3014,8 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
     setField(fc.DIRECTION, phaseVal);
   }
 
-  const visitTypeVal = String(item.visitType || '').trim();
+  const rawVisitType = String(item.visitType || '').trim();
+  const visitTypeVal = rawVisitType ? normalizeVisitTypeForPhase(rawVisitType, phaseVal) : '';
   if (visitTypeVal) {
     setField(fc.VISIT_TYPE, visitTypeVal);
   }
@@ -3258,7 +3654,51 @@ function cleanDoctorDisplayName(rawDoctor, fallbackText) {
 }
 
 /**
- * 当年度および前年度の連携台帳シートを走査し、未返書の前方紹介レコードをすべて抽出する
+ * 当年度＋前年度の連携台帳（または渡されたレコード配列）から
+ * 第一報FAX送信状況（Q列）が「未送信」の件数を集計する
+ *
+ * @param {Array<Array<*>|Object>|Date=} recordsOrBaseDate レコード配列（純粋関数呼び出し）または基準日
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {number} FAX未送信件数
+ */
+function countUnsentFirstReportFax(recordsOrBaseDate, ss) {
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const unsentStatus = SANTE_CONFIG.FAX_STATUS.UNSENT;
+  let count = 0;
+
+  if (Array.isArray(recordsOrBaseDate)) {
+    recordsOrBaseDate.forEach((rec) => {
+      if (!rec) return;
+      const faxStatus = Array.isArray(rec)
+        ? String(rec[idx.FAX_STATUS] || '').trim()
+        : String(rec.faxStatus || rec['FAX送信状況'] || '').trim();
+      if (faxStatus === unsentStatus) {
+        count++;
+      }
+    });
+    return count;
+  }
+
+  const nowDate = recordsOrBaseDate || new Date();
+  const candidateSheets = getCandidateLedgerSheets(nowDate, ss);
+  candidateSheets.forEach(({ sheet }) => {
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return;
+    const values = sheet
+      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
+      .getValues();
+    for (let i = 0; i < values.length; i++) {
+      if (String(values[i][idx.FAX_STATUS] || '').trim() === unsentStatus) {
+        count++;
+      }
+    }
+  });
+
+  return count;
+}
+
+/**
+ * 当年度および前年度の連携台帳シートを走査し、未返書の前方紹介レコードおよびFAX未送信件数を抽出する
  *
  * 抽出条件:
  * - ロック4（`isLock4UnrepliedForward`）を満たす（F列が前方紹介、O列返書日が空欄、
@@ -3271,9 +3711,14 @@ function cleanDoctorDisplayName(rawDoctor, fallbackText) {
  * @param {string=} trackingStartDateOverride カットオフ開始日（YYYY-MM-DD）の検証用オーバーライド
  * @return {{
  *   totalCount: number,
+ *   outpatientExamCount: number,
+ *   inpatientCount: number,
  *   over14DaysCount: number,
  *   over7DaysCount: number,
  *   under7DaysCount: number,
+ *   unsentFaxCount: number,
+ *   outpatientExamItems: Array<Object>,
+ *   inpatientItems: Array<Object>,
  *   groupedByDoctor: Array<{
  *     doctorName: string,
  *     items: Array<{
@@ -3369,6 +3814,24 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
     }
   });
 
+  // 外来・検査（要優先）と入院（経過フォロー）に分離し、それぞれ受診日昇順（古い順＝経過日数が長い順）に並べる
+  const sortByVisitDateAsc = (a, b) => {
+    if (a.visitDate !== b.visitDate) {
+      return a.visitDate.localeCompare(b.visitDate);
+    }
+    if (b.elapsedDays !== a.elapsedDays) {
+      return b.elapsedDays - a.elapsedDays;
+    }
+    return a.rowNumber - b.rowNumber;
+  };
+  const inpatientType = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const outpatientExamItems = extractedItems
+    .filter((item) => item.visitType !== inpatientType)
+    .sort(sortByVisitDateAsc);
+  const inpatientItems = extractedItems
+    .filter((item) => item.visitType === inpatientType)
+    .sort(sortByVisitDateAsc);
+
   // 当院担当医師（M列）ごとにグルーピング
   const doctorMap = new Map();
   extractedItems.forEach((item) => {
@@ -3403,18 +3866,25 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
     return b.items.length - a.items.length;
   });
 
+  const unsentFaxCount = countUnsentFirstReportFax(nowDate, ss);
+
   return {
     totalCount: extractedItems.length,
+    outpatientExamCount: outpatientExamItems.length,
+    inpatientCount: inpatientItems.length,
     over14DaysCount: over14DaysCount,
     over7DaysCount: over7DaysCount,
     under7DaysCount: under7DaysCount,
+    unsentFaxCount: unsentFaxCount,
+    outpatientExamItems: outpatientExamItems,
+    inpatientItems: inpatientItems,
     groupedByDoctor: groupedByDoctor,
   };
 }
 
 /**
  * LINE WORKS向けにMarkdown記号（* 等）を一切含まないプレーンテキスト＋絵文字・罫線形式で
- * 未返書リマインドメッセージを構築する
+ * 未返書リマインドメッセージ（「外来・検査」と「入院」の2セクション分離＋第一報FAX未送信アラート）を構築する
  *
  * @param {ReturnType<typeof extractUnrepliedReferrals>} reportData
  * @param {Date=} baseDate
@@ -3422,53 +3892,121 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
  */
 function buildUnrepliedReminderPlainText(reportData, baseDate) {
   const dateHeader = formatDateWithJapaneseWeekday(baseDate || new Date());
-  const total = reportData.totalCount;
-  const over14 = reportData.over14DaysCount;
-  const over7Total = reportData.over14DaysCount + reportData.over7DaysCount;
+  const total = reportData.totalCount || 0;
+  const over14 = reportData.over14DaysCount || 0;
+  const unsentFaxCount = Number(reportData.unsentFaxCount || 0);
+
+  // 外来・検査 / 入院リストを準備（groupedByDoctor のみ渡された場合も後方互換で自動分離）
+  const inpatientType = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const sortByVisitDateAsc = (a, b) => {
+    const da = String(a.visitDate || '');
+    const db = String(b.visitDate || '');
+    if (da !== db) return da.localeCompare(db);
+    return (b.elapsedDays || 0) - (a.elapsedDays || 0);
+  };
+
+  let outpatientExamItems;
+  let inpatientItems;
+  if (
+    Array.isArray(reportData.outpatientExamItems) &&
+    Array.isArray(reportData.inpatientItems)
+  ) {
+    outpatientExamItems = reportData.outpatientExamItems.slice().sort(sortByVisitDateAsc);
+    inpatientItems = reportData.inpatientItems.slice().sort(sortByVisitDateAsc);
+  } else {
+    const allItems = [];
+    (reportData.groupedByDoctor || []).forEach((g) => {
+      (g.items || []).forEach((item) => allItems.push(item));
+    });
+    outpatientExamItems = allItems
+      .filter((item) => item.visitType !== inpatientType)
+      .sort(sortByVisitDateAsc);
+    inpatientItems = allItems
+      .filter((item) => item.visitType === inpatientType)
+      .sort(sortByVisitDateAsc);
+  }
 
   const lines = [
     '━━━━━━━━━━━━━━━━━━━━',
     '📋 【地域連携室】紹介患者 返書未作成リマインド',
     `集計日: ${dateHeader}`,
-    `未作成合計: ${total}件（うち14日以上経過: ${over14}件 / 7日以上経過: ${over7Total}件）`,
+    `未作成合計: ${total}件（外来・検査: ${outpatientExamItems.length}件 / 入院: ${inpatientItems.length}件 / 14日以上経過: ${over14}件）`,
     '━━━━━━━━━━━━━━━━━━━━',
   ];
+
+  const appendFaxAlertIfNeeded = () => {
+    if (unsentFaxCount > 0) {
+      lines.push('');
+      lines.push(
+        `📠 第一報FAX未送信：${unsentFaxCount}件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）`
+      );
+    }
+  };
 
   if (total === 0) {
     lines.push('');
     lines.push('✅ 現在、未返書の前方紹介案件はありません。');
+    appendFaxAlertIfNeeded();
     lines.push('━━━━━━━━━━━━━━━━━━━━');
     return lines.join('\n');
   }
 
   lines.push('🚨:14日以上経過(至急) ⚠️:7〜13日経過 📌:7日未満');
 
-  reportData.groupedByDoctor.forEach((group) => {
+  const appendSection = (sectionTitle, items) => {
     lines.push('');
     lines.push('────────────────────');
-    lines.push(`■ ${group.doctorName} 先生（${group.items.length}件）`);
+    lines.push(`${sectionTitle}（${items.length}件）`);
     lines.push('────────────────────');
 
-    group.items.forEach((item, idx) => {
+    if (items.length === 0) {
+      lines.push('該当なし');
+      return;
+    }
+
+    items.forEach((item, idx) => {
       if (idx > 0) {
         lines.push('');
       }
+      const ourDocLabel =
+        item.ourDoctor && item.ourDoctor !== '担当医未定'
+          ? `${item.ourDoctor}先生`
+          : '担当医未定';
       lines.push(
-        `${item.badge} ${item.visitDateShort}受診(${item.elapsedDays}日経過) [${item.visitType}]`
+        `${item.badge} ${item.visitDateShort}受診(${item.elapsedDays}日経過) [${item.visitType || '外来'}] 担当:${ourDocLabel}`
       );
       lines.push(`ID:${item.patientId} ${item.patientName} 様`);
       lines.push(`紹介元: ${item.facilityName} ${item.facilityDoctor}先生`);
     });
-  });
+  };
+
+  appendSection('🚨【要優先】外来・検査の未返書', outpatientExamItems);
+  appendSection('🏥【経過フォロー】入院の未返書', inpatientItems);
 
   lines.push('');
   lines.push('━━━━━━━━━━━━━━━━━━━━');
+  if (unsentFaxCount > 0) {
+    lines.push(
+      `📠 第一報FAX未送信：${unsentFaxCount}件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）`
+    );
+    lines.push('────────────────────');
+  }
   lines.push('💡 作成済みの返書（経過・結果報告）または逆紹介状は、');
   lines.push('スキャンしてGemini JSONをC2セルへ貼り付けると');
   lines.push('5重ロック照合によりkintone・連携台帳から自動消込されます。');
   lines.push('━━━━━━━━━━━━━━━━━━━━');
 
   return lines.join('\n');
+}
+
+/**
+ * LINE WORKS 向け未返書リマインドメッセージ構築関数のエイリアス
+ * @param {ReturnType<typeof extractUnrepliedReferrals>} reportData
+ * @param {Date=} baseDate
+ * @return {string}
+ */
+function buildLineWorksReminderMessage(reportData, baseDate) {
+  return buildUnrepliedReminderPlainText(reportData, baseDate);
 }
 
 /**
@@ -3626,20 +4164,25 @@ function sendLineWorksBotMessage(plainTextMessage) {
 }
 
 /**
- * 未返書リストを抽出し、LINE WORKS Bot および Slack へリマインド通知を送信するメイン関数
+ * 未返書リストおよび第一報FAX未送信件数を抽出し、LINE WORKS Bot および Slack へリマインド通知を送信するメイン関数
+ * @param {Date=} baseDate
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
  * @return {{
  *   totalCount: number,
+ *   outpatientExamCount: number,
+ *   inpatientCount: number,
  *   over14DaysCount: number,
  *   over7DaysCount: number,
+ *   unsentFaxCount: number,
  *   lineWorksSent: boolean,
  *   slackSent: boolean,
  *   messageText: string
  * }}
  */
-function executeUnrepliedReminderNotification() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const nowDate = new Date();
-  const reportData = extractUnrepliedReferrals(nowDate, ss);
+function executeUnrepliedReminderNotification(baseDate, ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const nowDate = baseDate || new Date();
+  const reportData = extractUnrepliedReferrals(nowDate, spreadsheet);
   const messageText = buildUnrepliedReminderPlainText(reportData, nowDate);
 
   let lineWorksSent = false;
@@ -3650,27 +4193,46 @@ function executeUnrepliedReminderNotification() {
     Logger.log(`LINE WORKS送信エラー: ${lwErr.message}`);
   }
 
-  // Slack Webhook が設定されている場合は件数のみ通知（氏名・ID・施設名・医師名は送らない）
-  const slackSummaryText = `返書未作成 ${reportData.totalCount}件（うち期限超過 ${reportData.over14DaysCount}件）。詳細はLINE WORKSを確認`;
+  // Slack Webhook が設定されている場合は件数のみ通知（氏名・ID・施設名・医師名は一切送らない）
+  const slackSummaryText =
+    `返書未作成 ${reportData.totalCount}件（うち期限超過 ${reportData.over14DaysCount}件）。詳細はLINE WORKSを確認` +
+    (reportData.unsentFaxCount > 0
+      ? ` / 第一報FAX未送信 ${reportData.unsentFaxCount}件`
+      : '');
   const slackSent = sendSlackNotification(
     '紹介患者 返書未作成リマインド',
     slackSummaryText,
-    reportData.over14DaysCount > 0 ? 'WARNING' : 'INFO',
+    reportData.over14DaysCount > 0 || reportData.unsentFaxCount > 0 ? 'WARNING' : 'INFO',
     {
       未作成合計: `${reportData.totalCount}件`,
+      '外来・検査（要優先）': `${reportData.outpatientExamCount}件`,
+      '入院（経過フォロー）': `${reportData.inpatientCount}件`,
       '14日以上経過(🚨)': `${reportData.over14DaysCount}件`,
       '7〜13日経過(⚠️)': `${reportData.over7DaysCount}件`,
+      '第一報FAX未送信(📠)': `${reportData.unsentFaxCount}件`,
     }
   );
 
   return {
     totalCount: reportData.totalCount,
+    outpatientExamCount: reportData.outpatientExamCount,
+    inpatientCount: reportData.inpatientCount,
     over14DaysCount: reportData.over14DaysCount,
     over7DaysCount: reportData.over7DaysCount,
+    unsentFaxCount: reportData.unsentFaxCount,
     lineWorksSent: lineWorksSent,
     slackSent: slackSent,
     messageText: messageText,
   };
+}
+
+/**
+ * 定期リマインド通知メイン関数のエイリアス
+ * @param {Date=} baseDate
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ */
+function sendUnrepliedReminders(baseDate, ss) {
+  return executeUnrepliedReminderNotification(baseDate, ss);
 }
 
 /**
@@ -3707,12 +4269,12 @@ function sendUnrepliedRemindersManual() {
       : '通知先プロパティ(LW_* / SLACK_WEBHOOK_URL)が未設定のためログ出力のみ完了しました';
 
   ss.toast(
-    `未返書合計: ${result.totalCount}件（14日以上: ${result.over14DaysCount}件）を抽出し、${channelSummary}。`,
+    `未返書合計: ${result.totalCount}件（外来・検査: ${result.outpatientExamCount}件 / 入院: ${result.inpatientCount}件 / 14日以上: ${result.over14DaysCount}件 / FAX未送信: ${result.unsentFaxCount}件）を抽出し、${channelSummary}。`,
     '📢 未返書リマインド完了',
     8
   );
   Logger.log(
-    `返書未作成 ${result.totalCount}件（うち期限超過 ${result.over14DaysCount}件 / 7〜13日経過 ${result.over7DaysCount}件）`
+    `返書未作成 ${result.totalCount}件（外来・検査 ${result.outpatientExamCount}件 / 入院 ${result.inpatientCount}件 / 期限超過 ${result.over14DaysCount}件 / 7〜13日経過 ${result.over7DaysCount}件 / 第一報FAX未送信 ${result.unsentFaxCount}件）`
   );
 }
 
@@ -3797,6 +4359,7 @@ function isExcludedFromPastMigration(sheetName) {
     name === migrationSheetName ||
     name === SANTE_CONFIG.SHEETS.INPUT ||
     name === SANTE_CONFIG.SHEETS.FACILITY_MASTER ||
+    (SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD && name === SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
     name.endsWith(SANTE_CONFIG.SHEETS.LEDGER_SUFFIX)
   ) {
     return true;
@@ -3962,15 +4525,15 @@ function transformPastSheetRow(row, facilityMasterList) {
     .replace(/[\s\u3000]+/g, '')
     .trim();
 
-  // row[6]: 受入・送出形態（外来 / 入院 / 検査）
-  const visitType = normalizeVisitTypeValue(row[6]);
-
   // row[7], row[8]: 当院診療科・医師（現役11名・5診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 
   // row[9]: 返書日, row[10]: 済/未, row[12]: 問い合わせ, row[13]: 備考 → 4段階自動判定
   const statusInfo = classifyPastRecordReplyStatus(row[9], row[10], rawInquiry, rawRemarks);
+
+  // row[6]: 受入・送出形態（後方では「検査」を自動的に「外来」へ補正）
+  const visitType = normalizeVisitTypeForPhase(row[6], statusInfo.phase);
 
   // 備考・連絡事項の組み立て（問い合わせ・備考・部分一致施設名退避・退職医/他科退避）
   const remarkParts = [];
@@ -4395,7 +4958,10 @@ function sendPastDataToKintoneAppB(ss) {
     }
 
     const phaseVal = String(row[4] || row[3] || SANTE_CONFIG.PHASES.FORWARD).trim();
-    const visitTypeVal = String(row[5] || '').trim();
+    const rawVisitTypeVal = String(row[5] || '').trim();
+    const visitTypeVal = rawVisitTypeVal
+      ? normalizeVisitTypeForPhase(rawVisitTypeVal, phaseVal)
+      : '';
     const lookupKeyVal = String(row[6] || '').trim();
     const displayFacilityName = String(row[7] || '').trim(); // 連携先施設名_0（台帳記録用）
     const facilityDeptVal = String(row[8] || '').trim();
@@ -4696,6 +5262,8 @@ function onOpen() {
       ui
         .createMenu('⚙️ 初期設定・メンテナンス')
         .addItem('📋 3タブ初期構築・フォーマット整備', 'setupAllSheets')
+        .addItem('📋 未返書・FAX未送信一覧シートを作成・更新', 'setupUnrepliedDashboardSheet')
+        .addItem('↕️ 連携台帳を受診日昇順に並び替え', 'sortCurrentLedgerSheetManual')
         .addItem('🔄 施設マスターをkintoneから今すぐ同期', 'syncFacilityMasterFromKintoneManual')
         .addItem('⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', 'setupFacilityMasterSyncTrigger')
         .addItem('⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', 'setupReminderScheduleTrigger')
@@ -4878,6 +5446,26 @@ function normalizeVisitTypeValue(rawType) {
 }
 
 /**
+ * 連携フェーズに応じて受入・送出形態を正規化する
+ * - 後方（逆紹介・送出）では「検査」を自動的に「外来」へ補正する（「入院」は維持）
+ * - 前方等（後方以外）では「外来」「入院」「検査」を許可する
+ *
+ * @param {string} rawVisitType
+ * @param {string} phase
+ * @return {string}
+ */
+function normalizeVisitTypeForPhase(rawVisitType, phase) {
+  const normalizedType = normalizeVisitTypeValue(rawVisitType);
+  const phaseStr = String(phase || '').trim();
+  const isBackward =
+    phaseStr === SANTE_CONFIG.PHASES.BACKWARD || phaseStr.startsWith('後方');
+  if (isBackward && normalizedType === SANTE_CONFIG.VISIT_TYPES.EXAM) {
+    return SANTE_CONFIG.VISIT_TYPES.OUTPATIENT;
+  }
+  return normalizedType;
+}
+
+/**
  * 連携フェーズと備考・連絡事項から、新規登録時の初期「返書ステータス」を決定する
  * - 前方（紹介・受入）かつ備考が /(返書不要|書かない|返書なし|記載不要)/ にマッチ: 返書不要（医師判断）
  * - 前方（紹介・受入）で上記以外: 未作成
@@ -4939,8 +5527,9 @@ function normalizeRawJsonRecord(rawItem) {
   const phase = normalizePhaseValue(
     pick(['連携フェーズ', 'phase', '区分', '種別', '紹介区分', 'フェーズ'])
   );
-  const visitType = normalizeVisitTypeValue(
-    pick(['受入・送出形態', '受入形態', '送出形態', '形態', 'visitType', 'visit_type', '入院外来区分'])
+  const visitType = normalizeVisitTypeForPhase(
+    pick(['受入・送出形態', '受入形態', '送出形態', '形態', 'visitType', 'visit_type', '入院外来区分']),
+    phase
   );
   const facilityName = pick([
     '連携先施設名',
@@ -5423,14 +6012,15 @@ function readAllInputColumns(inputSheet) {
       continue;
     }
 
+    const normalizedPhase = normalizePhaseValue(phase);
     columns.push({
       colNumber: startCol + c,
       syncStatus: String(values[0][c] || '').trim(),
       visitDate: visitDate,
       patientId: patientId,
       patientName: patientName,
-      phase: normalizePhaseValue(phase),
-      visitType: normalizeVisitTypeValue(values[5][c]),
+      phase: normalizedPhase,
+      visitType: normalizeVisitTypeForPhase(values[5][c], normalizedPhase),
       facilityName: facilityName,
       facilityDept: String(values[7][c] || '').trim(),
       facilityDoctor: String(values[8][c] || '').trim(),
@@ -5657,6 +6247,12 @@ function executeBatchProcess() {
           faxStatus = SANTE_CONFIG.FAX_STATUS.UNSENT;
         }
 
+        const normalizedVisitType = normalizeVisitTypeForPhase(colData.visitType, colData.phase);
+        if (normalizedVisitType !== colData.visitType) {
+          colData.visitType = normalizedVisitType;
+          inputSheet.getRange(rows.VISIT_TYPE, colData.colNumber).setValue(normalizedVisitType);
+        }
+
         return {
           _colData: colData,
           _matchType: resolved.matchType,
@@ -5665,7 +6261,7 @@ function executeBatchProcess() {
           patientId: colData.patientId,
           patientName: colData.patientName,
           phase: colData.phase,
-          visitType: colData.visitType,
+          visitType: normalizedVisitType,
           lookupKey: resolved.lookupKey,
           facilityName: officialFacilityName,
           facilityDept: colData.facilityDept,
@@ -6470,7 +7066,51 @@ function setupAllSheets() {
     masterSheet.setFrozenRows(1);
   }
 
-  ss.toast('3タブ構成（紹介・逆紹介入力 / 年度別連携台帳 / 施設マスター）の整備が完了しました。', '📋 初期構築完了', 6);
+  // 4. タブ④: 📋 未返書・FAX未送信一覧 ダッシュボード
+  setupUnrepliedDashboardSheet(ss);
+
+  ss.toast(
+    '全タブ（紹介・逆紹介入力 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧）の整備が完了しました。',
+    '📋 初期構築完了',
+    6
+  );
+}
+
+/**
+ * メニュー「⚙️ 初期設定・メンテナンス > ↕️ 連携台帳を受診日昇順に並び替え」用関数
+ * 現在年度の連携台帳シートのデータ行を C列（受診日）昇順 → A列（kintoneレコードID）昇順で並び替える
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {boolean}
+ */
+function sortCurrentLedgerSheetManual(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const ledgerSheetName = getLedgerSheetName();
+  const ledgerSheet = spreadsheet.getSheetByName(ledgerSheetName);
+  if (!ledgerSheet) {
+    spreadsheet.toast(
+      `現在年度の連携台帳シート「${ledgerSheetName}」が見つかりません。`,
+      '⚠️ 並び替え不可',
+      6
+    );
+    return false;
+  }
+
+  const sorted = sortLedgerSheetByVisitDate(ledgerSheet);
+  if (sorted) {
+    spreadsheet.toast(
+      `「${ledgerSheetName}」を受診日昇順（同日はkintoneレコードID昇順）に並び替えました。`,
+      '↕️ 台帳並び替え完了',
+      6
+    );
+  } else {
+    spreadsheet.toast(
+      `「${ledgerSheetName}」のデータ行が2件未満のため並び替えをスキップしました。`,
+      'ℹ️ 台帳並び替え',
+      5
+    );
+  }
+  return sorted;
 }
 
 /**

@@ -46,6 +46,24 @@ class MockRange {
     this.sheet._getCell(this.row, this.col).value = val;
     return this;
   }
+  getFormula() {
+    return this.sheet._getCell(this.row, this.col).formula || '';
+  }
+  setFormula(formulaStr) {
+    const f = String(formulaStr || '');
+    const cell = this.sheet._getCell(this.row, this.col);
+    cell.formula = f;
+    cell.value = f;
+    return this;
+  }
+  merge() {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).merged = true;
+      }
+    }
+    return this;
+  }
   getValues() {
     const res = [];
     for (let r = 0; r < this.numRows; r++) {
@@ -266,6 +284,7 @@ class MockSheet {
   clear() {
     this.cells.clear();
     this._noteEvents.length = 0;
+    this.conditionalRules = [];
   }
 }
 
@@ -3252,7 +3271,7 @@ function recordPass(category, description) {
     sandbox.reRunFiveLockMatchingForAllColumns();
     assert.strictEqual(
       inputSheet.getRange(18, 4).getValue(),
-      'kintone#811 / 台帳#2 (2026-10-01受診分)',
+      'kintone#811 (2026-10-01受診分)',
       '医師名修正後の再照合で5重ロック一致すること'
     );
     assert.strictEqual(
@@ -3870,6 +3889,786 @@ function recordPass(category, description) {
     recordPass(
       '施設マスター同期③ 安全ガード・PHI/トークン保護・メニュー・毎週月曜3:00トリガー',
       '0件取得/APIエラー時の既存シート無変更保護・Slack/例外の本文/トークン非漏洩・メンテナンスメニュー登録・毎週月曜3:00定期トリガーの重複排除設定が正常動作すること'
+    );
+  }
+}
+
+// ============================================================================
+// 4-9. 実運用ブラッシュアップ6項目検証（台帳昇順ソート・18行目書式統一・後方×検査禁止・
+//      第一報備考非差込・LINE WORKS分離＆FAX未送信アラート・Q列ハイライト＆ダッシュボード）
+// ============================================================================
+{
+  // --------------------------------------------------------------------------
+  // ① 台帳受診日昇順自動ソート＆18行目ターゲット表示統一・新旧書式動的ID更新
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledgerName = sandbox.getLedgerSheetName(2026);
+    const ledgerSheet = sandbox.getOrCreateLedgerSheet(2026, ss);
+
+    sandbox.appendRecordsToLedger(
+      [
+        {
+          kintoneRecordId: '910',
+          registeredAt: '2026-10-20 09:00:00',
+          visitDate: '2026-10-20',
+          patientId: '91001',
+          patientName: 'ダミーソートD',
+          phase: '前方（紹介・受入）',
+          visitType: '外来',
+          lookupKey: 'KEY-SORT-01',
+          facilityName: 'ダミー昇順病院',
+          facilityDept: '内科',
+          facilityDoctor: 'ダミー医師S',
+          ourDept: '内科',
+          ourDoctor: '古川陽介',
+          replyStatus: '未作成',
+          replyDate: '',
+          firstReportUrl: '',
+          faxStatus: '不要',
+          remarks: '',
+        },
+        {
+          kintoneRecordId: '905',
+          registeredAt: '2026-10-05 10:00:00',
+          visitDate: '2026-10-05',
+          patientId: '91002',
+          patientName: 'ダミーソートB',
+          phase: '前方（紹介・受入）',
+          visitType: '外来',
+          lookupKey: 'KEY-SORT-01',
+          facilityName: 'ダミー昇順病院',
+          facilityDept: '内科',
+          facilityDoctor: 'ダミー医師S',
+          ourDept: '内科',
+          ourDoctor: '古川陽介',
+          replyStatus: '未作成',
+          replyDate: '',
+          firstReportUrl: '',
+          faxStatus: '不要',
+          remarks: '',
+        },
+        {
+          kintoneRecordId: '902',
+          registeredAt: '2026-10-05 09:00:00',
+          visitDate: '2026-10-05',
+          patientId: '91003',
+          patientName: 'ダミーソートA',
+          phase: '前方（紹介・受入）',
+          visitType: '入院',
+          lookupKey: 'KEY-SORT-01',
+          facilityName: 'ダミー昇順病院',
+          facilityDept: '内科',
+          facilityDoctor: 'ダミー医師S',
+          ourDept: '内科',
+          ourDoctor: '古川陽介',
+          replyStatus: '未作成',
+          replyDate: '',
+          firstReportUrl: '',
+          faxStatus: '未送信',
+          remarks: '',
+        },
+        {
+          kintoneRecordId: '908',
+          registeredAt: '2026-10-12 09:00:00',
+          visitDate: '2026-10-12',
+          patientId: '91004',
+          patientName: 'ダミーソートC',
+          phase: '前方（紹介・受入）',
+          visitType: '検査',
+          lookupKey: 'KEY-SORT-01',
+          facilityName: 'ダミー昇順病院',
+          facilityDept: '内科',
+          facilityDoctor: 'ダミー医師S',
+          ourDept: '内科',
+          ourDoctor: '古川陽介',
+          replyStatus: '未作成',
+          replyDate: '',
+          firstReportUrl: '',
+          faxStatus: '不要',
+          remarks: '',
+        },
+      ],
+      ss
+    );
+
+    const sortedRows = ledgerSheet.getRange(2, 1, 4, 18).getValues();
+    assert.deepStrictEqual(
+      sortedRows.map((r) => `${r[2]}#${r[0]}`),
+      ['2026-10-05#902', '2026-10-05#905', '2026-10-12#908', '2026-10-20#910'],
+      'appendRecordsToLedger 直後に C列（受診日）昇順 → A列（kintoneレコードID）昇順へ自動ソートされること'
+    );
+
+    // 手動並び替えメニュー関数でも昇順へ復元されること
+    const reversed = sortedRows.slice().reverse();
+    ledgerSheet.getRange(2, 1, 4, 18).setValues(reversed);
+    const manualSorted = sandbox.sortLedgerSheetByVisitDate(ledgerSheet);
+    assert.strictEqual(manualSorted, true, 'sortLedgerSheetByVisitDate が true を返すこと');
+    assert.deepStrictEqual(
+      ledgerSheet.getRange(2, 1, 4, 1).getValues().map((r) => r[0]),
+      ['902', '905', '908', '910'],
+      '手動並び替え後も C列昇順 → A列昇順へ復元されること'
+    );
+
+    // 18行目ターゲット表示が `kintone#<ID> (<受診日>受診分)` に統一され、新旧両書式でA列動的ID更新できること
+    const newFormatted = sandbox.formatTargetRecordInfo('905', '2026-10-05');
+    assert.strictEqual(
+      newFormatted,
+      'kintone#905 (2026-10-05受診分)',
+      'formatTargetRecordInfo が「kintone#<ID> (<受診日>受診分)」形式で返ること（台帳#なし）'
+    );
+    const parsedNew = sandbox.parseTargetRecordInfo(newFormatted);
+    const parsedLegacy = sandbox.parseTargetRecordInfo('kintone#908 / 台帳#99 (2026-10-12受診分)');
+    assert.strictEqual(parsedNew.kintoneRecordId, '905', '新書式から kintoneレコードID を抽出できること');
+    assert.strictEqual(parsedNew.fiscalYear, 2026, '新書式から会計年度を抽出できること');
+    assert.strictEqual(parsedLegacy.kintoneRecordId, '908', '旧書式から kintoneレコードID を抽出できること');
+    assert.strictEqual(parsedLegacy.fiscalYear, 2026, '旧書式から会計年度を抽出できること');
+
+    const updatedCnt = sandbox.updateLedgerReplyRecords(
+      [
+        {
+          kintoneRecordId: parsedNew.kintoneRecordId,
+          ledgerRowNumber: parsedNew.ledgerRowNumber,
+          fiscalYear: parsedNew.fiscalYear,
+          replyDate: '2026-10-18',
+        },
+        {
+          kintoneRecordId: parsedLegacy.kintoneRecordId,
+          ledgerRowNumber: parsedLegacy.ledgerRowNumber, // わざとズレた行番号99のままでもA列検索で更新される
+          fiscalYear: parsedLegacy.fiscalYear,
+          replyDate: '2026-10-25',
+        },
+      ],
+      ss
+    );
+    assert.strictEqual(updatedCnt, 2, '新旧両書式のターゲット2件がA列動的検索で正しく更新されること');
+    assert.strictEqual(ledgerSheet.getRange(3, 14).getValue(), '作成・送付完了', 'ID#905(3行目)の返書ステータスが更新されること');
+    assert.strictEqual(ledgerSheet.getRange(3, 15).getValue(), '2026-10-18', 'ID#905(3行目)の返書日が更新されること');
+    assert.strictEqual(ledgerSheet.getRange(4, 14).getValue(), '作成・送付完了', 'ID#908(4行目)が旧行番号ズレでもA列動的検索で更新されること');
+    assert.strictEqual(ledgerSheet.getRange(4, 15).getValue(), '2026-10-25', 'ID#908(4行目)の返書日が更新されること');
+
+    assert.strictEqual(ledgerSheet.getName(), ledgerName);
+
+    recordPass(
+      '実運用ブラッシュアップ① 台帳昇順ソート＆18行目書式統一',
+      '台帳追記後にC列(受診日)昇順→A列(kintoneID)昇順へ自動ソートされ、18行目が「kintone#<ID> (<受診日>受診分)」へ統一かつ新旧両書式からA列動的検索で更新できること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ② 後方（逆紹介・送出）における「検査」の自動禁止（外来補正）
+  // --------------------------------------------------------------------------
+  {
+    assert.strictEqual(
+      sandbox.normalizeVisitTypeForPhase('検査', '後方（逆紹介・送出）'),
+      '外来',
+      '後方×検査は「外来」へ自動補正されること'
+    );
+    assert.strictEqual(
+      sandbox.normalizeVisitTypeForPhase('入院', '後方（逆紹介・送出）'),
+      '入院',
+      '後方×入院は「入院」のまま維持されること'
+    );
+    assert.strictEqual(
+      sandbox.normalizeVisitTypeForPhase('検査', '前方（紹介・受入）'),
+      '検査',
+      '前方×検査は「検査」のまま維持されること'
+    );
+
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    const masterSheet = ss.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['KEY-VT-01', 'ダミー補正病院', '佐賀県ダミー市', '0952-00-0101', '', '', ''],
+    ]);
+
+    const jsonInput = JSON.stringify([
+      {
+        受診日: '2026-10-15',
+        患者ID: '92001',
+        患者氏名: 'ダミー後方検査',
+        連携フェーズ: '後方（逆紹介・送出）',
+        '受入・送出形態': '検査',
+        連携先施設名: 'ダミー補正病院',
+        連携先医師名: 'ダミー医師V',
+        当院担当診療科: '内科',
+        担当医師: '古川陽介',
+      },
+      {
+        受診日: '2026-10-16',
+        患者ID: '92002',
+        患者氏名: 'ダミー前方検査',
+        連携フェーズ: '前方（紹介・受入）',
+        '受入・送出形態': '検査',
+        連携先施設名: 'ダミー補正病院',
+        連携先医師名: 'ダミー医師V',
+        当院担当診療科: '内科',
+        担当医師: '古川陽介',
+      },
+    ]);
+    sandbox.expandJsonAndMatchLedger(jsonInput, ss);
+
+    assert.strictEqual(
+      inputSheet.getRange(9, 3).getValue(),
+      '外来',
+      'JSON展開時に 後方×検査 が9行目で「外来」へ自動補正されること'
+    );
+    assert.strictEqual(
+      inputSheet.getRange(9, 4).getValue(),
+      '検査',
+      'JSON展開時に 前方×検査 が9行目で「検査」のまま維持されること'
+    );
+
+    // ユーザーがシート上で手動で後方列の9行目を「検査」に戻して一括実行しても kintone / 台帳で「外来」へ補正されること
+    inputSheet.getRange(9, 3).setValue('検査');
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    const kintonePostReqs = state.httpRequests.filter(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    assert.strictEqual(kintonePostReqs.length, 1, 'kintone POST が1回送信されること');
+    const postedRecs = kintonePostReqs[0].parsedPayload.records;
+    const backwardRec = postedRecs.find((r) => r['患者ID'].value === '92001');
+    const forwardRec = postedRecs.find((r) => r['患者ID'].value === '92002');
+    assert.strictEqual(backwardRec['受入・送出形態'].value, '外来', 'kintone POST でも後方×検査が「外来」へ補正されること');
+    assert.strictEqual(forwardRec['受入・送出形態'].value, '検査', 'kintone POST で前方×検査が「検査」のまま送信されること');
+
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    const ledgerVals = ledgerSheet.getRange(2, 1, 2, 18).getValues();
+    const ledgerBackward = ledgerVals.find((r) => r[3] === '92001');
+    const ledgerForward = ledgerVals.find((r) => r[3] === '92002');
+    assert.strictEqual(ledgerBackward[6], '外来', '台帳G列でも後方×検査が「外来」で記録されること');
+    assert.strictEqual(ledgerForward[6], '検査', '台帳G列で前方×検査が「検査」で記録されること');
+
+    // buildKintonePostRecordPayload 単体でも後方×検査が「外来」へ補正されること
+    const directPayload = sandbox.buildKintonePostRecordPayload({
+      visitDate: '2026-10-15',
+      patientId: '92003',
+      patientName: 'ダミー単体',
+      phase: '後方（逆紹介・送出）',
+      visitType: '検査',
+    });
+    assert.strictEqual(directPayload['受入・送出形態'].value, '外来', 'buildKintonePostRecordPayload でも後方×検査が「外来」へ補正されること');
+
+    // 過去データ移行 (transformPastSheetRow) でも後方×検査が「外来」、前方×検査が「検査」になること
+    const pastMasterList = sandbox.loadFacilityMasterList(ss);
+    const pastBackward = sandbox.transformPastSheetRow(
+      ['2026-10-15', '92004', 'ダミー過去後方', 'ダミー補正病院', '内科', 'ダミー医師V', '検査', '内科', '古川陽介', '', '', '', '逆紹介', ''],
+      pastMasterList
+    );
+    const pastForward = sandbox.transformPastSheetRow(
+      ['2026-10-16', '92005', 'ダミー過去前方', 'ダミー補正病院', '内科', 'ダミー医師V', '検査', '内科', '古川陽介', '', '', '', '紹介', ''],
+      pastMasterList
+    );
+    assert.strictEqual(pastBackward.rowArray[5], '外来', '過去移行 transformPastSheetRow で後方×検査が「外来」へ補正されること');
+    assert.strictEqual(pastForward.rowArray[5], '検査', '過去移行 transformPastSheetRow で前方×検査が「検査」のまま維持されること');
+
+    recordPass(
+      '実運用ブラッシュアップ② 後方×検査の自動禁止（外来補正）',
+      '後方（逆紹介・送出）×検査が JSON展開・一括実行・kintoneペイロード・過去移行のすべてで「外来」へ自動補正され、前方×検査は「検査」のまま維持されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ③ 第一報ドキュメントへの院内備考（備考・連絡事項）差込停止
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    ss.getSheetByName('施設マスター').getRange(2, 1, 1, 7).setValues([
+      ['KEY-DOC-01', 'ダミー第一報病院', '佐賀県ダミー市', '0952-00-0202', '', '', ''],
+    ]);
+    const masterList = sandbox.loadFacilityMasterList(ss);
+
+    state.docReplacements.length = 0;
+    const internalRemark = '[ID要確認] OCR注記 / 退職医メモ / 返書不要メモ';
+    sandbox.generateFirstReportDoc(
+      {
+        visitDate: '2026-10-18',
+        patientId: '93001',
+        patientName: 'ダミー備考患者',
+        phase: '前方（紹介・受入）',
+        visitType: '入院',
+        facilityName: 'ダミー第一報病院',
+        facilityDept: '内科',
+        facilityDoctor: 'ダミー紹介医',
+        ourDept: '内科',
+        ourDoctor: '古川陽介',
+        remarks: internalRemark,
+      },
+      masterList
+    );
+
+    const remarkTagRep = state.docReplacements.find((r) => r.pat.includes('備考'));
+    assert(remarkTagRep, '{{備考}} の置換処理が実行されていること');
+    assert.strictEqual(remarkTagRep.val, '', '{{備考}} が空文字で置換されていること');
+    state.docReplacements.forEach((rep) => {
+      assert(
+        !String(rep.val).includes('[ID要確認]') &&
+          !String(rep.val).includes('OCR注記') &&
+          !String(rep.val).includes('退職医メモ') &&
+          !String(rep.val).includes('返書不要メモ'),
+        `第一報ドキュメントの置換値に院内備考が1文字も含まれないこと (${rep.pat})`
+      );
+    });
+
+    // 一括実行では第一報への備考差込を止めつつ、kintoneと台帳R列には備考が維持されること
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-18',
+          患者ID: '93002',
+          患者氏名: 'ダミー備考連携',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '入院',
+          連携先施設名: 'ダミー第一報病院',
+          連携先医師名: 'ダミー紹介医',
+          当院担当診療科: '内科',
+          担当医師: '古川陽介',
+          '備考・連絡事項': internalRemark,
+        },
+      ]),
+      ss
+    );
+    state.docReplacements.length = 0;
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    assert(
+      state.docReplacements.every((rep) => !String(rep.val).includes('[ID要確認]')),
+      '一括実行での第一報生成でも院内備考が差し込まれないこと'
+    );
+    const postReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    assert(
+      postReq.parsedPayload.records[0]['備考・連絡事項'].value.includes('[ID要確認]'),
+      'kintone への備考・連絡事項は従来どおり記録されること'
+    );
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    assert(
+      String(ledgerSheet.getRange(2, 18).getValue()).includes('[ID要確認]'),
+      '台帳R列への備考・連絡事項は従来どおり記録されること'
+    );
+
+    recordPass(
+      '実運用ブラッシュアップ③ 第一報ドキュメントへの院内備考差込停止',
+      'generateFirstReportDoc で {{備考}} が空文字に置換されて院内備考が露出せず、台帳R列およびkintoneへの記録は従来どおり維持されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ④ LINE WORKS 外来・検査／入院分離表示 ＆ FAX未送信アラート ＆ PHI保護
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const curLedger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const prevLedger = sandbox.getOrCreateLedgerSheet(2025, ss);
+
+    curLedger.getRange(2, 1, 4, 18).setValues([
+      [
+        '951',
+        '2026-10-20 09:00:00',
+        '2026-10-20',
+        'P95002',
+        'ダミー外来B',
+        '前方（紹介・受入）',
+        '外来',
+        'KEY-R-01',
+        'ダミー通知病院A',
+        '内科',
+        'ダミー紹介医A',
+        '内科',
+        '古川陽介',
+        '未作成',
+        '',
+        'https://docs.google.com/document/d/dummy1/edit',
+        '未送信',
+        '',
+      ],
+      [
+        '952',
+        '2026-10-10 09:00:00',
+        '2026-10-10',
+        'P95001',
+        'ダミー検査A',
+        '前方（紹介・受入）',
+        '検査',
+        'KEY-R-02',
+        'ダミー通知病院B',
+        '外科',
+        'ダミー紹介医B',
+        '外科',
+        '田尻良平',
+        '未作成',
+        '',
+        '',
+        '不要',
+        '',
+      ],
+      [
+        '953',
+        '2026-10-25 09:00:00',
+        '2026-10-25',
+        'P95004',
+        'ダミー入院D',
+        '前方（紹介・受入）',
+        '入院',
+        'KEY-R-03',
+        'ダミー通知病院C',
+        '内科',
+        'ダミー紹介医C',
+        '内科',
+        '溝上雅史',
+        '未作成',
+        '',
+        '',
+        '送信完了',
+        '',
+      ],
+      [
+        '954',
+        '2026-10-15 09:00:00',
+        '2026-10-15',
+        'P95003',
+        'ダミー入院C',
+        '前方（紹介・受入）',
+        '入院',
+        'KEY-R-04',
+        'ダミー通知病院D',
+        '内科',
+        'ダミー紹介医D',
+        '内科',
+        '溝上雅史',
+        '未作成',
+        '',
+        '',
+        '不要',
+        '',
+      ],
+    ]);
+
+    // 前年度台帳にもFAX未送信を1件配置（当年度+前年度で合計2件になること）
+    prevLedger.getRange(2, 1, 1, 18).setValues([
+      [
+        '850',
+        '2026-03-20 09:00:00',
+        '2026-03-20',
+        'P95099',
+        'ダミー前年度患者',
+        '前方（紹介・受入）',
+        '入院',
+        'KEY-R-05',
+        'ダミー前年度病院',
+        '内科',
+        'ダミー前年度医',
+        '内科',
+        '溝上雅史',
+        '作成・送付完了',
+        '2026-03-28',
+        'https://docs.google.com/document/d/dummy2/edit',
+        '未送信',
+        '',
+      ],
+    ]);
+
+    const baseDate = new Date('2026-10-31T09:00:00+09:00');
+    assert.strictEqual(
+      sandbox.countUnsentFirstReportFax(baseDate, ss),
+      2,
+      'countUnsentFirstReportFax が当年度＋前年度台帳の「未送信」2件を集計すること'
+    );
+    assert.strictEqual(
+      sandbox.countUnsentFirstReportFax([{ faxStatus: '未送信' }, { faxStatus: '送信完了' }]),
+      1,
+      'countUnsentFirstReportFax がレコード配列入力でも正しく集計すること'
+    );
+
+    state.httpRequests.length = 0;
+    state.logs.length = 0;
+    const remRes = sandbox.sendUnrepliedReminders(baseDate, ss);
+    assert.strictEqual(remRes.totalCount, 4);
+    assert.strictEqual(remRes.outpatientExamCount, 2);
+    assert.strictEqual(remRes.inpatientCount, 2);
+    assert.strictEqual(remRes.unsentFaxCount, 2);
+
+    const lwReq = state.httpRequests.find((r) => r.url.includes('worksapis.com'));
+    assert(lwReq, 'LINE WORKS へリマインドが送信されること');
+    const lwText = lwReq.parsedPayload.content.text;
+
+    const idxOutpatientSec = lwText.indexOf('🚨【要優先】外来・検査の未返書（2件）');
+    const idxInpatientSec = lwText.indexOf('🏥【経過フォロー】入院の未返書（2件）');
+    assert(idxOutpatientSec >= 0, 'LINE WORKS通知に「🚨【要優先】外来・検査の未返書（2件）」が含まれること');
+    assert(idxInpatientSec > idxOutpatientSec, '「🏥【経過フォロー】入院の未返書（2件）」が外来・検査セクションの後に表示されること');
+
+    const outSectionText = lwText.slice(idxOutpatientSec, idxInpatientSec);
+    const inSectionText = lwText.slice(idxInpatientSec);
+    assert(
+      outSectionText.indexOf('ダミー検査A') >= 0 &&
+        outSectionText.indexOf('ダミー外来B') > outSectionText.indexOf('ダミー検査A'),
+      '外来・検査セクション内が受診日昇順（10/10 検査A → 10/20 外来B）であること'
+    );
+    assert(
+      inSectionText.indexOf('ダミー入院C') >= 0 &&
+        inSectionText.indexOf('ダミー入院D') > inSectionText.indexOf('ダミー入院C'),
+      '入院セクション内が受診日昇順（10/15 入院C → 10/25 入院D）であること'
+    );
+    assert(
+      lwText.includes('📠 第一報FAX未送信：2件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）'),
+      'LINE WORKS通知末尾に第一報FAX未送信アラートが付記されること'
+    );
+    assert(!lwText.includes('*'), 'LINE WORKSプレーンテキストにMarkdown記号「*」が含まれないこと');
+
+    // Slack・Logger.log には件数サマリーのみでPHIが1文字も出ないこと
+    const slackReq = state.httpRequests.find((r) => r.url.includes('hooks.slack.com'));
+    assert(slackReq, 'Slackへサマリー通知が送信されること');
+    const slackPayloadStr = JSON.stringify(slackReq.parsedPayload);
+    assert(
+      slackPayloadStr.includes('第一報FAX未送信') && slackPayloadStr.includes('2件'),
+      'Slack通知に件数サマリーが含まれること'
+    );
+    [
+      'ダミー検査A',
+      'ダミー外来B',
+      'ダミー入院C',
+      'ダミー入院D',
+      'P95001',
+      'P95002',
+      'P95003',
+      'P95004',
+      'ダミー通知病院A',
+      'ダミー通知病院B',
+      'ダミー紹介医A',
+      '古川陽介',
+      '溝上雅史',
+    ].forEach((phi) => {
+      assert(!slackPayloadStr.includes(phi), `Slack通知にPHI「${phi}」が含まれないこと`);
+      state.logs.forEach((line) => {
+        assert(!line.includes(phi), `Logger.log にPHI「${phi}」が含まれないこと`);
+      });
+    });
+
+    // 未返書0件でもFAX未送信が1件以上あればアラートが通知されること
+    const ssZero = new MockSpreadsheet();
+    state.activeSpreadsheet = ssZero;
+    const zeroLedger = sandbox.getOrCreateLedgerSheet(2026, ssZero);
+    zeroLedger.getRange(2, 1, 1, 18).setValues([
+      [
+        '960',
+        '2026-10-20 09:00:00',
+        '2026-10-20',
+        'P96001',
+        'ダミー完了済患者',
+        '前方（紹介・受入）',
+        '入院',
+        'KEY-Z-01',
+        'ダミー完了病院',
+        '内科',
+        'ダミー医Z',
+        '内科',
+        '古川陽介',
+        '作成・送付完了',
+        '2026-10-22',
+        'https://docs.google.com/document/d/dummy3/edit',
+        '未送信',
+        '',
+      ],
+    ]);
+    state.httpRequests.length = 0;
+    const zeroRes = sandbox.sendUnrepliedReminders(baseDate, ssZero);
+    assert.strictEqual(zeroRes.totalCount, 0, '未返書は0件であること');
+    assert.strictEqual(zeroRes.unsentFaxCount, 1, 'FAX未送信が1件集計されること');
+    const lwZeroReq = state.httpRequests.find((r) => r.url.includes('worksapis.com'));
+    assert(
+      lwZeroReq &&
+        lwZeroReq.parsedPayload.content.text.includes(
+          '📠 第一報FAX未送信：1件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）'
+        ),
+      '未返書0件時でもFAX未送信アラートがLINE WORKS通知されること'
+    );
+
+    recordPass(
+      '実運用ブラッシュアップ④ LINE WORKS分離表示・FAX未送信アラート・PHI非出力',
+      'LINE WORKS通知が「外来・検査（要優先）」と「入院（経過フォロー）」へ受診日昇順で分離され、FAX未送信アラート（未返書0件時含む）が付記され、Slack/LoggerにPHIが一切含まれないこと'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ⑤ 台帳Q列（FAX送信状況）ハイライト＆📋 未返書・FAX未送信一覧ダッシュボード構築＆メニュー
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+
+    const ledgerSheetName = sandbox.getLedgerSheetName();
+    const ledgerSheet = ss.getSheetByName(ledgerSheetName);
+    assert(ledgerSheet, '当年度連携台帳シートが作成されること');
+
+    // Q列（17列目: FAX送信状況）の入力規則と #FFF2CC 条件付き書式、N列（14列目）の既存規則維持を検証
+    const faxValidation = ledgerSheet.getRange(2, 17).getDataValidation();
+    assert(faxValidation, '台帳Q列に入力規則が設定されていること');
+    assert.deepStrictEqual(
+      Array.from(faxValidation.listValues),
+      ['未送信', '送信完了', '不要'],
+      '台帳Q列のドロップダウンが「未送信 / 送信完了 / 不要」であること'
+    );
+    const replyValidation = ledgerSheet.getRange(2, 14).getDataValidation();
+    assert(
+      replyValidation && replyValidation.listValues.includes('返書不要（医師判断）'),
+      '台帳N列（返書ステータス）の既存入力規則が維持されていること'
+    );
+
+    const ledgerRules = ledgerSheet.getConditionalFormatRules();
+    const unsentFaxRule = ledgerRules.find(
+      (r) => r.textVal === '未送信' && String(r.bgVal).toUpperCase() === '#FFF2CC'
+    );
+    assert(unsentFaxRule, '台帳Q列に「未送信」を #FFF2CC でハイライトする条件付き書式があること');
+    assert(
+      ledgerRules.some((r) => r.textVal === '未作成') &&
+        ledgerRules.some((r) => r.textVal === '作成・送付完了'),
+      '台帳N列の既存条件付き書式が壊れていないこと'
+    );
+
+    // ダッシュボードタブ「📋 未返書・FAX未送信一覧」の構成検証
+    const santeConfigDash = vm.runInContext('SANTE_CONFIG', sandbox);
+    const dashName = santeConfigDash.SHEETS.UNREPLIED_DASHBOARD;
+    assert.strictEqual(dashName, '📋 未返書・FAX未送信一覧');
+    assert.strictEqual(
+      sandbox.isExcludedFromPastMigration(dashName),
+      true,
+      'ダッシュボードタブが過去データ移行の走査対象から除外されること'
+    );
+
+    const dashSheet = ss.getSheetByName(dashName);
+    assert(dashSheet, 'setupAllSheets() で「📋 未返書・FAX未送信一覧」シートが自動生成されること');
+    assert(
+      String(dashSheet.getRange(1, 1).getValue()).includes('未返書・第一報FAX未送信 一覧ダッシュボード'),
+      '1行目にダッシュボードタイトルが設定されていること'
+    );
+    assert(
+      String(dashSheet.getRange(1, 11).getValue()).includes(ledgerSheetName),
+      '1行目の案内に参照台帳シート名が含まれること'
+    );
+
+    // KPI サマリー（D5〜D8）の COUNTIFS 数式検証
+    for (let r = 5; r <= 8; r++) {
+      const f = dashSheet.getRange(r, 4).getFormula();
+      assert(
+        f.includes('COUNTIFS') && f.includes(ledgerSheetName),
+        `KPI行(${r}行目)のD列に現在年度台帳を参照するCOUNTIFS数式が設定されていること`
+      );
+    }
+
+    // 担当医師別内訳（現役11名＋未割当（空欄）＋合計）
+    const expectedDoctors = Array.from(santeConfigDash.KINTONE.OUR_DOCTOR_OPTIONS);
+    assert.strictEqual(expectedDoctors.length, 11, '現役医師マスタが11名であること');
+    expectedDoctors.forEach((doc, idx) => {
+      const r = 4 + idx;
+      assert.strictEqual(dashSheet.getRange(r, 6).getValue(), doc, `${r}行目F列に医師「${doc}」が設定されていること`);
+      assert(dashSheet.getRange(r, 7).getFormula().includes('COUNTIFS'), `${r}行目G列に外来・検査COUNTIFSがあること`);
+      assert(dashSheet.getRange(r, 8).getFormula().includes('COUNTIFS'), `${r}行目H列に入院COUNTIFSがあること`);
+      assert.strictEqual(dashSheet.getRange(r, 9).getFormula(), `=G${r}+H${r}`, `${r}行目I列に合計数式があること`);
+    });
+    assert.strictEqual(dashSheet.getRange(15, 6).getValue(), '未割当（空欄）', '15行目に「未割当（空欄）」行があること');
+    assert.strictEqual(dashSheet.getRange(16, 6).getValue(), '合計', '16行目に「合計」行があること');
+    assert.strictEqual(dashSheet.getRange(16, 7).getFormula(), '=SUM(G4:G15)', '合計行G16がSUM(G4:G15)であること');
+
+    // 左ブロック（A18:L18, A19）＆ M列スペーサー ＆ 右ブロック（N18:T18, N19）
+    assert.deepStrictEqual(
+      dashSheet.getRange(18, 1, 1, 12).getValues()[0],
+      [
+        '区分',
+        '経過日数',
+        '受診日',
+        '形態',
+        '患者ID',
+        '患者氏名',
+        '連携先施設名',
+        '連携先医師名',
+        '当院担当診療科',
+        '担当医師',
+        '備考・連絡事項',
+        'kintoneレコードID',
+      ],
+      '左ブロック18行目ヘッダー（A18:L18）が仕様通りであること'
+    );
+    assert.strictEqual(dashSheet.getRange(18, 13).getValue(), '', 'M列（13列目）が空きスペーサーであること');
+    assert.deepStrictEqual(
+      dashSheet.getRange(18, 14, 1, 7).getValues()[0],
+      ['受診日', '形態', '患者ID', '患者氏名', '連携先施設名', '担当医師', '第一報URL'],
+      '右ブロック18行目ヘッダー（N18:T18）が仕様通りであること'
+    );
+
+    const a19Formula = dashSheet.getRange(19, 1).getFormula();
+    assert(
+      a19Formula.includes('FILTER') &&
+        a19Formula.includes('SORT') &&
+        a19Formula.includes(ledgerSheetName) &&
+        a19Formula.includes('🚨 外来・検査') &&
+        a19Formula.includes('🏥 入院') &&
+        a19Formula.includes('TODAY()') &&
+        a19Formula.includes('🎉 現在、未返書はありません'),
+      'A19に外来・検査優先・受診日昇順のFILTER/SORT動的数式と0件時メッセージが設定されていること'
+    );
+
+    const n19Formula = dashSheet.getRange(19, 14).getFormula();
+    assert(
+      n19Formula.includes('FILTER') &&
+        n19Formula.includes('SORT') &&
+        n19Formula.includes(ledgerSheetName) &&
+        n19Formula.includes('Q2:Q="未送信"') &&
+        n19Formula.includes('✅ 未送信の第一報FAXはありません'),
+      'N19に第一報FAX未送信（Q列="未送信"）のFILTER/SORT数式と0件時メッセージが設定されていること'
+    );
+
+    // A19:L の条件付き書式（#FCE8E6 / #FEF7E0 / #E8F0FE）
+    const dashRules = dashSheet.getConditionalFormatRules();
+    assert.strictEqual(dashRules.length, 3, 'A19:Lに3つの条件付き書式が設定されていること');
+    assert(
+      dashRules.some((r) => r.formulaVal === '=AND($A19="🚨 外来・検査",$B19>=14)' && r.bgVal === '#FCE8E6'),
+      '外来・検査14日以上に薄赤(#FCE8E6)条件付き書式が設定されていること'
+    );
+    assert(
+      dashRules.some((r) => r.formulaVal === '=$A19="🚨 外来・検査"' && r.bgVal === '#FEF7E0'),
+      '外来・検査に薄黄(#FEF7E0)条件付き書式が設定されていること'
+    );
+    assert(
+      dashRules.some((r) => r.formulaVal === '=$A19="🏥 入院"' && r.bgVal === '#E8F0FE'),
+      '入院に薄青(#E8F0FE)条件付き書式が設定されていること'
+    );
+
+    // メンテナンスメニュー登録確認
+    state.menuItems = [];
+    sandbox.onOpen();
+    assert(
+      state.menuItems.some(
+        (m) =>
+          m.menu === '⚙️ 初期設定・メンテナンス' &&
+          m.label === '📋 未返書・FAX未送信一覧シートを作成・更新' &&
+          m.fnName === 'setupUnrepliedDashboardSheet'
+      ),
+      'メンテナンスメニューに「📋 未返書・FAX未送信一覧シートを作成・更新」が追加されていること'
+    );
+    assert(
+      state.menuItems.some(
+        (m) =>
+          m.menu === '⚙️ 初期設定・メンテナンス' &&
+          m.label === '↕️ 連携台帳を受診日昇順に並び替え' &&
+          m.fnName === 'sortCurrentLedgerSheetManual'
+      ),
+      'メンテナンスメニューに「↕️ 連携台帳を受診日昇順に並び替え」が追加されていること'
+    );
+
+    recordPass(
+      '実運用ブラッシュアップ⑤ 台帳Q列ハイライト＆未返書・FAX未送信一覧ダッシュボード構築',
+      '台帳Q列に入力規則と未送信ハイライト(#FFF2CC)が設定され、📋 未返書・FAX未送信一覧タブにKPI・医師別11名集計・A19/N19横並びFILTER/SORT数式・3段階条件付き書式・新メニュー2項目が正しく構築されること'
     );
   }
 }
