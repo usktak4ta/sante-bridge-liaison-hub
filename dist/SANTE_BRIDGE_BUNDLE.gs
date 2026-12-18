@@ -4697,7 +4697,7 @@ function onOpen() {
         .createMenu('⚙️ 初期設定・メンテナンス')
         .addItem('📋 3タブ初期構築・フォーマット整備', 'setupAllSheets')
         .addItem('🔄 施設マスターをkintoneから今すぐ同期', 'syncFacilityMasterFromKintoneManual')
-        .addItem('⏰ 施設マスター自動同期トリガー設定（毎日 3:00）', 'setupFacilityMasterSyncTrigger')
+        .addItem('⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', 'setupFacilityMasterSyncTrigger')
         .addItem('⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', 'setupReminderScheduleTrigger')
         .addItem('📄 第一報Googleドキュメント標準テンプレート生成', 'handleCreateDefaultTemplateMenu')
         .addItem('🔑 スクリプトプロパティ初期化', 'initScriptPropertiesTemplate')
@@ -6513,7 +6513,7 @@ function testSlackWebhookConnection() {
 const FACILITY_MASTER_SYNC_TRIGGER_HANDLER = 'runScheduledFacilityMasterSync';
 
 /**
- * 定期実行トリガーから呼び出される施設マスター自動同期エントリポイント（毎日 3:00）
+ * 定期実行トリガーから呼び出される施設マスター自動同期エントリポイント（毎週月曜 3:00）
  */
 function runScheduledFacilityMasterSync() {
   return syncFacilityMasterFromKintone({ isManual: false });
@@ -6527,8 +6527,8 @@ function syncFacilityMasterFromKintoneManual() {
 }
 
 /**
- * メニュー「⚙️ 初期設定・メンテナンス > ⏰ 施設マスター自動同期トリガー設定（毎日 3:00）」用関数
- * 既存の同名トリガーを整理した上で、毎日午前3時台の定期実行トリガーを登録する
+ * メニュー「⚙️ 初期設定・メンテナンス > ⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）」用関数
+ * 既存の同名トリガーを整理した上で、毎週月曜午前3時台の定期実行トリガーを登録する
  */
 function setupFacilityMasterSyncTrigger() {
   const existingTriggers = ScriptApp.getProjectTriggers();
@@ -6540,14 +6540,15 @@ function setupFacilityMasterSyncTrigger() {
 
   ScriptApp.newTrigger(FACILITY_MASTER_SYNC_TRIGGER_HANDLER)
     .timeBased()
-    .everyDays(1)
+    .everyWeeks(1)
+    .onWeekDay(ScriptApp.WeekDay.MONDAY)
     .atHour(3)
     .create();
 
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (ss) {
     ss.toast(
-      '毎日 3:00 に kintone（施設マスター）から自動同期する定期トリガーを設定しました。',
+      '毎週月曜 3:00 に kintone（施設マスター）から自動同期する定期トリガーを設定しました。',
       '⏰ 定期トリガー登録完了',
       6
     );
