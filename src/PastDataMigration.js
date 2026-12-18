@@ -40,6 +40,7 @@ function isExcludedFromPastMigration(sheetName) {
     name === migrationSheetName ||
     name === SANTE_CONFIG.SHEETS.INPUT ||
     name === SANTE_CONFIG.SHEETS.FACILITY_MASTER ||
+    (SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD && name === SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
     name.endsWith(SANTE_CONFIG.SHEETS.LEDGER_SUFFIX)
   ) {
     return true;
@@ -205,15 +206,15 @@ function transformPastSheetRow(row, facilityMasterList) {
     .replace(/[\s\u3000]+/g, '')
     .trim();
 
-  // row[6]: 受入・送出形態（外来 / 入院 / 検査）
-  const visitType = normalizeVisitTypeValue(row[6]);
-
   // row[7], row[8]: 当院診療科・医師（現役11名・5診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 
   // row[9]: 返書日, row[10]: 済/未, row[12]: 問い合わせ, row[13]: 備考 → 4段階自動判定
   const statusInfo = classifyPastRecordReplyStatus(row[9], row[10], rawInquiry, rawRemarks);
+
+  // row[6]: 受入・送出形態（後方では「検査」を自動的に「外来」へ補正）
+  const visitType = normalizeVisitTypeForPhase(row[6], statusInfo.phase);
 
   // 備考・連絡事項の組み立て（問い合わせ・備考・部分一致施設名退避・退職医/他科退避）
   const remarkParts = [];
@@ -638,7 +639,10 @@ function sendPastDataToKintoneAppB(ss) {
     }
 
     const phaseVal = String(row[4] || row[3] || SANTE_CONFIG.PHASES.FORWARD).trim();
-    const visitTypeVal = String(row[5] || '').trim();
+    const rawVisitTypeVal = String(row[5] || '').trim();
+    const visitTypeVal = rawVisitTypeVal
+      ? normalizeVisitTypeForPhase(rawVisitTypeVal, phaseVal)
+      : '';
     const lookupKeyVal = String(row[6] || '').trim();
     const displayFacilityName = String(row[7] || '').trim(); // 連携先施設名_0（台帳記録用）
     const facilityDeptVal = String(row[8] || '').trim();

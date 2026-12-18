@@ -376,9 +376,32 @@ function applyLedgerSheetFormatting(sheet) {
   sheet.setFrozenRows(1);
   sheet.setFrozenColumns(5);
 
-  // N列（返書ステータス: 14列目）へのプルダウン入力規則・条件付き書式設定
+  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
+  const faxStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.FAX_STATUS; // 17 (Q列)
   const replyStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REPLY_STATUS; // 14 (N列)
   const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const faxStatusRange = sheet.getRange(2, faxStatusCol, maxRows - 1, 1);
+
+  const faxStatusValidation = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      [
+        SANTE_CONFIG.FAX_STATUS.UNSENT,
+        SANTE_CONFIG.FAX_STATUS.SENT,
+        SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED,
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  faxStatusRange.setDataValidation(faxStatusValidation);
+
+  const unsentFaxRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenTextEqualTo(SANTE_CONFIG.FAX_STATUS.UNSENT)
+    .setBackground('#FFF2CC')
+    .setRanges([faxStatusRange])
+    .build();
+
+  // N列（返書ステータス: 14列目）へのプルダウン入力規則・条件付き書式設定
   const statusRange = sheet.getRange(2, replyStatusCol, maxRows - 1, 1);
 
   const replyStatusValidation = SpreadsheetApp.newDataValidation()
@@ -413,14 +436,16 @@ function applyLedgerSheetFormatting(sheet) {
     .setRanges([statusRange])
     .build();
 
-  // 既存の他列ルールは維持しつつ、N列の重複ルールを防いで設定
+  // 既存の他列ルールは維持しつつ、N列・Q列の重複ルールを防いで設定
   const existingRules = sheet.getConditionalFormatRules() || [];
   const filteredRules = existingRules.filter((rule) => {
     const ranges = rule.getRanges();
-    return !ranges.some((r) => r.getColumn() === replyStatusCol);
+    return !ranges.some(
+      (r) => r.getColumn() === replyStatusCol || r.getColumn() === faxStatusCol
+    );
   });
 
-  filteredRules.push(uncreatedRule, completedRule, notRequiredRule);
+  filteredRules.push(uncreatedRule, completedRule, notRequiredRule, unsentFaxRule);
   sheet.setConditionalFormatRules(filteredRules);
 }
 
@@ -625,20 +650,23 @@ function isLock4UnrepliedForward(ledgerPhase, ledgerReplyStatus, ledgerReplyDate
 
 /**
  * 18行目（🎯 返書消込ターゲットID）の表示文字列を生成する
- * フォーマット: `kintone#<レコードID> / 台帳#<行番号> (<受診日>受診分)`
+ * フォーマット: `kintone#<レコードID> (<受診日>受診分)`
+ * （台帳ソート後もズレないよう行番号は含めない）
  * @param {string|number} kintoneRecordId
- * @param {number} ledgerRowNumber
- * @param {string} visitDate
+ * @param {number|string=} ledgerRowNumber 後方互換用の任意引数（2引数呼び出し時は visitDate として解釈）
+ * @param {string=} visitDate
  * @return {string}
  */
 function formatTargetRecordInfo(kintoneRecordId, ledgerRowNumber, visitDate) {
   const recId = String(kintoneRecordId || '').trim();
-  const dateStr = formatDateYMD(visitDate) || '日付不明';
-  return `kintone#${recId} / 台帳#${ledgerRowNumber} (${dateStr}受診分)`;
+  const rawDate = visitDate !== undefined ? visitDate : typeof ledgerRowNumber === 'string' ? ledgerRowNumber : '';
+  const dateStr = formatDateYMD(rawDate) || '日付不明';
+  return `kintone#${recId} (${dateStr}受診分)`;
 }
 
 /**
  * 18行目（🎯 返書消込ターゲットID）の文字列をパースし、消込に必要な識別子を抽出する
+ * 新書式 `kintone#<ID> (<受診日>受診分)` および旧書式 `kintone#<ID> / 台帳#<行番号> (<受診日>受診分)` の両対応
  * @param {string} targetInfoStr
  * @return {{
  *   kintoneRecordId: string,
@@ -989,7 +1017,54 @@ function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
 }
 
 /**
- * 年度別台帳タブの最下行へ新規登録レコード群を一括追記する
+ * 年度別連携台帳シートのデータ行（A2:R<lastRow>）を
+ * C列（受診日）昇順 → A列（kintoneレコードID）昇順で並び替える
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @return {boolean} ソートを実施した場合 true
+ */
+function sortLedgerSheetByVisitDate(sheet) {
+  if (!sheet) return false;
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 3) return false;
+
+  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 18 (A〜R列)
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const dataRange = sheet.getRange(2, 1, lastRow - 1, numCols);
+  const rows = dataRange.getValues();
+
+  rows.sort((a, b) => {
+    const dateA = formatDateYMD(a[idx.VISIT_DATE]);
+    const dateB = formatDateYMD(b[idx.VISIT_DATE]);
+    if (!dateA && dateB) return 1;
+    if (dateA && !dateB) return -1;
+    if (dateA !== dateB) {
+      return dateA.localeCompare(dateB);
+    }
+
+    const idStrA = String(
+      a[idx.KINTONE_RECORD_ID] !== undefined && a[idx.KINTONE_RECORD_ID] !== null
+        ? a[idx.KINTONE_RECORD_ID]
+        : ''
+    ).trim();
+    const idStrB = String(
+      b[idx.KINTONE_RECORD_ID] !== undefined && b[idx.KINTONE_RECORD_ID] !== null
+        ? b[idx.KINTONE_RECORD_ID]
+        : ''
+    ).trim();
+    const idNumA = /^\d+$/.test(idStrA) ? parseInt(idStrA, 10) : NaN;
+    const idNumB = /^\d+$/.test(idStrB) ? parseInt(idStrB, 10) : NaN;
+    if (!isNaN(idNumA) && !isNaN(idNumB) && idNumA !== idNumB) {
+      return idNumA - idNumB;
+    }
+    return idStrA.localeCompare(idStrB);
+  });
+
+  dataRange.setValues(rows);
+  return true;
+}
+
+/**
+ * 年度別台帳タブの最下行へ新規登録レコード群を一括追記し、受診日昇順で自動ソートする
  * @param {Array<{
  *   kintoneRecordId: string,
  *   registeredAt: string,
@@ -1072,16 +1147,20 @@ function appendRecordsToLedger(recordsToAppend, ss) {
     sheet
       .getRange(startRow, 1, rowValues.length, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
       .setValues(rowValues);
+
+    // 追記直後に受診日昇順 → kintoneレコードID昇順で自動並び替え
+    sortLedgerSheetByVisitDate(sheet);
   });
 
   return appendedMeta;
 }
 
 /**
- * 年度別台帳の指定行（またはkintoneレコードID一致行）の返書ステータス・返書日を更新する
+ * 年度別台帳の該当レコード（A列の kintoneレコードID 動的検索）の返書ステータス・返書日を更新する
+ * （台帳ソート後も安全に一致行を特定するため、常時 A列の kintoneレコードID 検索で更新行を決定する）
  * @param {Array<{
  *   kintoneRecordId: string,
- *   ledgerRowNumber: number,
+ *   ledgerRowNumber?: number,
  *   fiscalYear: number,
  *   replyDate: string
  * }>} updates
@@ -1093,49 +1172,50 @@ function updateLedgerReplyRecords(updates, ss) {
 
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
   const colNum = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM;
-  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   let updatedCount = 0;
 
   updates.forEach((upd) => {
-    const sheet = getOrCreateLedgerSheet(upd.fiscalYear, spreadsheet);
-    const lastRow = sheet.getLastRow();
-    if (lastRow < 2) return;
+    const targetId = String(upd.kintoneRecordId || '').trim();
+    if (!targetId) return;
 
-    let targetRow = upd.ledgerRowNumber;
-
-    // 指定行番号のkintoneレコードIDが一致するか検証し、ズレていればkintoneレコードIDで再検索
-    if (targetRow >= 2 && targetRow <= lastRow) {
-      const idAtRow = String(
-        sheet.getRange(targetRow, colNum.KINTONE_RECORD_ID).getValue() || ''
-      ).trim();
-      if (idAtRow !== String(upd.kintoneRecordId).trim()) {
-        targetRow = 0;
-      }
-    } else {
-      targetRow = 0;
+    const candidateSheets = [];
+    const primarySheet = getOrCreateLedgerSheet(upd.fiscalYear, spreadsheet);
+    if (primarySheet) candidateSheets.push(primarySheet);
+    if (upd.fiscalYear) {
+      const prevSheet = spreadsheet.getSheetByName(getLedgerSheetName(upd.fiscalYear - 1));
+      if (prevSheet) candidateSheets.push(prevSheet);
     }
 
-    if (targetRow === 0 && upd.kintoneRecordId) {
+    let matchedSheet = null;
+    let targetRow = 0;
+
+    for (let s = 0; s < candidateSheets.length; s++) {
+      const sheet = candidateSheets[s];
+      const lastRow = sheet.getLastRow();
+      if (lastRow < 2) continue;
+
       const idValues = sheet
         .getRange(2, colNum.KINTONE_RECORD_ID, lastRow - 1, 1)
         .getValues();
       for (let i = 0; i < idValues.length; i++) {
-        if (String(idValues[i][0]).trim() === String(upd.kintoneRecordId).trim()) {
+        if (String(idValues[i][0] || '').trim() === targetId) {
+          matchedSheet = sheet;
           targetRow = i + 2;
           break;
         }
       }
+      if (targetRow >= 2) break;
     }
 
-    if (targetRow >= 2) {
+    if (matchedSheet && targetRow >= 2) {
       // N列(14): 返書ステータス = "作成・送付完了", O列(15): 返書日 = 今回の日付
-      sheet
+      matchedSheet
         .getRange(targetRow, colNum.REPLY_STATUS, 1, 2)
         .setValues([[SANTE_CONFIG.REPLY_STATUS.COMPLETED, upd.replyDate]]);
       updatedCount++;
     } else {
       Logger.log(
-        `警告: 台帳上で消込対象レコードが見つかりませんでした (kintone#${upd.kintoneRecordId}, 行#${upd.ledgerRowNumber})`
+        `警告: 台帳上で消込対象レコードが見つかりませんでした (kintone#${targetId})`
       );
     }
   });
@@ -1644,4 +1724,316 @@ function syncFacilityMasterFromKintone(options) {
     }
     throw err;
   }
+}
+
+/**
+ * `📋 未返書・FAX未送信一覧` ダッシュボードタブを作成・更新する
+ * 現在年度の連携台帳（`getLedgerSheetName()`）を参照するリアルタイム数式（COUNTIFS / FILTER / SORT）で構成し、
+ * 左ブロック（A〜L: 未返書一覧）と右ブロック（N〜T: 第一報FAX未送信一覧）を横並び配置（M列スペーサー）にすることで
+ * 動的配列の `#REF!` 衝突を構造的に防止する
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {GoogleAppsScript.Spreadsheet.Sheet}
+ */
+function setupUnrepliedDashboardSheet(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const dashboardName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
+    '📋 未返書・FAX未送信一覧';
+  const ledgerSheetName = getLedgerSheetName();
+  const L = `'${ledgerSheetName.replace(/'/g, "''")}'`;
+
+  let sheet = spreadsheet.getSheetByName(dashboardName);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(dashboardName);
+  } else if (sheet.clear) {
+    sheet.clear();
+  }
+
+  // 1行目: タイトルバー＋案内
+  const titleRange = sheet.getRange(1, 1, 1, 10); // A1:J1
+  titleRange
+    .setValue('📋 未返書・第一報FAX未送信 一覧ダッシュボード')
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setFontSize(13);
+  if (titleRange.merge) titleRange.merge();
+
+  const noteRange = sheet.getRange(1, 11, 1, 10); // K1:T1
+  noteRange
+    .setValue(`※自動集計シートです。ステータス変更は「${ledgerSheetName}」タブで行ってください`)
+    .setBackground('#0F4C5C')
+    .setFontColor('#E0F2F1')
+    .setFontSize(10)
+    .setHorizontalAlignment('right');
+  if (noteRange.merge) noteRange.merge();
+
+  // 3〜9行目（A〜D列）: KPI サマリーカード
+  const kpiTitleRange = sheet.getRange(3, 1, 1, 4); // A3:D3
+  kpiTitleRange
+    .setValue('📊 KPI サマリー')
+    .setBackground('#1F4E78')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (kpiTitleRange.merge) kpiTitleRange.merge();
+
+  sheet
+    .getRange(4, 1, 1, 4)
+    .setValues([['指標', '', '', '件数']])
+    .setBackground('#D9E1F2')
+    .setFontWeight('bold');
+  if (sheet.getRange(4, 1, 1, 3).merge) sheet.getRange(4, 1, 1, 3).merge();
+  sheet.getRange(4, 4).setHorizontalAlignment('right');
+
+  const forwardStr = SANTE_CONFIG.PHASES.FORWARD;
+  const uncreatedStr = SANTE_CONFIG.REPLY_STATUS.UNCREATED;
+  const inpatientStr = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const unsentFaxStr = SANTE_CONFIG.FAX_STATUS.UNSENT;
+
+  const kpiItems = [
+    {
+      row: 5,
+      label: '⏳ 未返書 合計件数',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#F8F9FA',
+    },
+    {
+      row: 6,
+      label: '🚨 うち 外来・検査（要優先）',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#FEF7E0',
+    },
+    {
+      row: 7,
+      label: '🏥 うち 入院（経過フォロー）',
+      formula:
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      bg: '#E8F0FE',
+    },
+    {
+      row: 8,
+      label: '📠 第一報FAX 未送信件数',
+      formula: `=COUNTIFS(${L}!$Q$2:$Q,"${unsentFaxStr}")`,
+      bg: '#FFF2CC',
+    },
+  ];
+
+  kpiItems.forEach((item) => {
+    const labelRange = sheet.getRange(item.row, 1, 1, 3);
+    labelRange.setValue(item.label).setFontWeight('bold').setBackground(item.bg);
+    if (labelRange.merge) labelRange.merge();
+
+    sheet
+      .getRange(item.row, 4)
+      .setFormula(item.formula)
+      .setFontWeight('bold')
+      .setFontSize(12)
+      .setHorizontalAlignment('right')
+      .setBackground(item.bg);
+  });
+
+  const refLabelRange = sheet.getRange(9, 1, 1, 2);
+  refLabelRange.setValue('📚 参照台帳').setBackground('#F1F3F4').setFontWeight('bold');
+  if (refLabelRange.merge) refLabelRange.merge();
+  const refValRange = sheet.getRange(9, 3, 1, 2);
+  refValRange.setValue(ledgerSheetName).setBackground('#F1F3F4').setHorizontalAlignment('right');
+  if (refValRange.merge) refValRange.merge();
+
+  sheet
+    .getRange(3, 1, 7, 4)
+    .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
+
+  // 3〜16行目（F〜I列）: 担当医師別 未返書内訳表（現役11名＋未割当（空欄）＋合計）
+  sheet
+    .getRange(3, 6, 1, 4) // F3:I3
+    .setValues([['担当医師', '外来・検査', '入院', '合計']])
+    .setBackground('#1F4E78')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const doctors = SANTE_CONFIG.KINTONE.OUR_DOCTOR_OPTIONS || [];
+  const docStartRow = 4;
+  doctors.forEach((docName, idx) => {
+    const r = docStartRow + idx;
+    sheet.getRange(r, 6).setValue(docName);
+    sheet
+      .getRange(r, 7)
+      .setFormula(
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      );
+    sheet
+      .getRange(r, 8)
+      .setFormula(
+        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      );
+    sheet.getRange(r, 9).setFormula(`=G${r}+H${r}`).setFontWeight('bold');
+  });
+
+  // 未割当（空欄）行（15行目）
+  const unassignedRow = docStartRow + doctors.length; // 15
+  sheet.getRange(unassignedRow, 6).setValue('未割当（空欄）');
+  sheet
+    .getRange(unassignedRow, 7)
+    .setFormula(
+      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+    );
+  sheet
+    .getRange(unassignedRow, 8)
+    .setFormula(
+      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+    );
+  sheet.getRange(unassignedRow, 9).setFormula(`=G${unassignedRow}+H${unassignedRow}`).setFontWeight('bold');
+
+  // 合計行（16行目）
+  const totalRow = unassignedRow + 1; // 16
+  sheet
+    .getRange(totalRow, 6)
+    .setValue('合計')
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 7)
+    .setFormula(`=SUM(G${docStartRow}:G${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 8)
+    .setFormula(`=SUM(H${docStartRow}:H${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+  sheet
+    .getRange(totalRow, 9)
+    .setFormula(`=SUM(I${docStartRow}:I${unassignedRow})`)
+    .setFontWeight('bold')
+    .setBackground('#D9E1F2');
+
+  sheet
+    .getRange(3, 6, totalRow - 3 + 1, 4)
+    .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
+
+  // 17行目〜 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
+  const leftSectionHeader = sheet.getRange(17, 1, 1, 12); // A17:L17
+  leftSectionHeader
+    .setValue('🚨 未返書一覧（外来・検査優先・受診日昇順）')
+    .setBackground('#7F2B2B')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (leftSectionHeader.merge) leftSectionHeader.merge();
+
+  const unrepliedHeaders = [
+    '区分',
+    '経過日数',
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '連携先医師名',
+    '当院担当診療科',
+    '担当医師',
+    '備考・連絡事項',
+    'kintoneレコードID',
+  ];
+  sheet
+    .getRange(18, 1, 1, unrepliedHeaders.length) // A18:L18
+    .setValues([unrepliedHeaders])
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const unrepliedListFormula =
+    `=IFERROR(CHOOSECOLS(SORT(FILTER({` +
+    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}",2,1)),` +
+    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}","🏥 入院","🚨 外来・検査")),` +
+    `ARRAYFORMULA(IF(${L}!C2:C="","",IFERROR(INT(TODAY()-VALUE(${L}!C2:C)),""))),` +
+    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!K2:K,${L}!L2:L,${L}!M2:M,${L}!R2:R,${L}!A2:A` +
+    `},(${L}!F2:F="${forwardStr}")*((${L}!N2:N="${uncreatedStr}")+((${L}!N2:N="")*(${L}!O2:O="")))),` +
+    `1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13),` +
+    `"🎉 現在、未返書はありません")`;
+  sheet.getRange(19, 1).setFormula(unrepliedListFormula);
+
+  // 17行目〜 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
+  const rightSectionHeader = sheet.getRange(17, 14, 1, 7); // N17:T17
+  rightSectionHeader
+    .setValue('📠 第一報FAX未送信一覧（受診日昇順）')
+    .setBackground('#7F6000')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold');
+  if (rightSectionHeader.merge) rightSectionHeader.merge();
+
+  const unsentFaxHeaders = [
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '担当医師',
+    '第一報URL',
+  ];
+  sheet
+    .getRange(18, 14, 1, unsentFaxHeaders.length) // N18:T18
+    .setValues([unsentFaxHeaders])
+    .setBackground('#0F4C5C')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+
+  const unsentFaxListFormula =
+    `=IFNA(SORT(FILTER({` +
+    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!M2:M,${L}!P2:P` +
+    `},${L}!Q2:Q="${unsentFaxStr}"),1,TRUE),"✅ 未送信の第一報FAXはありません")`;
+  sheet.getRange(19, 14).setFormula(unsentFaxListFormula);
+
+  // 条件付き書式（A19:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
+  const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const unrepliedListRange = sheet.getRange(19, 1, maxRows - 18, 12);
+
+  const urgentOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=AND($A19="🚨 外来・検査",$B19>=14)')
+    .setBackground('#FCE8E6')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  const normalOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$A19="🚨 外来・検査"')
+    .setBackground('#FEF7E0')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  const inpatientRule = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$A19="🏥 入院"')
+    .setBackground('#E8F0FE')
+    .setRanges([unrepliedListRange])
+    .build();
+
+  sheet.setConditionalFormatRules([
+    urgentOutpatientRule,
+    normalOutpatientRule,
+    inpatientRule,
+  ]);
+
+  sheet.setColumnWidth(13, 24); // M列スペーサー
+  sheet.setFrozenRows(18);
+
+  if (!ss && spreadsheet) {
+    spreadsheet.toast(
+      `「${dashboardName}」を ${ledgerSheetName} 参照で作成・更新しました。`,
+      '📋 ダッシュボード更新完了',
+      6
+    );
+  }
+
+  return sheet;
 }

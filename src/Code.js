@@ -30,6 +30,8 @@ function onOpen() {
       ui
         .createMenu('⚙️ 初期設定・メンテナンス')
         .addItem('📋 3タブ初期構築・フォーマット整備', 'setupAllSheets')
+        .addItem('📋 未返書・FAX未送信一覧シートを作成・更新', 'setupUnrepliedDashboardSheet')
+        .addItem('↕️ 連携台帳を受診日昇順に並び替え', 'sortCurrentLedgerSheetManual')
         .addItem('🔄 施設マスターをkintoneから今すぐ同期', 'syncFacilityMasterFromKintoneManual')
         .addItem('⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', 'setupFacilityMasterSyncTrigger')
         .addItem('⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', 'setupReminderScheduleTrigger')
@@ -212,6 +214,26 @@ function normalizeVisitTypeValue(rawType) {
 }
 
 /**
+ * 連携フェーズに応じて受入・送出形態を正規化する
+ * - 後方（逆紹介・送出）では「検査」を自動的に「外来」へ補正する（「入院」は維持）
+ * - 前方等（後方以外）では「外来」「入院」「検査」を許可する
+ *
+ * @param {string} rawVisitType
+ * @param {string} phase
+ * @return {string}
+ */
+function normalizeVisitTypeForPhase(rawVisitType, phase) {
+  const normalizedType = normalizeVisitTypeValue(rawVisitType);
+  const phaseStr = String(phase || '').trim();
+  const isBackward =
+    phaseStr === SANTE_CONFIG.PHASES.BACKWARD || phaseStr.startsWith('後方');
+  if (isBackward && normalizedType === SANTE_CONFIG.VISIT_TYPES.EXAM) {
+    return SANTE_CONFIG.VISIT_TYPES.OUTPATIENT;
+  }
+  return normalizedType;
+}
+
+/**
  * 連携フェーズと備考・連絡事項から、新規登録時の初期「返書ステータス」を決定する
  * - 前方（紹介・受入）かつ備考が /(返書不要|書かない|返書なし|記載不要)/ にマッチ: 返書不要（医師判断）
  * - 前方（紹介・受入）で上記以外: 未作成
@@ -273,8 +295,9 @@ function normalizeRawJsonRecord(rawItem) {
   const phase = normalizePhaseValue(
     pick(['連携フェーズ', 'phase', '区分', '種別', '紹介区分', 'フェーズ'])
   );
-  const visitType = normalizeVisitTypeValue(
-    pick(['受入・送出形態', '受入形態', '送出形態', '形態', 'visitType', 'visit_type', '入院外来区分'])
+  const visitType = normalizeVisitTypeForPhase(
+    pick(['受入・送出形態', '受入形態', '送出形態', '形態', 'visitType', 'visit_type', '入院外来区分']),
+    phase
   );
   const facilityName = pick([
     '連携先施設名',
@@ -757,14 +780,15 @@ function readAllInputColumns(inputSheet) {
       continue;
     }
 
+    const normalizedPhase = normalizePhaseValue(phase);
     columns.push({
       colNumber: startCol + c,
       syncStatus: String(values[0][c] || '').trim(),
       visitDate: visitDate,
       patientId: patientId,
       patientName: patientName,
-      phase: normalizePhaseValue(phase),
-      visitType: normalizeVisitTypeValue(values[5][c]),
+      phase: normalizedPhase,
+      visitType: normalizeVisitTypeForPhase(values[5][c], normalizedPhase),
       facilityName: facilityName,
       facilityDept: String(values[7][c] || '').trim(),
       facilityDoctor: String(values[8][c] || '').trim(),
@@ -991,6 +1015,12 @@ function executeBatchProcess() {
           faxStatus = SANTE_CONFIG.FAX_STATUS.UNSENT;
         }
 
+        const normalizedVisitType = normalizeVisitTypeForPhase(colData.visitType, colData.phase);
+        if (normalizedVisitType !== colData.visitType) {
+          colData.visitType = normalizedVisitType;
+          inputSheet.getRange(rows.VISIT_TYPE, colData.colNumber).setValue(normalizedVisitType);
+        }
+
         return {
           _colData: colData,
           _matchType: resolved.matchType,
@@ -999,7 +1029,7 @@ function executeBatchProcess() {
           patientId: colData.patientId,
           patientName: colData.patientName,
           phase: colData.phase,
-          visitType: colData.visitType,
+          visitType: normalizedVisitType,
           lookupKey: resolved.lookupKey,
           facilityName: officialFacilityName,
           facilityDept: colData.facilityDept,
@@ -1804,7 +1834,51 @@ function setupAllSheets() {
     masterSheet.setFrozenRows(1);
   }
 
-  ss.toast('3タブ構成（紹介・逆紹介入力 / 年度別連携台帳 / 施設マスター）の整備が完了しました。', '📋 初期構築完了', 6);
+  // 4. タブ④: 📋 未返書・FAX未送信一覧 ダッシュボード
+  setupUnrepliedDashboardSheet(ss);
+
+  ss.toast(
+    '全タブ（紹介・逆紹介入力 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧）の整備が完了しました。',
+    '📋 初期構築完了',
+    6
+  );
+}
+
+/**
+ * メニュー「⚙️ 初期設定・メンテナンス > ↕️ 連携台帳を受診日昇順に並び替え」用関数
+ * 現在年度の連携台帳シートのデータ行を C列（受診日）昇順 → A列（kintoneレコードID）昇順で並び替える
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {boolean}
+ */
+function sortCurrentLedgerSheetManual(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const ledgerSheetName = getLedgerSheetName();
+  const ledgerSheet = spreadsheet.getSheetByName(ledgerSheetName);
+  if (!ledgerSheet) {
+    spreadsheet.toast(
+      `現在年度の連携台帳シート「${ledgerSheetName}」が見つかりません。`,
+      '⚠️ 並び替え不可',
+      6
+    );
+    return false;
+  }
+
+  const sorted = sortLedgerSheetByVisitDate(ledgerSheet);
+  if (sorted) {
+    spreadsheet.toast(
+      `「${ledgerSheetName}」を受診日昇順（同日はkintoneレコードID昇順）に並び替えました。`,
+      '↕️ 台帳並び替え完了',
+      6
+    );
+  } else {
+    spreadsheet.toast(
+      `「${ledgerSheetName}」のデータ行が2件未満のため並び替えをスキップしました。`,
+      'ℹ️ 台帳並び替え',
+      5
+    );
+  }
+  return sorted;
 }
 
 /**

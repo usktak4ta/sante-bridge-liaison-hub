@@ -94,7 +94,51 @@ function cleanDoctorDisplayName(rawDoctor, fallbackText) {
 }
 
 /**
- * 当年度および前年度の連携台帳シートを走査し、未返書の前方紹介レコードをすべて抽出する
+ * 当年度＋前年度の連携台帳（または渡されたレコード配列）から
+ * 第一報FAX送信状況（Q列）が「未送信」の件数を集計する
+ *
+ * @param {Array<Array<*>|Object>|Date=} recordsOrBaseDate レコード配列（純粋関数呼び出し）または基準日
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {number} FAX未送信件数
+ */
+function countUnsentFirstReportFax(recordsOrBaseDate, ss) {
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const unsentStatus = SANTE_CONFIG.FAX_STATUS.UNSENT;
+  let count = 0;
+
+  if (Array.isArray(recordsOrBaseDate)) {
+    recordsOrBaseDate.forEach((rec) => {
+      if (!rec) return;
+      const faxStatus = Array.isArray(rec)
+        ? String(rec[idx.FAX_STATUS] || '').trim()
+        : String(rec.faxStatus || rec['FAX送信状況'] || '').trim();
+      if (faxStatus === unsentStatus) {
+        count++;
+      }
+    });
+    return count;
+  }
+
+  const nowDate = recordsOrBaseDate || new Date();
+  const candidateSheets = getCandidateLedgerSheets(nowDate, ss);
+  candidateSheets.forEach(({ sheet }) => {
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return;
+    const values = sheet
+      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
+      .getValues();
+    for (let i = 0; i < values.length; i++) {
+      if (String(values[i][idx.FAX_STATUS] || '').trim() === unsentStatus) {
+        count++;
+      }
+    }
+  });
+
+  return count;
+}
+
+/**
+ * 当年度および前年度の連携台帳シートを走査し、未返書の前方紹介レコードおよびFAX未送信件数を抽出する
  *
  * 抽出条件:
  * - ロック4（`isLock4UnrepliedForward`）を満たす（F列が前方紹介、O列返書日が空欄、
@@ -107,9 +151,14 @@ function cleanDoctorDisplayName(rawDoctor, fallbackText) {
  * @param {string=} trackingStartDateOverride カットオフ開始日（YYYY-MM-DD）の検証用オーバーライド
  * @return {{
  *   totalCount: number,
+ *   outpatientExamCount: number,
+ *   inpatientCount: number,
  *   over14DaysCount: number,
  *   over7DaysCount: number,
  *   under7DaysCount: number,
+ *   unsentFaxCount: number,
+ *   outpatientExamItems: Array<Object>,
+ *   inpatientItems: Array<Object>,
  *   groupedByDoctor: Array<{
  *     doctorName: string,
  *     items: Array<{
@@ -205,6 +254,24 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
     }
   });
 
+  // 外来・検査（要優先）と入院（経過フォロー）に分離し、それぞれ受診日昇順（古い順＝経過日数が長い順）に並べる
+  const sortByVisitDateAsc = (a, b) => {
+    if (a.visitDate !== b.visitDate) {
+      return a.visitDate.localeCompare(b.visitDate);
+    }
+    if (b.elapsedDays !== a.elapsedDays) {
+      return b.elapsedDays - a.elapsedDays;
+    }
+    return a.rowNumber - b.rowNumber;
+  };
+  const inpatientType = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const outpatientExamItems = extractedItems
+    .filter((item) => item.visitType !== inpatientType)
+    .sort(sortByVisitDateAsc);
+  const inpatientItems = extractedItems
+    .filter((item) => item.visitType === inpatientType)
+    .sort(sortByVisitDateAsc);
+
   // 当院担当医師（M列）ごとにグルーピング
   const doctorMap = new Map();
   extractedItems.forEach((item) => {
@@ -239,18 +306,25 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
     return b.items.length - a.items.length;
   });
 
+  const unsentFaxCount = countUnsentFirstReportFax(nowDate, ss);
+
   return {
     totalCount: extractedItems.length,
+    outpatientExamCount: outpatientExamItems.length,
+    inpatientCount: inpatientItems.length,
     over14DaysCount: over14DaysCount,
     over7DaysCount: over7DaysCount,
     under7DaysCount: under7DaysCount,
+    unsentFaxCount: unsentFaxCount,
+    outpatientExamItems: outpatientExamItems,
+    inpatientItems: inpatientItems,
     groupedByDoctor: groupedByDoctor,
   };
 }
 
 /**
  * LINE WORKS向けにMarkdown記号（* 等）を一切含まないプレーンテキスト＋絵文字・罫線形式で
- * 未返書リマインドメッセージを構築する
+ * 未返書リマインドメッセージ（「外来・検査」と「入院」の2セクション分離＋第一報FAX未送信アラート）を構築する
  *
  * @param {ReturnType<typeof extractUnrepliedReferrals>} reportData
  * @param {Date=} baseDate
@@ -258,53 +332,121 @@ function extractUnrepliedReferrals(baseDate, ss, trackingStartDateOverride) {
  */
 function buildUnrepliedReminderPlainText(reportData, baseDate) {
   const dateHeader = formatDateWithJapaneseWeekday(baseDate || new Date());
-  const total = reportData.totalCount;
-  const over14 = reportData.over14DaysCount;
-  const over7Total = reportData.over14DaysCount + reportData.over7DaysCount;
+  const total = reportData.totalCount || 0;
+  const over14 = reportData.over14DaysCount || 0;
+  const unsentFaxCount = Number(reportData.unsentFaxCount || 0);
+
+  // 外来・検査 / 入院リストを準備（groupedByDoctor のみ渡された場合も後方互換で自動分離）
+  const inpatientType = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
+  const sortByVisitDateAsc = (a, b) => {
+    const da = String(a.visitDate || '');
+    const db = String(b.visitDate || '');
+    if (da !== db) return da.localeCompare(db);
+    return (b.elapsedDays || 0) - (a.elapsedDays || 0);
+  };
+
+  let outpatientExamItems;
+  let inpatientItems;
+  if (
+    Array.isArray(reportData.outpatientExamItems) &&
+    Array.isArray(reportData.inpatientItems)
+  ) {
+    outpatientExamItems = reportData.outpatientExamItems.slice().sort(sortByVisitDateAsc);
+    inpatientItems = reportData.inpatientItems.slice().sort(sortByVisitDateAsc);
+  } else {
+    const allItems = [];
+    (reportData.groupedByDoctor || []).forEach((g) => {
+      (g.items || []).forEach((item) => allItems.push(item));
+    });
+    outpatientExamItems = allItems
+      .filter((item) => item.visitType !== inpatientType)
+      .sort(sortByVisitDateAsc);
+    inpatientItems = allItems
+      .filter((item) => item.visitType === inpatientType)
+      .sort(sortByVisitDateAsc);
+  }
 
   const lines = [
     '━━━━━━━━━━━━━━━━━━━━',
     '📋 【地域連携室】紹介患者 返書未作成リマインド',
     `集計日: ${dateHeader}`,
-    `未作成合計: ${total}件（うち14日以上経過: ${over14}件 / 7日以上経過: ${over7Total}件）`,
+    `未作成合計: ${total}件（外来・検査: ${outpatientExamItems.length}件 / 入院: ${inpatientItems.length}件 / 14日以上経過: ${over14}件）`,
     '━━━━━━━━━━━━━━━━━━━━',
   ];
+
+  const appendFaxAlertIfNeeded = () => {
+    if (unsentFaxCount > 0) {
+      lines.push('');
+      lines.push(
+        `📠 第一報FAX未送信：${unsentFaxCount}件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）`
+      );
+    }
+  };
 
   if (total === 0) {
     lines.push('');
     lines.push('✅ 現在、未返書の前方紹介案件はありません。');
+    appendFaxAlertIfNeeded();
     lines.push('━━━━━━━━━━━━━━━━━━━━');
     return lines.join('\n');
   }
 
   lines.push('🚨:14日以上経過(至急) ⚠️:7〜13日経過 📌:7日未満');
 
-  reportData.groupedByDoctor.forEach((group) => {
+  const appendSection = (sectionTitle, items) => {
     lines.push('');
     lines.push('────────────────────');
-    lines.push(`■ ${group.doctorName} 先生（${group.items.length}件）`);
+    lines.push(`${sectionTitle}（${items.length}件）`);
     lines.push('────────────────────');
 
-    group.items.forEach((item, idx) => {
+    if (items.length === 0) {
+      lines.push('該当なし');
+      return;
+    }
+
+    items.forEach((item, idx) => {
       if (idx > 0) {
         lines.push('');
       }
+      const ourDocLabel =
+        item.ourDoctor && item.ourDoctor !== '担当医未定'
+          ? `${item.ourDoctor}先生`
+          : '担当医未定';
       lines.push(
-        `${item.badge} ${item.visitDateShort}受診(${item.elapsedDays}日経過) [${item.visitType}]`
+        `${item.badge} ${item.visitDateShort}受診(${item.elapsedDays}日経過) [${item.visitType || '外来'}] 担当:${ourDocLabel}`
       );
       lines.push(`ID:${item.patientId} ${item.patientName} 様`);
       lines.push(`紹介元: ${item.facilityName} ${item.facilityDoctor}先生`);
     });
-  });
+  };
+
+  appendSection('🚨【要優先】外来・検査の未返書', outpatientExamItems);
+  appendSection('🏥【経過フォロー】入院の未返書', inpatientItems);
 
   lines.push('');
   lines.push('━━━━━━━━━━━━━━━━━━━━');
+  if (unsentFaxCount > 0) {
+    lines.push(
+      `📠 第一報FAX未送信：${unsentFaxCount}件（台帳Q列／📋 未返書・FAX未送信一覧をご確認ください）`
+    );
+    lines.push('────────────────────');
+  }
   lines.push('💡 作成済みの返書（経過・結果報告）または逆紹介状は、');
   lines.push('スキャンしてGemini JSONをC2セルへ貼り付けると');
   lines.push('5重ロック照合によりkintone・連携台帳から自動消込されます。');
   lines.push('━━━━━━━━━━━━━━━━━━━━');
 
   return lines.join('\n');
+}
+
+/**
+ * LINE WORKS 向け未返書リマインドメッセージ構築関数のエイリアス
+ * @param {ReturnType<typeof extractUnrepliedReferrals>} reportData
+ * @param {Date=} baseDate
+ * @return {string}
+ */
+function buildLineWorksReminderMessage(reportData, baseDate) {
+  return buildUnrepliedReminderPlainText(reportData, baseDate);
 }
 
 /**
@@ -462,20 +604,25 @@ function sendLineWorksBotMessage(plainTextMessage) {
 }
 
 /**
- * 未返書リストを抽出し、LINE WORKS Bot および Slack へリマインド通知を送信するメイン関数
+ * 未返書リストおよび第一報FAX未送信件数を抽出し、LINE WORKS Bot および Slack へリマインド通知を送信するメイン関数
+ * @param {Date=} baseDate
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
  * @return {{
  *   totalCount: number,
+ *   outpatientExamCount: number,
+ *   inpatientCount: number,
  *   over14DaysCount: number,
  *   over7DaysCount: number,
+ *   unsentFaxCount: number,
  *   lineWorksSent: boolean,
  *   slackSent: boolean,
  *   messageText: string
  * }}
  */
-function executeUnrepliedReminderNotification() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const nowDate = new Date();
-  const reportData = extractUnrepliedReferrals(nowDate, ss);
+function executeUnrepliedReminderNotification(baseDate, ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const nowDate = baseDate || new Date();
+  const reportData = extractUnrepliedReferrals(nowDate, spreadsheet);
   const messageText = buildUnrepliedReminderPlainText(reportData, nowDate);
 
   let lineWorksSent = false;
@@ -486,27 +633,46 @@ function executeUnrepliedReminderNotification() {
     Logger.log(`LINE WORKS送信エラー: ${lwErr.message}`);
   }
 
-  // Slack Webhook が設定されている場合は件数のみ通知（氏名・ID・施設名・医師名は送らない）
-  const slackSummaryText = `返書未作成 ${reportData.totalCount}件（うち期限超過 ${reportData.over14DaysCount}件）。詳細はLINE WORKSを確認`;
+  // Slack Webhook が設定されている場合は件数のみ通知（氏名・ID・施設名・医師名は一切送らない）
+  const slackSummaryText =
+    `返書未作成 ${reportData.totalCount}件（うち期限超過 ${reportData.over14DaysCount}件）。詳細はLINE WORKSを確認` +
+    (reportData.unsentFaxCount > 0
+      ? ` / 第一報FAX未送信 ${reportData.unsentFaxCount}件`
+      : '');
   const slackSent = sendSlackNotification(
     '紹介患者 返書未作成リマインド',
     slackSummaryText,
-    reportData.over14DaysCount > 0 ? 'WARNING' : 'INFO',
+    reportData.over14DaysCount > 0 || reportData.unsentFaxCount > 0 ? 'WARNING' : 'INFO',
     {
       未作成合計: `${reportData.totalCount}件`,
+      '外来・検査（要優先）': `${reportData.outpatientExamCount}件`,
+      '入院（経過フォロー）': `${reportData.inpatientCount}件`,
       '14日以上経過(🚨)': `${reportData.over14DaysCount}件`,
       '7〜13日経過(⚠️)': `${reportData.over7DaysCount}件`,
+      '第一報FAX未送信(📠)': `${reportData.unsentFaxCount}件`,
     }
   );
 
   return {
     totalCount: reportData.totalCount,
+    outpatientExamCount: reportData.outpatientExamCount,
+    inpatientCount: reportData.inpatientCount,
     over14DaysCount: reportData.over14DaysCount,
     over7DaysCount: reportData.over7DaysCount,
+    unsentFaxCount: reportData.unsentFaxCount,
     lineWorksSent: lineWorksSent,
     slackSent: slackSent,
     messageText: messageText,
   };
+}
+
+/**
+ * 定期リマインド通知メイン関数のエイリアス
+ * @param {Date=} baseDate
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ */
+function sendUnrepliedReminders(baseDate, ss) {
+  return executeUnrepliedReminderNotification(baseDate, ss);
 }
 
 /**
@@ -543,12 +709,12 @@ function sendUnrepliedRemindersManual() {
       : '通知先プロパティ(LW_* / SLACK_WEBHOOK_URL)が未設定のためログ出力のみ完了しました';
 
   ss.toast(
-    `未返書合計: ${result.totalCount}件（14日以上: ${result.over14DaysCount}件）を抽出し、${channelSummary}。`,
+    `未返書合計: ${result.totalCount}件（外来・検査: ${result.outpatientExamCount}件 / 入院: ${result.inpatientCount}件 / 14日以上: ${result.over14DaysCount}件 / FAX未送信: ${result.unsentFaxCount}件）を抽出し、${channelSummary}。`,
     '📢 未返書リマインド完了',
     8
   );
   Logger.log(
-    `返書未作成 ${result.totalCount}件（うち期限超過 ${result.over14DaysCount}件 / 7〜13日経過 ${result.over7DaysCount}件）`
+    `返書未作成 ${result.totalCount}件（外来・検査 ${result.outpatientExamCount}件 / 入院 ${result.inpatientCount}件 / 期限超過 ${result.over14DaysCount}件 / 7〜13日経過 ${result.over7DaysCount}件 / 第一報FAX未送信 ${result.unsentFaxCount}件）`
   );
 }
 
