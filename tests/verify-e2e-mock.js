@@ -435,6 +435,10 @@ const sandbox = {
       }
       // kintone REST API
       if (url.includes('/k/v1/records.json')) {
+        const reqMethod = String((options && options.method) || 'get').toLowerCase();
+        if (reqMethod === 'get' && typeof state.kintoneGetHandler === 'function') {
+          return state.kintoneGetHandler(url, options);
+        }
         state.kintoneCallCounter = (state.kintoneCallCounter || 0) + 1;
         if (
           state.failOnKintoneCallNumber &&
@@ -468,6 +472,44 @@ const sandbox = {
       };
     },
   },
+  ScriptApp: {
+    WeekDay: { MONDAY: 'MONDAY', THURSDAY: 'THURSDAY' },
+    getProjectTriggers: () => (state.triggers || []).slice(),
+    deleteTrigger: (trigger) => {
+      state.triggers = (state.triggers || []).filter((t) => t !== trigger);
+    },
+    newTrigger: (handlerFunction) => {
+      const triggerSpec = {
+        handlerFunction,
+        everyDaysCount: null,
+        weekDay: null,
+        hour: null,
+        getHandlerFunction: () => handlerFunction,
+      };
+      const timeBuilder = {
+        everyDays: (days) => {
+          triggerSpec.everyDaysCount = days;
+          return timeBuilder;
+        },
+        onWeekDay: (wd) => {
+          triggerSpec.weekDay = wd;
+          return timeBuilder;
+        },
+        atHour: (h) => {
+          triggerSpec.hour = h;
+          return timeBuilder;
+        },
+        create: () => {
+          if (!state.triggers) state.triggers = [];
+          state.triggers.push(triggerSpec);
+          return triggerSpec;
+        },
+      };
+      return {
+        timeBased: () => timeBuilder,
+      };
+    },
+  },
   SpreadsheetApp: {
     BorderStyle: { SOLID: 'SOLID', SOLID_MEDIUM: 'SOLID_MEDIUM' },
     newDataValidation: () => {
@@ -485,33 +527,42 @@ const sandbox = {
     },
     newConditionalFormatRule: () => {
       let textVal = '';
+      let formulaVal = '';
       let bgVal = '';
       let ruleRanges = [];
+      const chain = {
+        setBackground: (bg) => {
+          bgVal = bg;
+          return chain;
+        },
+        setRanges: (r) => {
+          ruleRanges = r;
+          return chain;
+        },
+        build: () => ({
+          textVal,
+          formulaVal,
+          bgVal,
+          getRanges: () => ruleRanges,
+        }),
+      };
       return {
         whenTextEqualTo: (t) => {
           textVal = t;
-          return {
-            setBackground: (bg) => {
-              bgVal = bg;
-              return {
-                setRanges: (r) => {
-                  ruleRanges = r;
-                  return {
-                    build: () => ({
-                      textVal,
-                      bgVal,
-                      getRanges: () => ruleRanges,
-                    }),
-                  };
-                },
-              };
-            },
-          };
+          return chain;
+        },
+        whenFormulaSatisfied: (f) => {
+          formulaVal = f;
+          return chain;
         },
       };
     },
     getActiveSpreadsheet: () => state.activeSpreadsheet,
-    getUi: () => ({
+    getUi: () => {
+      if (state.throwOnGetUi) {
+        throw new Error('Cannot call SpreadsheetApp.getUi() from this context.');
+      }
+      return {
       ButtonSet: { OK: 'OK', YES_NO: 'YES_NO' },
       Button: { OK: 'OK', YES: 'YES', NO: 'NO' },
       alert: (title, prompt, buttonSet) => {
@@ -547,7 +598,8 @@ const sandbox = {
         };
         return menuObj;
       },
-    }),
+      };
+    },
   },
 };
 
@@ -3390,6 +3442,423 @@ function recordPass(category, description) {
     recordPass(
       '改修④ 対象外フェーズ展開時ステータス明示',
       '報告書・お手紙／教示依頼（照会）／その他（介護連携・対診）が展開時に「⏭ 連携対象外（確認済）」と表示され、一括実行時にPOST/PUTされず完了クリアされること'
+    );
+  }
+}
+
+// ============================================================================
+// 4.7. kintone 施設マスター自動同期（App ID: 175・IDシーク・重複統合・旧称退避・空キー温存・安全ガード）
+// ============================================================================
+{
+  // (1) デフォルトApp ID(175)・トークン未設定エラー・複数ページ(500件超=503件)IDシーク結合検証
+  {
+    const prevMasterToken = state.props.KINTONE_API_TOKEN_MASTER;
+    const prevMasterAppId = state.props.KINTONE_MASTER_APP_ID;
+    delete state.props.KINTONE_MASTER_APP_ID;
+    delete state.props.KINTONE_API_TOKEN_MASTER;
+
+    // KINTONE_MASTER_APP_ID 未設定時はデフォルト '175' を返却すること
+    assert.strictEqual(
+      sandbox.getSecretConfig().kintoneMasterAppId,
+      '175',
+      'KINTONE_MASTER_APP_ID 未設定時はデフォルト "175" が返ること'
+    );
+
+    // KINTONE_API_TOKEN_MASTER 未設定時は分かりやすいエラーを投げること
+    let missingTokenErr = null;
+    try {
+      sandbox.fetchAllFacilityMasterRecordsFromKintone();
+    } catch (e) {
+      missingTokenErr = e;
+    }
+    assert(
+      missingTokenErr && missingTokenErr.message.includes('KINTONE_API_TOKEN_MASTER'),
+      'KINTONE_API_TOKEN_MASTER 未設定時は設定を促すエラーが投げられること'
+    );
+
+    // 503件（Page 1: 500件, Page 2: 3件）のIDシーク取得検証
+    state.props.KINTONE_API_TOKEN_MASTER = 'dummy-master-token-175';
+    state.httpRequests.length = 0;
+
+    const makeKintoneRec = (idNum) => ({
+      レコード番号: { value: String(idNum) },
+      更新用キー: { value: `FAC-${String(idNum).padStart(4, '0')}` },
+      施設名: { value: `ダミー医療機関${idNum}` },
+      '法人名・会社名': { value: `ダミー法人${idNum}` },
+      住所: { value: `ダミー住所${idNum}` },
+      FAX番号: { value: `0952-00-${String(idNum).padStart(4, '0')}` },
+    });
+
+    const page1Records = Array.from({ length: 500 }, (_, i) => makeKintoneRec(i + 1));
+    const page2Records = [makeKintoneRec(501), makeKintoneRec(502), makeKintoneRec(503)];
+    let pageCalls = 0;
+
+    state.kintoneGetHandler = (url, options) => {
+      pageCalls++;
+      assert.strictEqual(
+        options.headers['X-Cybozu-API-Token'],
+        'dummy-master-token-175',
+        'KINTONE_API_TOKEN_MASTER が X-Cybozu-API-Token ヘッダーに使われること'
+      );
+      assert.strictEqual(
+        options.contentType,
+        undefined,
+        'kintone GET リクエストに不要な contentType を付与しないこと'
+      );
+      const decodedUrl = decodeURIComponent(url);
+      assert(decodedUrl.includes('app=175'), 'デフォルトの App ID 175 が指定されること');
+      ['レコード番号', '更新用キー', '施設名', '法人名・会社名', '住所', 'FAX番号'].forEach(
+        (fieldCode) => {
+          assert(decodedUrl.includes(fieldCode), `fields クエリに「${fieldCode}」が含まれること`);
+        }
+      );
+
+      if (pageCalls === 1) {
+        assert(
+          decodedUrl.includes('レコード番号 > 0 order by レコード番号 asc limit 500'),
+          '1ページ目は レコード番号 > 0 order by レコード番号 asc limit 500 であること'
+        );
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ records: page1Records }),
+        };
+      }
+      if (pageCalls === 2) {
+        assert(
+          decodedUrl.includes('レコード番号 > 500 order by レコード番号 asc limit 500'),
+          '2ページ目は レコード番号 > 500 order by レコード番号 asc limit 500 であること'
+        );
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ records: page2Records }),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: [] }),
+      };
+    };
+
+    const fetchedAll = sandbox.fetchAllFacilityMasterRecordsFromKintone();
+    assert.strictEqual(pageCalls, 2, '503件取得時にちょうど2ページ分のリクエストで完了すること');
+    assert.strictEqual(fetchedAll.length, 503, '2ページ分（500+3件）がすべて結合されること');
+    assert.strictEqual(fetchedAll[0].lookupKey, 'FAC-0001');
+    assert.strictEqual(fetchedAll[502].lookupKey, 'FAC-0503');
+    assert.strictEqual(fetchedAll[502].officialName, 'ダミー医療機関503');
+
+    state.kintoneGetHandler = null;
+    if (prevMasterToken !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterToken;
+    else delete state.props.KINTONE_API_TOKEN_MASTER;
+    if (prevMasterAppId !== undefined) state.props.KINTONE_MASTER_APP_ID = prevMasterAppId;
+    else delete state.props.KINTONE_MASTER_APP_ID;
+
+    recordPass(
+      '施設マスター同期① 複数ページIDシーク取得',
+      'KINTONE_MASTER_APP_ID デフォルト175・KINTONE_API_TOKEN_MASTER 認証・必要6項目fields指定・500件超（503件）のIDシーク複数ページ結合が正常動作すること'
+    );
+  }
+
+  // (2) 重複統合・改称時の旧称自動退避（空き列／G列追記）・空キー手動仮登録行の温存と統合・余剰行クリア・A列重複条件付き書式
+  {
+    const prevMasterToken = state.props.KINTONE_API_TOKEN_MASTER;
+    state.props.KINTONE_API_TOKEN_MASTER = 'dummy-master-token-175';
+
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+
+    // 既存シートに7行投入（同一キー重複2行、改称2パターン[空きあり/3列満杯]、空キー手動仮登録2行[温存1/kintone一致統合1]）
+    masterSheet.getRange(2, 1, 7, 7).setValues([
+      // Row 2 & Row 3: FAC-001 が重複（Row 2 はFAX空・略称1あり、Row 3 はFAXあり・略称1重複＋略称2あり）
+      ['FAC-001', 'ダミー第一病院', 'ダミー旧住所1', '', '第一', '', ''],
+      ['FAC-001', 'ダミー第一病院', '', '0952-11-1111', '第一', 'ダミー1', ''],
+      // Row 4: FAC-002 は改称対象（空き別名列Fに旧称退避されること）
+      ['FAC-002', '旧ダミー第二病院', 'ダミー住所2', '0952-22-2222', '第二', '', ''],
+      // Row 5: FAC-003 は改称対象（E〜Gの3列がすべて埋まっているため G列へ「、」区切りで追記されること）
+      ['FAC-003', '旧ダミー第三病院', 'ダミー住所3', '0952-33-3333', '第三A', '第三B', '第三C'],
+      // Row 6: 更新用キー空欄の手動仮登録行（kintone未登録 → 末尾へ温存されること）
+      ['', '手動仮登録クリニック', '手動住所', '0952-99-0001', '手動クリ', '', ''],
+      // Row 7: 更新用キー空欄の手動仮登録行（kintone側に同一 normalizeFacilityName あり → 別名だけ引き継いで重複解消されること）
+      ['', 'ダミー統合診療所', '仮住所', '0952-99-0002', '統合クリ', '仮称統合', ''],
+      // Row 8: FAC-001 の3重目重複（余剰行が sync 後に完全クリアされることも検証）
+      ['FAC-001', 'ダミー第一病院', '', '0952-11-1111', '第一extra', '', ''],
+    ]);
+
+    const kintoneRecords = [
+      // FAC-001: kintone 側の FAX は空 → 既存マージ済 FAX '0952-11-1111' が維持されること
+      {
+        レコード番号: { value: '10' },
+        更新用キー: { value: 'FAC-001' },
+        施設名: { value: 'ダミー第一病院' },
+        '法人名・会社名': { value: '医療法人ダミー会' },
+        住所: { value: 'ダミー新住所1' },
+        FAX番号: { value: '' },
+      },
+      // FAC-002: 同一更新用キーが kintone 側にも重複（レコード番号 20 と 25 → 新しい 25 を採用）＆改称
+      {
+        レコード番号: { value: '20' },
+        更新用キー: { value: 'FAC-002' },
+        施設名: { value: '古いレコード側の名称' },
+        '法人名・会社名': { value: '' },
+        住所: { value: '' },
+        FAX番号: { value: '' },
+      },
+      {
+        レコード番号: { value: '25' },
+        更新用キー: { value: 'FAC-002' },
+        施設名: { value: '新ダミー第二病院' },
+        '法人名・会社名': { value: '' },
+        住所: { value: '' }, // 空なので既存C列「ダミー住所2」維持
+        FAX番号: { value: '0952-22-9999' },
+      },
+      // FAC-003: 改称（3列満杯なので G列へ「、」区切り追記）
+      {
+        レコード番号: { value: '30' },
+        更新用キー: { value: 'FAC-003' },
+        施設名: { value: '新ダミー第三病院' },
+        '法人名・会社名': { value: '' },
+        住所: { value: 'ダミー住所3' },
+        FAX番号: { value: '0952-33-3333' },
+      },
+      // FAC-004: 新規追加かつ Row 7 の空キー手動仮登録行「ダミー統合診療所」と normalizeFacilityName 一致
+      {
+        レコード番号: { value: '40' },
+        更新用キー: { value: 'FAC-004' },
+        施設名: { value: '医療法人社団ダミー会 ダミー統合診療所' },
+        '法人名・会社名': { value: '医療法人社団ダミー会' },
+        住所: { value: 'ダミー住所4' },
+        FAX番号: { value: '0952-44-4444' },
+      },
+      // 更新用キー空・施設名空レコードはスキップされること
+      {
+        レコード番号: { value: '41' },
+        更新用キー: { value: '' },
+        施設名: { value: 'キー欠落病院' },
+        '法人名・会社名': { value: '' },
+        住所: { value: '' },
+        FAX番号: { value: '' },
+      },
+      {
+        レコード番号: { value: '42' },
+        更新用キー: { value: 'FAC-999' },
+        施設名: { value: '' },
+        '法人名・会社名': { value: '' },
+        住所: { value: '' },
+        FAX番号: { value: '' },
+      },
+    ];
+
+    state.kintoneGetHandler = () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ records: kintoneRecords }),
+    });
+
+    // 定期トリガー実行相当（SpreadsheetApp.getUi() を呼ぶと例外を投げる環境でも完走すること）
+    state.throwOnGetUi = true;
+    const syncRes = sandbox.runScheduledFacilityMasterSync();
+    state.throwOnGetUi = false;
+
+    assert.strictEqual(syncRes.synced, true, '同期が成功すること');
+    assert.strictEqual(syncRes.totalCount, 5, 'kintone有効4件＋温存空キー1件＝計5行になること');
+    assert.strictEqual(syncRes.addedCount, 1, '新規追加が1件(FAC-004)であること');
+    assert.strictEqual(syncRes.updatedCount, 3, '更新が3件(FAC-001〜003)であること');
+    assert.strictEqual(syncRes.renamedCount, 2, '改称検知が2件(FAC-002, FAC-003)であること');
+    assert.strictEqual(syncRes.archivedOldNameCount, 2, '旧称自動退避が2件であること');
+    assert.strictEqual(syncRes.preservedBlankKeyCount, 1, '空キー手動仮登録行の温存が1件であること');
+    assert.strictEqual(syncRes.skippedKintoneCount, 2, '空キー/空施設名のスキップが2件であること');
+    assert.strictEqual(syncRes.duplicateMergedCount, 4, '重複統合（シート重複2＋kintone重複1＋空キー統合1＝4件）が正しく集計されること');
+
+    // 余剰行（旧Row 7, Row 8）が完全に消去され、シート最終行が6（ヘッダ1＋データ5）であること
+    assert.strictEqual(masterSheet.getLastRow(), 6, '重複解消後の余剰行が clearContent() で完全消去され最終行6になること');
+    assert.strictEqual(masterSheet.getRange(7, 1).getValue(), '', '旧7行目が空であること');
+    assert.strictEqual(masterSheet.getRange(8, 1).getValue(), '', '旧8行目が空であること');
+
+    const syncedRows = masterSheet.getRange(2, 1, 5, 7).getValues();
+    // Row 2 (FAC-001): 重複3行の別名・FAXが欠落せず1行へ統合されていること
+    assert.deepStrictEqual(syncedRows[0], [
+      'FAC-001',
+      'ダミー第一病院',
+      'ダミー新住所1',
+      '0952-11-1111',
+      '第一',
+      'ダミー1',
+      '第一extra',
+    ]);
+    // Row 3 (FAC-002): 新しいレコード番号25を採用・既存住所維持・旧名称が空きF列へ自動退避
+    assert.deepStrictEqual(syncedRows[1], [
+      'FAC-002',
+      '新ダミー第二病院',
+      'ダミー住所2',
+      '0952-22-9999',
+      '第二',
+      '旧ダミー第二病院',
+      '',
+    ]);
+    // Row 4 (FAC-003): 3列満杯のため旧名称が G列へ「、」区切り追記
+    assert.deepStrictEqual(syncedRows[2], [
+      'FAC-003',
+      '新ダミー第三病院',
+      'ダミー住所3',
+      '0952-33-3333',
+      '第三A',
+      '第三B',
+      '第三C、旧ダミー第三病院',
+    ]);
+    // Row 5 (FAC-004): 空キー手動行「ダミー統合診療所」の別名を引き継いで統合
+    assert.deepStrictEqual(syncedRows[3], [
+      'FAC-004',
+      '医療法人社団ダミー会 ダミー統合診療所',
+      'ダミー住所4',
+      '0952-44-4444',
+      '統合クリ',
+      '仮称統合',
+      '',
+    ]);
+    // Row 6: kintone未登録の空キー手動仮登録行が末尾へ温存
+    assert.deepStrictEqual(syncedRows[4], [
+      '',
+      '手動仮登録クリニック',
+      '手動住所',
+      '0952-99-0001',
+      '手動クリ',
+      '',
+      '',
+    ]);
+
+    // 1行目ヘッダー維持およびA列重複検知条件付き書式（=COUNTIF($A$2:$A, A2)>1）の確認
+    assert.strictEqual(masterSheet.getRange(1, 1).getValue(), '更新用キー', '1行目ヘッダーが維持されること');
+    const colARules = masterSheet.getConditionalFormatRules().filter((r) =>
+      r.getRanges().some((rg) => rg.getColumn() === 1)
+    );
+    assert.strictEqual(colARules.length, 1, 'A列に重複検知条件付き書式が重複なく1件設定されること');
+    assert.strictEqual(
+      colARules[0].formulaVal,
+      '=COUNTIF($A$2:$A, A2)>1',
+      'A列の条件付き書式数式が =COUNTIF($A$2:$A, A2)>1 であること'
+    );
+
+    state.kintoneGetHandler = null;
+    if (prevMasterToken !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterToken;
+    else delete state.props.KINTONE_API_TOKEN_MASTER;
+
+    recordPass(
+      '施設マスター同期② 重複統合・旧称退避・空キー温存/統合・余剰行クリア',
+      '重複キー統合・改称時の旧称自動退避（空き列およびG列「、」追記）・空キー手動行の温存とkintone一致時統合・余剰行クリア・A列重複条件付き書式が正常動作すること'
+    );
+  }
+
+  // (3) 安全ガード（0件取得・APIエラー時の無変更保護・Slack PHI/トークン非漏洩）＆ メニュー・毎日3:00トリガー検証
+  {
+    const prevMasterToken = state.props.KINTONE_API_TOKEN_MASTER;
+    state.props.KINTONE_API_TOKEN_MASTER = 'secret-master-token-never-leak';
+
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    const initialRow = ['FAC-KEEP', '保護対象ダミー病院', '保護住所', '0952-77-7777', '保護略称', '', ''];
+    masterSheet.getRange(2, 1, 1, 7).setValues([initialRow]);
+
+    // (a) kintone 取得0件時: シートが1セルも書き換わらず synced: false となること
+    state.kintoneGetHandler = () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ records: [] }),
+    });
+    const emptySyncRes = sandbox.syncFacilityMasterFromKintoneManual();
+    assert.strictEqual(emptySyncRes.synced, false, '0件取得時は synced: false で中断されること');
+    assert.strictEqual(emptySyncRes.reason, 'EMPTY_KINTONE_RESULT');
+    assert.deepStrictEqual(
+      masterSheet.getRange(2, 1, 1, 7).getValues()[0],
+      initialRow,
+      '0件取得時に既存施設マスターが1セルも書き換わらないこと'
+    );
+
+    // (b) kintone APIエラー時: シート無変更・例外とSlack通知に本文・トークン・スタックを含めないこと
+    state.httpRequests.length = 0;
+    state.kintoneGetHandler = () => ({
+      getResponseCode: () => 403,
+      getContentText: () =>
+        JSON.stringify({
+          code: 'CB_NO02',
+          message: '秘密のエラー本文 secret-master-token-never-leak ダミー患者極秘',
+        }),
+    });
+
+    let apiErr = null;
+    try {
+      sandbox.runScheduledFacilityMasterSync();
+    } catch (e) {
+      apiErr = e;
+    }
+    assert(apiErr, 'APIエラー時は例外が送出されること');
+    assert(
+      apiErr.message.includes('HTTP 403') && apiErr.message.includes('CB_NO02'),
+      '例外メッセージに HTTPステータスとエラーコードが含まれること'
+    );
+    assert(
+      !apiErr.message.includes('秘密のエラー本文') &&
+        !apiErr.message.includes('secret-master-token-never-leak'),
+      '例外メッセージにレスポンス本文やAPIトークンが含まれないこと'
+    );
+    assert.deepStrictEqual(
+      masterSheet.getRange(2, 1, 1, 7).getValues()[0],
+      initialRow,
+      'APIエラー時に既存施設マスターが1セルも書き換わらないこと'
+    );
+
+    const slackErrReqs = state.httpRequests.filter(
+      (r) =>
+        r.url.includes('hooks.slack.com') &&
+        JSON.stringify(r.parsedPayload).includes('施設マスターkintone自動同期')
+    );
+    assert.strictEqual(slackErrReqs.length, 1, '同期APIエラー時にSlackエラー通知が1件送信されること');
+    const slackStr = JSON.stringify(slackErrReqs[0].parsedPayload);
+    assert(
+      !slackStr.includes('秘密のエラー本文') &&
+        !slackStr.includes('secret-master-token-never-leak') &&
+        !slackStr.includes('at fetchAllFacilityMasterRecordsFromKintone'),
+      'Slack通知にレスポンス本文・トークン・スタックトレースが一切含まれないこと'
+    );
+
+    // (c) メニュー登録および毎日3:00トリガーの重複防止設定検証
+    state.menuItems = [];
+    sandbox.onOpen();
+    assert(
+      state.menuItems.some(
+        (m) =>
+          m.menu === '⚙️ 初期設定・メンテナンス' &&
+          m.label === '🔄 施設マスターをkintoneから今すぐ同期' &&
+          m.fnName === 'syncFacilityMasterFromKintoneManual'
+      ),
+      'onOpen のメンテナンスサブメニューに手動同期メニューが追加されていること'
+    );
+    assert(
+      state.menuItems.some(
+        (m) =>
+          m.menu === '⚙️ 初期設定・メンテナンス' &&
+          m.label === '⏰ 施設マスター自動同期トリガー設定（毎日 3:00）' &&
+          m.fnName === 'setupFacilityMasterSyncTrigger'
+      ),
+      'onOpen のメンテナンスサブメニューに毎日3:00トリガー設定メニューが追加されていること'
+    );
+
+    // 2回実行しても既存同名トリガーを削除してから作り直すため常に1件のみであること
+    state.triggers = [];
+    sandbox.setupFacilityMasterSyncTrigger();
+    sandbox.setupFacilityMasterSyncTrigger();
+    const syncTriggers = state.triggers.filter(
+      (t) => t.getHandlerFunction() === 'runScheduledFacilityMasterSync'
+    );
+    assert.strictEqual(syncTriggers.length, 1, '同名ハンドラのトリガーが重複せず1件のみ登録されること');
+    assert.strictEqual(syncTriggers[0].everyDaysCount, 1, '毎日実行(everyDays(1))であること');
+    assert.strictEqual(syncTriggers[0].hour, 3, '午前3時台(atHour(3))であること');
+
+    state.kintoneGetHandler = null;
+    if (prevMasterToken !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterToken;
+    else delete state.props.KINTONE_API_TOKEN_MASTER;
+
+    recordPass(
+      '施設マスター同期③ 安全ガード・PHI/トークン保護・メニュー・毎日3:00トリガー',
+      '0件取得/APIエラー時の既存シート無変更保護・Slack/例外の本文/トークン非漏洩・メンテナンスメニュー登録・毎日3:00定期トリガーの重複排除設定が正常動作すること'
     );
   }
 }
