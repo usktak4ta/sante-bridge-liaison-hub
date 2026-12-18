@@ -100,9 +100,13 @@ const SANTE_CONFIG = Object.freeze({
     PENDING: '⏳ 未連携',
     SYNCED: '✅ kintone反映済',
     DOC_READY: '📄 第一報作成済（未連携）',
+    EXCLUDED_PENDING: '⏭ 連携対象外（確認済）',
     EXCLUDED_DONE: '✅ 登録対象外（完了）',
     PHASE_UNRESOLVED: '⚠ 連携フェーズ未確定のため保留',
     VISIT_DATE_UNRESOLVED: '⚠ 受診日未確定のため保留',
+    REPLY_CANDIDATE_REVIEW: '⚠ 候補あり（施設/医師名要確認）',
+    REPLY_NO_FORWARD: '📌 消込先なし（単独報告／過去分）',
+    DUPLICATE_PREFIX: '⛔ 重複検出',
   },
 
   // タブ②: 年度別連携台帳 カラム定義（A列〜R列: 全18列）

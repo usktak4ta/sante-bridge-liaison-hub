@@ -671,9 +671,34 @@ function parseTargetRecordInfo(targetInfoStr) {
 }
 
 /**
+ * 5重ロック候補のソート比較関数:
+ * 1. 返書日 >= 前方受診日（または同日）を満たす候補を優先
+ * 2. 受診日が最も新しい行を優先（ロック5: 最新優先）
+ * 3. 同日の場合は行番号が大きい方を優先
+ * @param {{visitDate: string, ledgerRowNumber: number}} a
+ * @param {{visitDate: string, ledgerRowNumber: number}} b
+ * @param {string} replyVisitDateYMD
+ * @return {number}
+ */
+function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
+  const aEligible = Boolean(a.visitDate) && (!replyVisitDateYMD || a.visitDate <= replyVisitDateYMD);
+  const bEligible = Boolean(b.visitDate) && (!replyVisitDateYMD || b.visitDate <= replyVisitDateYMD);
+  if (aEligible !== bEligible) {
+    return aEligible ? -1 : 1;
+  }
+  if (a.visitDate !== b.visitDate) {
+    return b.visitDate.localeCompare(a.visitDate);
+  }
+  return b.ledgerRowNumber - a.ledgerRowNumber;
+}
+
+/**
  * 【要件A: 5重ロック自動照合】
  * 連携フェーズが「返書（経過・結果報告）」または「後方（逆紹介・送出）」のデータについて、
- * 年度別台帳（当年度＋必要に応じて前年度）から5重ロック条件をすべて満たす最新受診日の行を検索する
+ * 年度別台帳（当年度＋必要に応じて前年度）から5重ロック条件をすべて満たす最新受診日の行を検索する。
+ * 複数候補がある場合は「返書日 >= 前方受診日（同日含む）」を優先し、
+ * 完全一致が見つからない場合はロック1・4のみ一致した部分候補（施設/医師名要確認）と
+ * 前方レコード不在を区別して返却する。
  *
  * @param {{
  *   visitDate: string,
@@ -692,7 +717,18 @@ function parseTargetRecordInfo(targetInfoStr) {
  *   ledgerRowNumber: number,
  *   ledgerSheetName: string,
  *   visitDate: string,
- *   formattedTargetInfo: string
+ *   formattedTargetInfo: string,
+ *   unmatchedReason: ''|'candidate_mismatch'|'no_forward_record',
+ *   partialCandidates: Array<{
+ *     kintoneRecordId: string,
+ *     ledgerRowNumber: number,
+ *     ledgerSheetName: string,
+ *     visitDate: string,
+ *     facilityName: string,
+ *     facilityDoctor: string,
+ *     lock2Matched: boolean,
+ *     lock3Matched: boolean
+ *   }>
  * }}
  */
 function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
@@ -703,6 +739,8 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
     ledgerSheetName: '',
     visitDate: '',
     formattedTargetInfo: '',
+    unmatchedReason: '',
+    partialCandidates: [],
   };
 
   const phase = String(inputRecord.phase || '').trim();
@@ -731,6 +769,7 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
   const candidateSheets = getCandidateLedgerSheets(inputRecord.visitDate, ss);
   const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   const matchedCandidates = [];
+  const partialCandidates = [];
 
   candidateSheets.forEach(({ sheet, sheetName }) => {
     const lastRow = sheet.getLastRow();
@@ -772,43 +811,60 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
         continue;
       }
 
-      // ロック2（施設特定: 名寄せ後の連携先施設名が一致または部分一致）
-      if (
-        !isLock2FacilityMatched(
-          resolvedInputFacility,
-          ledgerLookupKey,
-          ledgerFacilityName,
-          masterList
-        )
-      ) {
-        continue;
-      }
+      // ロック2（施設特定: lookupKey または normalizeFacilityName 完全一致。部分一致は許可しない）
+      const lock2Matched = isLock2FacilityMatched(
+        resolvedInputFacility,
+        ledgerLookupKey,
+        ledgerFacilityName,
+        masterList
+      );
 
       // ロック3（医師名の「含む」部分一致・連名対応）
-      if (!isLock3DoctorMatched(inputRecord.facilityDoctor, ledgerFacilityDoctor)) {
-        continue;
-      }
+      const lock3Matched = isLock3DoctorMatched(
+        inputRecord.facilityDoctor,
+        ledgerFacilityDoctor
+      );
 
-      matchedCandidates.push({
-        kintoneRecordId: ledgerKintoneId,
-        ledgerRowNumber: sheetRowNumber,
-        ledgerSheetName: sheetName,
-        visitDate: ledgerVisitDate,
-      });
+      if (lock2Matched && lock3Matched) {
+        matchedCandidates.push({
+          kintoneRecordId: ledgerKintoneId,
+          ledgerRowNumber: sheetRowNumber,
+          ledgerSheetName: sheetName,
+          visitDate: ledgerVisitDate,
+        });
+      } else {
+        partialCandidates.push({
+          kintoneRecordId: ledgerKintoneId,
+          ledgerRowNumber: sheetRowNumber,
+          ledgerSheetName: sheetName,
+          visitDate: ledgerVisitDate,
+          facilityName: ledgerFacilityName,
+          facilityDoctor: ledgerFacilityDoctor,
+          lock2Matched: lock2Matched,
+          lock3Matched: lock3Matched,
+        });
+      }
     }
   });
 
   if (matchedCandidates.length === 0) {
-    return emptyResult;
+    if (partialCandidates.length > 0) {
+      partialCandidates.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
+      return {
+        ...emptyResult,
+        unmatchedReason: 'candidate_mismatch',
+        partialCandidates: partialCandidates,
+      };
+    }
+    return {
+      ...emptyResult,
+      unmatchedReason: 'no_forward_record',
+      partialCandidates: [],
+    };
   }
 
-  // ロック5（最新優先）: 受診日が最も新しい行を優先（同日の場合は行番号が大きい方を優先）
-  matchedCandidates.sort((a, b) => {
-    if (a.visitDate !== b.visitDate) {
-      return b.visitDate.localeCompare(a.visitDate);
-    }
-    return b.ledgerRowNumber - a.ledgerRowNumber;
-  });
+  // ロック5（最新優先 ＋ 返書日 >= 前方受診日優先）
+  matchedCandidates.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
 
   const best = matchedCandidates[0];
   return {
@@ -822,7 +878,114 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
       best.ledgerRowNumber,
       best.visitDate
     ),
+    unmatchedReason: '',
+    partialCandidates: [],
   };
+}
+
+/**
+ * 新規登録（前方・後方）の重複登録ガード:
+ * 既存台帳（当年度＋前年度）に同一の
+ * 「患者ID（先頭ゼロ除去・半角正規化、空欄時は空白除去後の患者氏名） × 受診日 × 連携フェーズ × normalizeFacilityName(施設名)」
+ * が存在するかを検索する
+ *
+ * @param {{
+ *   visitDate: string,
+ *   patientId: string,
+ *   patientName: string,
+ *   phase: string,
+ *   facilityName: string
+ * }} record
+ * @param {Array<Object>=} facilityMasterList
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {{
+ *   isDuplicate: boolean,
+ *   kintoneRecordId: string,
+ *   ledgerRowNumber: number,
+ *   ledgerSheetName: string
+ * }}
+ */
+function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
+  const emptyResult = {
+    isDuplicate: false,
+    kintoneRecordId: '',
+    ledgerRowNumber: 0,
+    ledgerSheetName: '',
+  };
+
+  if (!record) return emptyResult;
+
+  const inputVisitDate = normalizeValidVisitDateYMD(record.visitDate);
+  const inputPhase = String(record.phase || '').trim();
+  if (!inputVisitDate || !inputPhase) {
+    return emptyResult;
+  }
+
+  const masterList = facilityMasterList || loadFacilityMasterList(ss);
+  const resolvedInput = resolveFacility(record.facilityName, masterList);
+  const inputCoreFacility = normalizeFacilityName(
+    resolvedInput.matchType === 'partial'
+      ? record.facilityName
+      : resolvedInput.officialName || record.facilityName
+  );
+  if (!inputCoreFacility) {
+    return emptyResult;
+  }
+
+  const candidateSheets = getCandidateLedgerSheets(inputVisitDate, ss);
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+
+  for (let sIdx = 0; sIdx < candidateSheets.length; sIdx++) {
+    const { sheet, sheetName } = candidateSheets[sIdx];
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) continue;
+
+    const values = sheet
+      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
+      .getValues();
+
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const ledgerVisitDate = normalizeValidVisitDateYMD(row[idx.VISIT_DATE]);
+      if (ledgerVisitDate !== inputVisitDate) continue;
+
+      const ledgerPhase = String(row[idx.PHASE] || '').trim();
+      if (ledgerPhase !== inputPhase) continue;
+
+      const ledgerPatientId = String(row[idx.PATIENT_ID] || '').trim();
+      const ledgerPatientName = String(row[idx.PATIENT_NAME] || '').trim();
+      if (
+        !isLock1PatientMatched(
+          record.patientId,
+          record.patientName,
+          ledgerPatientId,
+          ledgerPatientName
+        )
+      ) {
+        continue;
+      }
+
+      const ledgerFacilityName = String(row[idx.FACILITY_NAME] || '').trim();
+      const ledgerResolved = resolveFacility(ledgerFacilityName, masterList);
+      const ledgerCoreFacility = normalizeFacilityName(
+        ledgerResolved.matchType === 'partial'
+          ? ledgerFacilityName
+          : ledgerResolved.officialName || ledgerFacilityName
+      );
+      if (!ledgerCoreFacility || ledgerCoreFacility !== inputCoreFacility) {
+        continue;
+      }
+
+      return {
+        isDuplicate: true,
+        kintoneRecordId: String(row[idx.KINTONE_RECORD_ID] || '').trim(),
+        ledgerRowNumber: i + 2,
+        ledgerSheetName: sheetName,
+      };
+    }
+  }
+
+  return emptyResult;
 }
 
 /**

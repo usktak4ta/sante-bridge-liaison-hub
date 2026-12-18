@@ -109,9 +109,13 @@ const SANTE_CONFIG = Object.freeze({
     PENDING: '⏳ 未連携',
     SYNCED: '✅ kintone反映済',
     DOC_READY: '📄 第一報作成済（未連携）',
+    EXCLUDED_PENDING: '⏭ 連携対象外（確認済）',
     EXCLUDED_DONE: '✅ 登録対象外（完了）',
     PHASE_UNRESOLVED: '⚠ 連携フェーズ未確定のため保留',
     VISIT_DATE_UNRESOLVED: '⚠ 受診日未確定のため保留',
+    REPLY_CANDIDATE_REVIEW: '⚠ 候補あり（施設/医師名要確認）',
+    REPLY_NO_FORWARD: '📌 消込先なし（単独報告／過去分）',
+    DUPLICATE_PREFIX: '⛔ 重複検出',
   },
 
   // タブ②: 年度別連携台帳 カラム定義（A列〜R列: 全18列）
@@ -1197,9 +1201,34 @@ function parseTargetRecordInfo(targetInfoStr) {
 }
 
 /**
+ * 5重ロック候補のソート比較関数:
+ * 1. 返書日 >= 前方受診日（または同日）を満たす候補を優先
+ * 2. 受診日が最も新しい行を優先（ロック5: 最新優先）
+ * 3. 同日の場合は行番号が大きい方を優先
+ * @param {{visitDate: string, ledgerRowNumber: number}} a
+ * @param {{visitDate: string, ledgerRowNumber: number}} b
+ * @param {string} replyVisitDateYMD
+ * @return {number}
+ */
+function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
+  const aEligible = Boolean(a.visitDate) && (!replyVisitDateYMD || a.visitDate <= replyVisitDateYMD);
+  const bEligible = Boolean(b.visitDate) && (!replyVisitDateYMD || b.visitDate <= replyVisitDateYMD);
+  if (aEligible !== bEligible) {
+    return aEligible ? -1 : 1;
+  }
+  if (a.visitDate !== b.visitDate) {
+    return b.visitDate.localeCompare(a.visitDate);
+  }
+  return b.ledgerRowNumber - a.ledgerRowNumber;
+}
+
+/**
  * 【要件A: 5重ロック自動照合】
  * 連携フェーズが「返書（経過・結果報告）」または「後方（逆紹介・送出）」のデータについて、
- * 年度別台帳（当年度＋必要に応じて前年度）から5重ロック条件をすべて満たす最新受診日の行を検索する
+ * 年度別台帳（当年度＋必要に応じて前年度）から5重ロック条件をすべて満たす最新受診日の行を検索する。
+ * 複数候補がある場合は「返書日 >= 前方受診日（同日含む）」を優先し、
+ * 完全一致が見つからない場合はロック1・4のみ一致した部分候補（施設/医師名要確認）と
+ * 前方レコード不在を区別して返却する。
  *
  * @param {{
  *   visitDate: string,
@@ -1218,7 +1247,18 @@ function parseTargetRecordInfo(targetInfoStr) {
  *   ledgerRowNumber: number,
  *   ledgerSheetName: string,
  *   visitDate: string,
- *   formattedTargetInfo: string
+ *   formattedTargetInfo: string,
+ *   unmatchedReason: ''|'candidate_mismatch'|'no_forward_record',
+ *   partialCandidates: Array<{
+ *     kintoneRecordId: string,
+ *     ledgerRowNumber: number,
+ *     ledgerSheetName: string,
+ *     visitDate: string,
+ *     facilityName: string,
+ *     facilityDoctor: string,
+ *     lock2Matched: boolean,
+ *     lock3Matched: boolean
+ *   }>
  * }}
  */
 function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
@@ -1229,6 +1269,8 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
     ledgerSheetName: '',
     visitDate: '',
     formattedTargetInfo: '',
+    unmatchedReason: '',
+    partialCandidates: [],
   };
 
   const phase = String(inputRecord.phase || '').trim();
@@ -1257,6 +1299,7 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
   const candidateSheets = getCandidateLedgerSheets(inputRecord.visitDate, ss);
   const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   const matchedCandidates = [];
+  const partialCandidates = [];
 
   candidateSheets.forEach(({ sheet, sheetName }) => {
     const lastRow = sheet.getLastRow();
@@ -1298,43 +1341,60 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
         continue;
       }
 
-      // ロック2（施設特定: 名寄せ後の連携先施設名が一致または部分一致）
-      if (
-        !isLock2FacilityMatched(
-          resolvedInputFacility,
-          ledgerLookupKey,
-          ledgerFacilityName,
-          masterList
-        )
-      ) {
-        continue;
-      }
+      // ロック2（施設特定: lookupKey または normalizeFacilityName 完全一致。部分一致は許可しない）
+      const lock2Matched = isLock2FacilityMatched(
+        resolvedInputFacility,
+        ledgerLookupKey,
+        ledgerFacilityName,
+        masterList
+      );
 
       // ロック3（医師名の「含む」部分一致・連名対応）
-      if (!isLock3DoctorMatched(inputRecord.facilityDoctor, ledgerFacilityDoctor)) {
-        continue;
-      }
+      const lock3Matched = isLock3DoctorMatched(
+        inputRecord.facilityDoctor,
+        ledgerFacilityDoctor
+      );
 
-      matchedCandidates.push({
-        kintoneRecordId: ledgerKintoneId,
-        ledgerRowNumber: sheetRowNumber,
-        ledgerSheetName: sheetName,
-        visitDate: ledgerVisitDate,
-      });
+      if (lock2Matched && lock3Matched) {
+        matchedCandidates.push({
+          kintoneRecordId: ledgerKintoneId,
+          ledgerRowNumber: sheetRowNumber,
+          ledgerSheetName: sheetName,
+          visitDate: ledgerVisitDate,
+        });
+      } else {
+        partialCandidates.push({
+          kintoneRecordId: ledgerKintoneId,
+          ledgerRowNumber: sheetRowNumber,
+          ledgerSheetName: sheetName,
+          visitDate: ledgerVisitDate,
+          facilityName: ledgerFacilityName,
+          facilityDoctor: ledgerFacilityDoctor,
+          lock2Matched: lock2Matched,
+          lock3Matched: lock3Matched,
+        });
+      }
     }
   });
 
   if (matchedCandidates.length === 0) {
-    return emptyResult;
+    if (partialCandidates.length > 0) {
+      partialCandidates.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
+      return {
+        ...emptyResult,
+        unmatchedReason: 'candidate_mismatch',
+        partialCandidates: partialCandidates,
+      };
+    }
+    return {
+      ...emptyResult,
+      unmatchedReason: 'no_forward_record',
+      partialCandidates: [],
+    };
   }
 
-  // ロック5（最新優先）: 受診日が最も新しい行を優先（同日の場合は行番号が大きい方を優先）
-  matchedCandidates.sort((a, b) => {
-    if (a.visitDate !== b.visitDate) {
-      return b.visitDate.localeCompare(a.visitDate);
-    }
-    return b.ledgerRowNumber - a.ledgerRowNumber;
-  });
+  // ロック5（最新優先 ＋ 返書日 >= 前方受診日優先）
+  matchedCandidates.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
 
   const best = matchedCandidates[0];
   return {
@@ -1348,7 +1408,114 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
       best.ledgerRowNumber,
       best.visitDate
     ),
+    unmatchedReason: '',
+    partialCandidates: [],
   };
+}
+
+/**
+ * 新規登録（前方・後方）の重複登録ガード:
+ * 既存台帳（当年度＋前年度）に同一の
+ * 「患者ID（先頭ゼロ除去・半角正規化、空欄時は空白除去後の患者氏名） × 受診日 × 連携フェーズ × normalizeFacilityName(施設名)」
+ * が存在するかを検索する
+ *
+ * @param {{
+ *   visitDate: string,
+ *   patientId: string,
+ *   patientName: string,
+ *   phase: string,
+ *   facilityName: string
+ * }} record
+ * @param {Array<Object>=} facilityMasterList
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {{
+ *   isDuplicate: boolean,
+ *   kintoneRecordId: string,
+ *   ledgerRowNumber: number,
+ *   ledgerSheetName: string
+ * }}
+ */
+function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
+  const emptyResult = {
+    isDuplicate: false,
+    kintoneRecordId: '',
+    ledgerRowNumber: 0,
+    ledgerSheetName: '',
+  };
+
+  if (!record) return emptyResult;
+
+  const inputVisitDate = normalizeValidVisitDateYMD(record.visitDate);
+  const inputPhase = String(record.phase || '').trim();
+  if (!inputVisitDate || !inputPhase) {
+    return emptyResult;
+  }
+
+  const masterList = facilityMasterList || loadFacilityMasterList(ss);
+  const resolvedInput = resolveFacility(record.facilityName, masterList);
+  const inputCoreFacility = normalizeFacilityName(
+    resolvedInput.matchType === 'partial'
+      ? record.facilityName
+      : resolvedInput.officialName || record.facilityName
+  );
+  if (!inputCoreFacility) {
+    return emptyResult;
+  }
+
+  const candidateSheets = getCandidateLedgerSheets(inputVisitDate, ss);
+  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+
+  for (let sIdx = 0; sIdx < candidateSheets.length; sIdx++) {
+    const { sheet, sheetName } = candidateSheets[sIdx];
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) continue;
+
+    const values = sheet
+      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
+      .getValues();
+
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const ledgerVisitDate = normalizeValidVisitDateYMD(row[idx.VISIT_DATE]);
+      if (ledgerVisitDate !== inputVisitDate) continue;
+
+      const ledgerPhase = String(row[idx.PHASE] || '').trim();
+      if (ledgerPhase !== inputPhase) continue;
+
+      const ledgerPatientId = String(row[idx.PATIENT_ID] || '').trim();
+      const ledgerPatientName = String(row[idx.PATIENT_NAME] || '').trim();
+      if (
+        !isLock1PatientMatched(
+          record.patientId,
+          record.patientName,
+          ledgerPatientId,
+          ledgerPatientName
+        )
+      ) {
+        continue;
+      }
+
+      const ledgerFacilityName = String(row[idx.FACILITY_NAME] || '').trim();
+      const ledgerResolved = resolveFacility(ledgerFacilityName, masterList);
+      const ledgerCoreFacility = normalizeFacilityName(
+        ledgerResolved.matchType === 'partial'
+          ? ledgerFacilityName
+          : ledgerResolved.officialName || ledgerFacilityName
+      );
+      if (!ledgerCoreFacility || ledgerCoreFacility !== inputCoreFacility) {
+        continue;
+      }
+
+      return {
+        isDuplicate: true,
+        kintoneRecordId: String(row[idx.KINTONE_RECORD_ID] || '').trim(),
+        ledgerRowNumber: i + 2,
+        ledgerSheetName: sheetName,
+      };
+    }
+  }
+
+  return emptyResult;
 }
 
 /**
@@ -3847,6 +4014,7 @@ function onOpen() {
     .addSeparator()
     .addItem('📢 未返書リストを今すぐ通知（LINE WORKS / Slack）', 'sendUnrepliedRemindersManual')
     .addItem('🧹 送信完了・処理済列のクリア整理', 'clearCompletedColumns')
+    .addItem('📌 消込先なしの返書列を処理済クリア', 'clearUnmatchedNoForwardReplyColumns')
     .addItem('🔄 入力シートの全リセット（未処理列も消去）', 'resetInputSheetAllColumns')
     .addSeparator()
     .addSubMenu(
@@ -4265,6 +4433,98 @@ function applyInputColumnValidations(inputSheet, startCol, numCols) {
   dataBlock.setBorder(true, true, true, true, true, true, '#d9d9d9', SpreadsheetApp.BorderStyle.SOLID);
 }
 
+const FACILITY_UNMATCHED_NOTE =
+  '⚠ 施設マスター未一致（手動確認要）。正式名称を入力するかマスター別名へ登録してください';
+
+const REPLY_NO_FORWARD_NOTE =
+  '該当患者の未返書前方レコードが台帳（当年度・前年度）に見つかりませんでした（単独報告／過去分）。';
+
+/**
+ * 返書照合でロック1・4のみ一致した部分候補（施設名または医師名不一致）の18行目案内メモを生成する
+ * @param {Array<{
+ *   kintoneRecordId: string,
+ *   ledgerRowNumber: number,
+ *   visitDate: string,
+ *   facilityName: string,
+ *   facilityDoctor: string,
+ *   lock2Matched: boolean,
+ *   lock3Matched: boolean
+ * }>} partialCandidates
+ * @return {string}
+ */
+function formatPartialReplyCandidateNote(partialCandidates) {
+  if (!partialCandidates || partialCandidates.length === 0) {
+    return '5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。';
+  }
+  const lines = ['⚠ 自動消込不可（施設/医師名要確認）: 以下の未返書前方候補を確認してください'];
+  partialCandidates.slice(0, 5).forEach((cand) => {
+    const reasons = [];
+    if (!cand.lock2Matched) reasons.push('施設名不一致');
+    if (!cand.lock3Matched) reasons.push('医師名不一致/空欄');
+    const reasonText = reasons.length > 0 ? ` [${reasons.join('・')}]` : '';
+    lines.push(
+      `・受診日:${cand.visitDate || '日付不明'} / 施設名:${cand.facilityName || '未設定'} / 医師名:${cand.facilityDoctor || '未設定'} (kintone#${cand.kintoneRecordId || '未発番'} / 台帳#${cand.ledgerRowNumber})${reasonText}`
+    );
+  });
+  if (partialCandidates.length > 5) {
+    lines.push(`…ほか ${partialCandidates.length - 5}件`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 入力シート4行目ステータス文言に応じた背景色を返す
+ * @param {string} syncStatus
+ * @return {string}
+ */
+function getInputStatusCellBackground(syncStatus) {
+  const st = String(syncStatus || '').trim();
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  if (st === S.SYNCED || st === S.EXCLUDED_DONE) {
+    return '#d9ead3';
+  }
+  if (st.startsWith(S.DUPLICATE_PREFIX)) {
+    return '#f4cccc';
+  }
+  if (st === S.EXCLUDED_PENDING || st.startsWith('📌 消込先なし')) {
+    return '#e8eaed';
+  }
+  return '#fff2cc';
+}
+
+/**
+ * 施設マスター照合結果を入力シート10行目セルへ反映する（部分一致・未一致の警告付与、一致時のクリア・正式名称反映）
+ * @param {GoogleAppsScript.Spreadsheet.Range} facilityCell
+ * @param {{facilityName: string}} colData
+ * @param {{matchType: string, officialName: string, candidates: Array<{officialName: string}>}} resolved
+ * @return {string} 反映後の施設名
+ */
+function applyFacilityResolutionToCell(facilityCell, colData, resolved) {
+  const officialFacilityName =
+    resolved.matchType === 'partial'
+      ? colData.facilityName
+      : resolved.officialName || colData.facilityName;
+
+  if (resolved.matchType === 'partial') {
+    const candidateNames = resolved.candidates.map((c) => c.officialName).join('／');
+    facilityCell.setNote(
+      `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`
+    );
+  } else if (resolved.matchType === 'none') {
+    facilityCell.setNote(FACILITY_UNMATCHED_NOTE);
+  } else {
+    if (resolved.matchType === 'exact' || resolved.matchType === 'core') {
+      facilityCell.clearNote();
+    }
+    if (officialFacilityName && officialFacilityName !== colData.facilityName) {
+      facilityCell.setValue(officialFacilityName);
+      colData.facilityName = officialFacilityName;
+    }
+  }
+
+  return officialFacilityName;
+}
+
 /**
  * 【要件A】JSON文字列をパースしてC列以降に横展開し、
  * 施設マスター名寄せ＆年度別台帳との5重ロック自動照合を一括実行する
@@ -4310,6 +4570,8 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     if (resolvedFacility.matchType === 'partial') {
       const candidateNames = resolvedFacility.candidates.map((c) => c.officialName).join('／');
       facilityNotes[colIdx] = `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`;
+    } else if (resolvedFacility.matchType === 'none') {
+      facilityNotes[colIdx] = FACILITY_UNMATCHED_NOTE;
     }
 
     // 15行目: 前方 かつ 入院 かつ 受診日が確定している場合は初期値 TRUE、外来・未確定等は FALSE（手動チェック可）
@@ -4322,6 +4584,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
 
     // 18行目: 連携フェーズが「返書」または「後方」の場合、5重ロック自動照合を実行（受診日が空なら照合スキップ）
     let targetRecordInfo = '';
+    let matchResult = null;
     const isReplyOrBackward =
       rec.phase === SANTE_CONFIG.PHASES.REPLY || rec.phase === SANTE_CONFIG.PHASES.BACKWARD;
 
@@ -4330,7 +4593,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
         targetRecordInfo = '';
         targetNotes[colIdx] = '受診日が空のため照合できません';
       } else {
-        const matchResult = findFiveLockTarget(
+        matchResult = findFiveLockTarget(
           {
             visitDate: rec.visitDate,
             patientId: rec.patientId,
@@ -4348,6 +4611,12 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
           targetRecordInfo = matchResult.formattedTargetInfo;
           matchedCount++;
           targetNotes[colIdx] = `5重ロック照合一致: ${matchResult.ledgerSheetName} 行#${matchResult.ledgerRowNumber}`;
+        } else if (matchResult.unmatchedReason === 'candidate_mismatch') {
+          targetRecordInfo = '';
+          targetNotes[colIdx] = formatPartialReplyCandidateNote(matchResult.partialCandidates);
+        } else if (rec.phase === SANTE_CONFIG.PHASES.REPLY) {
+          targetRecordInfo = '';
+          targetNotes[colIdx] = REPLY_NO_FORWARD_NOTE;
         } else {
           targetRecordInfo = '';
           targetNotes[colIdx] = '5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。';
@@ -4358,8 +4627,16 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     let initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING;
     if (!rec.phase) {
       initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED;
-    } else if (!isExcludedNoRegisterPhase(rec.phase) && !rec.visitDate) {
+    } else if (isExcludedNoRegisterPhase(rec.phase)) {
+      initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_PENDING;
+    } else if (!rec.visitDate) {
       initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED;
+    } else if (rec.phase === SANTE_CONFIG.PHASES.REPLY && matchResult && !matchResult.matched) {
+      if (matchResult.unmatchedReason === 'candidate_mismatch') {
+        initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_CANDIDATE_REVIEW;
+      } else {
+        initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_NO_FORWARD;
+      }
     }
     statusRowValues.push(initialColStatus);
 
@@ -4384,18 +4661,27 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   // 入力規則とチェックボックスを設定した上で値を一括書き込み
   applyInputColumnValidations(inputSheet, startCol, numCols);
 
-  inputSheet
-    .getRange(SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW, startCol, 1, numCols)
+  const statusRowRange = inputSheet.getRange(
+    SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW,
+    startCol,
+    1,
+    numCols
+  );
+  statusRowRange
     .setValues([statusRowValues])
     .setHorizontalAlignment('center')
-    .setFontWeight('bold')
-    .setBackground('#fff2cc');
+    .setFontWeight('bold');
+  for (let cIdx = 0; cIdx < numCols; cIdx++) {
+    inputSheet
+      .getRange(SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW, startCol + cIdx)
+      .setBackground(getInputStatusCellBackground(statusRowValues[cIdx]));
+  }
 
   inputSheet
     .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROW_START, startCol, rowCount, numCols)
     .setValues(columnMatrix);
 
-  // 10行目に部分一致候補の補足メモを付与（一致時は空文字でクリア）
+  // 10行目に部分一致・未一致の警告メモを付与（一致時は空文字でクリア）
   inputSheet
     .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.FACILITY_NAME, startCol, 1, numCols)
     .setNotes([facilityNotes]);
@@ -4543,14 +4829,14 @@ function executeBatchProcess() {
 
   try {
     // =========================================================================
-    // Step 0: 未分類（空）保留・登録対象外3分類（報告書・お手紙 / 教示依頼（照会） / その他）・受診日未確定保留の振り分け
+    // Step 0: 未分類（空）保留・登録対象外3分類・受診日未確定保留・重複登録ガードの振り分け
     // =========================================================================
     columns.forEach((colData) => {
       if (!colData.phase) {
         inputSheet
           .getRange(statusRow, colData.colNumber)
           .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED)
-          .setBackground('#fff2cc');
+          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED));
         colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED;
         return;
       }
@@ -4564,7 +4850,7 @@ function executeBatchProcess() {
         inputSheet
           .getRange(statusRow, colData.colNumber)
           .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE)
-          .setBackground('#d9ead3');
+          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE));
         colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE;
         syncedColNumbersSet.add(colData.colNumber);
         return;
@@ -4574,30 +4860,69 @@ function executeBatchProcess() {
         inputSheet
           .getRange(statusRow, colData.colNumber)
           .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED)
-          .setBackground('#fff2cc');
+          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED));
         colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED;
         return;
       }
 
-      // 連携フェーズ・受診日が補完されて再実行された場合は保留ステータスを未連携へ戻す
+      // 連携フェーズ・受診日・対象外区分・重複状態が修正されて再実行された場合は保留ステータスを未連携へ戻す
       if (
         colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED
+        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED ||
+        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_PENDING ||
+        colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX)
       ) {
         inputSheet
           .getRange(statusRow, colData.colNumber)
           .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING)
-          .setBackground('#fff2cc');
+          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING));
         colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING;
+      }
+
+      // 重複登録ガード: 新規登録対象（前方・後方）の未連携列について、既存台帳（当年度＋前年度）との重複をチェック
+      const isNewRegisterPhase =
+        colData.phase === SANTE_CONFIG.PHASES.FORWARD ||
+        colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
+      if (
+        isNewRegisterPhase &&
+        colData.syncStatus !== SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED
+      ) {
+        const dup = findDuplicateLedgerRecord(
+          {
+            visitDate: colData.visitDate,
+            patientId: colData.patientId,
+            patientName: colData.patientName,
+            phase: colData.phase,
+            facilityName: colData.facilityName,
+          },
+          facilityMasterList,
+          ss
+        );
+        if (dup.isDuplicate) {
+          const dupStatus = `${SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX}（既存: kintone#${dup.kintoneRecordId || 'ID不明'}）`;
+          inputSheet
+            .getRange(statusRow, colData.colNumber)
+            .setValue(dupStatus)
+            .setBackground(getInputStatusCellBackground(dupStatus));
+          colData.syncStatus = dupStatus;
+          colData._isDuplicateBlocked = true;
+        }
       }
     });
 
     // =========================================================================
     // Step 1: 第一報（受診・入院報告書）Googleドキュメント生成
-    // （15行目 `📝 第一報作成` が TRUE かつ 16行目が空欄の列。未分類・登録対象外・受診日未確定列は除外）
+    // （15行目 `📝 第一報作成` が TRUE かつ 16行目が空欄の列。未分類・登録対象外・受診日未確定・重複ブロック列は除外）
     // =========================================================================
     columns.forEach((colData) => {
-      if (!colData.phase || isExcludedNoRegisterPhase(colData.phase) || !colData.visitDate) return;
+      if (
+        !colData.phase ||
+        isExcludedNoRegisterPhase(colData.phase) ||
+        !colData.visitDate ||
+        colData._isDuplicateBlocked
+      ) {
+        return;
+      }
       if (colData.needFirstReport && !colData.reportDocUrl) {
         const docResult = generateFirstReportDoc(colData, facilityMasterList);
         colData.reportDocUrl = docResult.docUrl;
@@ -4614,14 +4939,16 @@ function executeBatchProcess() {
 
     // =========================================================================
     // Step 2: kintone（アプリB / ID: 195）への一括POST（新規登録）と台帳追記
-    // （連携フェーズが「前方」または「後方」かつ受診日が確定している未連携列のみ。「返書」および登録対象外3分類・未分類・受診日未確定はPOSTしない）
+    // （連携フェーズが「前方」または「後方」かつ受診日が確定している未連携列のみ。「返書」および登録対象外3分類・未分類・受診日未確定・重複列はPOSTしない）
     // =========================================================================
     const postCandidateCols = columns.filter((colData) => {
       if (
+        colData._isDuplicateBlocked ||
         colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
         colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE ||
         colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED ||
         colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED ||
+        colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX) ||
         !colData.visitDate
       ) {
         return false;
@@ -4636,27 +4963,9 @@ function executeBatchProcess() {
       const nowStr = formatDateTimeNow();
       const postRecordsPayload = postCandidateCols.map((colData) => {
         const resolved = resolveFacility(colData.facilityName, facilityMasterList);
-        const officialFacilityName =
-          resolved.matchType === 'partial'
-            ? colData.facilityName
-            : resolved.officialName || colData.facilityName;
-
-        // 施設マスター名寄せ結果で入力シート10行目も最新化
+        // 施設マスター名寄せ結果で入力シート10行目も最新化（partial / none の警告付与、exact / core でクリア）
         const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
-        if (resolved.matchType === 'partial') {
-          const candidateNames = resolved.candidates.map((c) => c.officialName).join('／');
-          facilityCell.setNote(
-            `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`
-          );
-        } else {
-          if (resolved.matchType === 'exact' || resolved.matchType === 'core') {
-            facilityCell.clearNote();
-          }
-          if (officialFacilityName !== colData.facilityName) {
-            facilityCell.setValue(officialFacilityName);
-            colData.facilityName = officialFacilityName;
-          }
-        }
+        const officialFacilityName = applyFacilityResolutionToCell(facilityCell, colData, resolved);
 
         const replyStatus = decideInitialReplyStatus(colData.phase, colData.remarks);
         const normalizedOur = normalizeOurDeptAndDoctor(
@@ -4736,10 +5045,11 @@ function executeBatchProcess() {
     // =========================================================================
     // Step 3: kintone（アプリB）への一括PUT（返書日消込）と年度別台帳更新
     // （連携フェーズが「返書」または「後方」で、18行目に `kintone#<レコードID>` が入っている列）
-    // ※ 登録対象外3分類・未分類列は18行目にIDがあってもPUTしない
+    // ※ 登録対象外3分類・未分類・重複ブロック列は18行目にIDがあってもPUTしない
     // =========================================================================
     const putCandidateItems = [];
     columns.forEach((colData) => {
+      if (colData._isDuplicateBlocked) return;
       if (
         colData.phase !== SANTE_CONFIG.PHASES.REPLY &&
         colData.phase !== SANTE_CONFIG.PHASES.BACKWARD
@@ -4747,6 +5057,17 @@ function executeBatchProcess() {
         return;
       }
       if (!colData.visitDate) return;
+
+      // 返書列についても10行目の施設名警告メモ（partial / none / 一致時クリア）を最新化
+      if (colData.phase === SANTE_CONFIG.PHASES.REPLY) {
+        const replyResolved = resolveFacility(colData.facilityName, facilityMasterList);
+        applyFacilityResolutionToCell(
+          inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber),
+          colData,
+          replyResolved
+        );
+      }
+
       if (!colData.targetRecordInfo) return;
 
       // 既に返書消込が完了している純粋返書列は二重PUTしない
@@ -4870,7 +5191,14 @@ function executeFirstReportGenerationOnly() {
   let count = 0;
 
   columns.forEach((colData) => {
-    if (!colData.phase || isExcludedNoRegisterPhase(colData.phase) || !colData.visitDate) return;
+    if (
+      !colData.phase ||
+      isExcludedNoRegisterPhase(colData.phase) ||
+      !colData.visitDate ||
+      colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX)
+    ) {
+      return;
+    }
     if (colData.needFirstReport && !colData.reportDocUrl) {
       const res = generateFirstReportDoc(colData, facilityMasterList);
       inputSheet.getRange(rows.REPORT_DOC_URL, colData.colNumber).setValue(res.docUrl);
@@ -4892,25 +5220,13 @@ function reRunFiveLockMatchingForAllColumns() {
   const facilityMasterList = loadFacilityMasterList(ss);
   const columns = readAllInputColumns(inputSheet);
   const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
   let matchedCount = 0;
 
   columns.forEach((colData) => {
     const resolved = resolveFacility(colData.facilityName, facilityMasterList);
     const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
-    if (resolved.matchType === 'partial') {
-      const candidateNames = resolved.candidates.map((c) => c.officialName).join('／');
-      facilityCell.setNote(
-        `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`
-      );
-    } else {
-      if (resolved.matchType === 'exact' || resolved.matchType === 'core') {
-        facilityCell.clearNote();
-      }
-      if (resolved.officialName && resolved.officialName !== colData.facilityName) {
-        facilityCell.setValue(resolved.officialName);
-        colData.facilityName = resolved.officialName;
-      }
-    }
+    applyFacilityResolutionToCell(facilityCell, colData, resolved);
 
     const isReplyOrBackward =
       colData.phase === SANTE_CONFIG.PHASES.REPLY ||
@@ -4922,6 +5238,11 @@ function reRunFiveLockMatchingForAllColumns() {
         targetCell.setNote('受診日が空のため照合できません');
         return;
       }
+
+      const prevTargetNote = targetCell.getNote();
+      const isAlreadyReplied =
+        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
+        (prevTargetNote && prevTargetNote.includes('[消込完了]'));
 
       const matchResult = findFiveLockTarget(
         {
@@ -4942,7 +5263,36 @@ function reRunFiveLockMatchingForAllColumns() {
         targetCell.setNote(
           `5重ロック再照合一致: ${matchResult.ledgerSheetName} 行#${matchResult.ledgerRowNumber}`
         );
+        if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.REPLY) {
+          inputSheet
+            .getRange(statusRow, colData.colNumber)
+            .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING)
+            .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING));
+        }
         matchedCount++;
+      } else if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.REPLY) {
+        targetCell.setValue('');
+        if (matchResult.unmatchedReason === 'candidate_mismatch') {
+          const st = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_CANDIDATE_REVIEW;
+          inputSheet
+            .getRange(statusRow, colData.colNumber)
+            .setValue(st)
+            .setBackground(getInputStatusCellBackground(st));
+          targetCell.setNote(formatPartialReplyCandidateNote(matchResult.partialCandidates));
+        } else {
+          const st = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_NO_FORWARD;
+          inputSheet
+            .getRange(statusRow, colData.colNumber)
+            .setValue(st)
+            .setBackground(getInputStatusCellBackground(st));
+          targetCell.setNote(REPLY_NO_FORWARD_NOTE);
+        }
+      } else if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.BACKWARD) {
+        if (matchResult.unmatchedReason === 'candidate_mismatch') {
+          targetCell.setNote(formatPartialReplyCandidateNote(matchResult.partialCandidates));
+        } else {
+          targetCell.setNote('5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。');
+        }
       }
     }
   });
@@ -5001,15 +5351,7 @@ function rewriteRemainingInputColumnsLeft(inputSheet, remainingColumns, numColsT
     for (let cIdx = 0; cIdx < remCount; cIdx++) {
       const cell = inputSheet.getRange(statusRow, startCol + cIdx);
       cell.setHorizontalAlignment('center').setFontWeight('bold');
-      const st = remainingColumns[cIdx].syncStatus;
-      if (
-        st === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
-        st === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE
-      ) {
-        cell.setBackground('#d9ead3');
-      } else {
-        cell.setBackground('#fff2cc');
-      }
+      cell.setBackground(getInputStatusCellBackground(remainingColumns[cIdx].syncStatus));
     }
   }
 
@@ -5162,6 +5504,89 @@ function clearCompletedColumns() {
 
   return {
     clearedCount: clearedCount,
+    remainingCount: remainingColumns.length,
+  };
+}
+
+/**
+ * メニュー『📌 消込先なしの返書列を処理済クリア』:
+ * 4行目が「📌 消込先なし」で始まる列のみを対象に確認ダイアログを表示し、
+ * YES の場合のみ値・背景色・Note を消去（15/17行目チェックボックスを false 化）し、
+ * 残りの未処理列を既存ロジックで左詰め整理する（kintone への POST/PUT・台帳追記は一切行わない）。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {{cleared: boolean, clearedCount: number, remainingCount: number}}
+ */
+function clearUnmatchedNoForwardReplyColumns(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const inputSheet = spreadsheet.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
+  if (!inputSheet) {
+    return { cleared: false, clearedCount: 0, remainingCount: 0 };
+  }
+
+  const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const lastCol = inputSheet.getLastColumn();
+  if (lastCol < startCol) {
+    spreadsheet.toast('消込先なしの返書列（📌 消込先なし）はありません。', '📌 返書列クリア', 5);
+    return { cleared: false, clearedCount: 0, remainingCount: 0 };
+  }
+
+  const columns = readAllInputColumns(inputSheet);
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const rowEnd = SANTE_CONFIG.INPUT_LAYOUT.ROW_END;
+  const totalRows = rowEnd - statusRow + 1; // 4〜19行目 (16行)
+
+  const targetCols = [];
+  const remainingColumns = [];
+
+  columns.forEach((colData) => {
+    if (String(colData.syncStatus || '').trim().startsWith('📌 消込先なし')) {
+      targetCols.push(colData);
+    } else {
+      const colRange = inputSheet.getRange(statusRow, colData.colNumber, totalRows, 1);
+      remainingColumns.push({
+        values: colRange.getValues(),
+        notes: colRange.getNotes(),
+        syncStatus: colData.syncStatus,
+      });
+    }
+  });
+
+  if (targetCols.length === 0) {
+    spreadsheet.toast('消込先なしの返書列（📌 消込先なし）はありません。', '📌 返書列クリア', 5);
+    return { cleared: false, clearedCount: 0, remainingCount: columns.length };
+  }
+
+  if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
+    const ui = SpreadsheetApp.getUi();
+    const promptText = [
+      `4行目が「📌 消込先なし」となっている返書列 ${targetCols.length}列 をシートからクリアしますか？`,
+      `（残りの未処理列 ${remainingColumns.length}列 はそのまま左詰め整理されます）`,
+      '（※kintone への登録・更新および年度別連携台帳への追記は一切行いません）',
+    ].join('\n');
+    const response = ui.alert(
+      '📌 消込先なし返書列のクリア確認',
+      promptText,
+      ui.ButtonSet.YES_NO
+    );
+    if (response !== ui.Button.YES) {
+      spreadsheet.toast('消込先なし返書列のクリアをキャンセルしました。', 'ℹ️ キャンセル', 5);
+      return { cleared: false, clearedCount: 0, remainingCount: columns.length };
+    }
+  }
+
+  const numExistingCols = lastCol - startCol + 1;
+  rewriteRemainingInputColumnsLeft(inputSheet, remainingColumns, numExistingCols);
+
+  spreadsheet.toast(
+    `消込先なしの返書列 ${targetCols.length}列 をクリアし、残り ${remainingColumns.length}列 を左詰め整理しました。`,
+    '📌 クリア完了',
+    6
+  );
+
+  return {
+    cleared: true,
+    clearedCount: targetCols.length,
     remainingCount: remainingColumns.length,
   };
 }
