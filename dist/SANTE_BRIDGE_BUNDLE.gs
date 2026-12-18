@@ -543,17 +543,156 @@ function normalizeCompactString(str) {
 }
 
 /**
- * 施設名比較用に法人格接頭辞や空白を除去したコア名称を返す
+ * 過剰除去ガード対象となる施設種別語・汎用名称（これのみが残る場合は直前の文字列を保持する）
+ */
+const FACILITY_GENERIC_NAME_REGEX =
+  /^(?:立)?(?:病院|医院|診療所|クリニック|センター|施設|中央病院|総合病院|記念病院|市民病院|県立病院|市立病院|町立病院|村立病院|赤十字病院|共立病院|協立病院|厚生病院|労災病院|大学病院|医学部附属病院|附属病院|医療センター|総合医療センター|地域医療センター|保健センター|健康管理センター|リハビリテーション病院|リハビリ病院|整形外科病院|脳神経外科病院|内科クリニック|外科クリニック|整形外科クリニック|診療センター)$/;
+
+/**
+ * 法人名除去の対象外として先頭に保護する施設ブランド名プレフィックス
+ */
+const FACILITY_PROTECTED_BRAND_PREFIX_REGEX = /^(?:済生会)/;
+
+/**
+ * 除去後の文字列が有効な固有施設名として残るかを判定する
+ * （2文字未満、または施設種別語・汎用名称のみになる場合は false）
+ * @param {string} candidate
+ * @return {boolean}
+ */
+function isValidNormalizedFacilityRemainder(candidate) {
+  if (!candidate || candidate.length < 2) return false;
+  return !FACILITY_GENERIC_NAME_REGEX.test(candidate);
+}
+
+/**
+ * 正規表現によるプレフィックス除去を「有効な固有施設名が残る場合のみ」適用するヘルパー
+ * @param {string} current
+ * @param {RegExp} pattern
+ * @return {{ value: string, stripped: boolean }}
+ */
+function stripFacilityPrefixSafely(current, pattern) {
+  const next = current.replace(pattern, '');
+  if (next === current) {
+    return { value: current, stripped: false };
+  }
+  if (!isValidNormalizedFacilityRemainder(next)) {
+    return { value: current, stripped: false };
+  }
+  return { value: next, stripped: true };
+}
+
+/**
+ * 施設マスター照合・返書消込用の施設名正規化関数
+ * NFKC正規化・空白除去・括弧法人略称除去・機構/法人格プレフィックス除去・法人名除去を
+ * 過剰除去ガード付きで適用し、照合用コア施設名を返す
+ * @param {string|number|null|undefined} raw
+ * @return {string}
+ */
+function normalizeFacilityName(raw) {
+  if (raw === null || raw === undefined || raw === '') return '';
+
+  let s = String(raw)
+    // NFKC正規化（全角英数・記号→半角、半角カナ→全角カナ）
+    .normalize('NFKC')
+    // 前後および中間の空白除去（半角・全角スペース・タブ等）
+    .replace(/[\s\u3000]+/g, '');
+
+  if (!s) return '';
+
+  // 先頭に医療法人・社会福祉法人等の法人格プレフィックス（またはその括弧略称）が存在したか
+  let hasCorpPrefix = false;
+
+  // 0. 括弧書きの法人・機構略称の検出と除去
+  // 先頭が法人格の括弧略称 (医), (特医), (社医), (財), (福), (社福), (一社), (一財), (公社), (公財) 等の場合は法人格ありとみなす
+  const leadingCorpAbbrRegex = /^\((?:医|特医|社医|医社|医財|財|一財|公財|社|一社|公社|福|社福|宗)\)/;
+  if (leadingCorpAbbrRegex.test(s)) {
+    const res = stripFacilityPrefixSafely(s, leadingCorpAbbrRegex);
+    if (res.stripped) {
+      s = res.value;
+      hasCorpPrefix = true;
+    }
+  }
+
+  // 文頭・文中の括弧略称 (医), (特医), (社医), (財), (独), (福), (JCHO), (NHO), (一社), (公財), (社福), (社団), (財団) 等を除去
+  const bracketAbbrRemoved = s.replace(
+    /\((?:医|特医|社医|医社|医財|財|一財|公財|社|一社|公社|独|独法|地独|福|社福|学|宗|社団|財団|JCHO|NHO)\)/gi,
+    ''
+  );
+  if (isValidNormalizedFacilityRemainder(bracketAbbrRemoved)) {
+    s = bracketAbbrRemoved;
+  }
+
+  // 1. 独立行政法人・地方独立行政法人・国立/公立大学法人・機構プレフィックス除去
+  const publicOrgRes = stripFacilityPrefixSafely(
+    s,
+    /^(?:地方独立行政法人|独立行政法人|国立大学法人|公立大学法人)/
+  );
+  s = publicOrgRes.value;
+
+  const agencyRes = stripFacilityPrefixSafely(
+    s,
+    /^(?:国立病院機構|地域医療機能推進機構|労働者健康安全機構|JCHO|NHO)/i
+  );
+  s = agencyRes.value;
+
+  // 2. 医療法人・社会福祉法人等の法人格プレフィックス除去
+  const corpPrefixRes = stripFacilityPrefixSafely(
+    s,
+    /^(?:特定医療法人|社会医療法人|医療法人社団|医療法人財団|医療法人|社会福祉法人|一般社団法人|一般財団法人|公益社団法人|公益財団法人|宗教法人)/
+  );
+  if (corpPrefixRes.stripped) {
+    s = corpPrefixRes.value;
+    hasCorpPrefix = true;
+  }
+
+  // 学校法人は法人格のみ除去（大学名への誤適用を防ぐため hasCorpPrefix は立てない）
+  const schoolCorpRes = stripFacilityPrefixSafely(s, /^学校法人/);
+  s = schoolCorpRes.value;
+
+  // 「恩賜財団」は法人格プレフィックス側（社会福祉法人の後続または単独）で除去し、「済生会」は施設ブランド名として残す
+  const onshiRes = stripFacilityPrefixSafely(s, /^恩賜財団/);
+  s = onshiRes.value;
+
+  // (医)社団〇〇 のような省略表記の直後に残る「社団」「財団」を除去
+  if (hasCorpPrefix) {
+    const subCorpRes = stripFacilityPrefixSafely(s, /^(?:社団|財団)/);
+    s = subCorpRes.value;
+  }
+
+  // 3. 生活協同組合・協同組合プレフィックスはそれ自体が法人格のため単独でも除去対象とする
+  // （単語単位の否定先読みにより、「医療」を含む「佐賀県医療生活協同組合」等も正しく除去）
+  const coopRes = stripFacilityPrefixSafely(
+    s,
+    /^(?:(?!(?:病院|診療所|クリニック|医院|センター|施設)).)*?(?:生活協同組合|農業協同組合連合会|協同組合連合会|協同組合)/
+  );
+  s = coopRes.value;
+
+  // 4. 法人格に続く法人名部分（〇〇会・〇〇會・〇〇堂・〇〇社団・〇〇財団、およびロコメディカル等）の除去
+  // ※ 先頭に法人格プレフィックスが存在した場合のみ実行し、保護ブランド名（済生会）および汎用名称のみになるケースは保護する
+  if (hasCorpPrefix && !FACILITY_PROTECTED_BRAND_PREFIX_REGEX.test(s)) {
+    const corpNameRes = stripFacilityPrefixSafely(
+      s,
+      /^(?:(?!(?:病院|診療所|クリニック|医院|センター|施設)).)+?(?:財団|社団|会|會|堂)/
+    );
+    s = corpNameRes.value;
+
+    // 例外的なカタカナ法人名プレフィックス（ロコメディカル等）
+    if (!corpNameRes.stripped) {
+      const katakanaCorpRes = stripFacilityPrefixSafely(s, /^(?:ロコメディカル)/);
+      s = katakanaCorpRes.value;
+    }
+  }
+
+  return s.trim();
+}
+
+/**
+ * 施設名比較用に法人格接頭辞・法人名や空白を除去したコア名称を返す（後方互換エイリアス）
  * @param {string} name
  * @return {string}
  */
 function normalizeFacilityCoreName(name) {
-  const compact = normalizeCompactString(name);
-  if (!compact) return '';
-  return compact.replace(
-    /^(医療法人社団|医療法人財団|社会医療法人|医療法人|独立行政法人国立病院機構|独立行政法人|地方独立行政法人|公益財団法人|公益社団法人|一般社団法人|一般財団法人|社会福祉法人|特定医療法人)/,
-    ''
-  );
+  return normalizeFacilityName(name);
 }
 
 /**
@@ -612,7 +751,7 @@ function loadFacilityMasterList(ss) {
       .map((n) => normalizeCompactString(n))
       .filter(Boolean);
     const coreCandidates = allNames
-      .map((n) => normalizeFacilityCoreName(n))
+      .map((n) => normalizeFacilityName(n))
       .filter(Boolean);
 
     masterList.push({
@@ -659,7 +798,7 @@ function resolveFacility(rawFacilityName, facilityMasterList) {
 
   const list = facilityMasterList || loadFacilityMasterList();
   const normInput = normalizeCompactString(trimmedInput);
-  const coreInput = normalizeFacilityCoreName(trimmedInput);
+  const coreInput = normalizeFacilityName(trimmedInput);
 
   // Step 1: 完全一致（正式名称 または 略称・別名リスト）
   for (let i = 0; i < list.length; i++) {
@@ -924,8 +1063,8 @@ function isLock2FacilityMatched(inputFacility, ledgerLookupKey, ledgerFacilityNa
     return true;
   }
 
-  const coreInput = normalizeFacilityCoreName(inputFacility.officialName);
-  const coreLedger = normalizeFacilityCoreName(ledgerResolved.officialName || ledgerFacilityName);
+  const coreInput = normalizeFacilityName(inputFacility.officialName);
+  const coreLedger = normalizeFacilityName(ledgerResolved.officialName || ledgerFacilityName);
 
   if (!coreInput || !coreLedger) return false;
   return coreInput === coreLedger;

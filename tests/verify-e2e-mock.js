@@ -2763,6 +2763,174 @@ function recordPass(category, description) {
 }
 
 // ============================================================================
+// 4.5. 施設名正規化（normalizeFacilityName）＆ 名寄せ・5重ロック照合検証
+// ============================================================================
+{
+  // (a) 要件仕様・補正ルール（①否定先読み / ②過剰除去ガード / ③法人格・括弧略称補完 / ④恩賜財団・済生会）の単体検証
+  const normCases = [
+    // 指定テストケース（実運用表記パターン）
+    ['特定医療法人樟風会 早津江病院', '早津江病院'],
+    ['医療法人静便堂 白石共立病院', '白石共立病院'],
+    ['医療法人社団高邦会 高木病院', '高木病院'],
+    ['医療法人ロコメディカル 江口病院', '江口病院'],
+    ['佐賀県医療生活協同組合 神野診療所', '神野診療所'],
+    ['独立行政法人国立病院機構 佐賀病院', '佐賀病院'],
+    ['国立病院機構 佐賀病院', '佐賀病院'],
+    ['国立病院機構(NHO)佐賀病院', '佐賀病院'],
+    ['独立行政法人地域医療機能推進機構 佐賀中部病院', '佐賀中部病院'],
+    ['地域医療機能推進機構(JCHO)佐賀中部病院', '佐賀中部病院'],
+    ['社会福祉法人 恩賜財団 済生会唐津病院', '済生会唐津病院'],
+    ['済生会唐津病院', '済生会唐津病院'],
+    ['地方独立行政法人佐賀県医療センター好生館', '佐賀県医療センター好生館'],
+    ['国立大学法人佐賀大学医学部附属病院', '佐賀大学医学部附属病院'],
+    ['一般財団法人佐賀病院', '佐賀病院'],
+    ['福岡徳洲会病院', '福岡徳洲会病院'],
+    ['医療法人社団順天堂病院', '順天堂病院'],
+    ['医療法人明和会クリニック', '明和会クリニック'],
+
+    // 追加境界ケース（NFKC・括弧略称・法人格必須条件・過剰除去ガード）
+    ['（医）高邦会 高木病院', '高木病院'],
+    ['(特医)樟風会 早津江病院', '早津江病院'],
+    ['(医)社団高邦会 高木病院', '高木病院'],
+    ['医療法人(社団)高邦会 高木病院', '高木病院'],
+    ['(医)ﾛｺﾒﾃﾞｨｶﾙ 江口病院', '江口病院'],
+    ['独立行政法人地域医療機能推進機構（ＪＣＨＯ）佐賀中部病院', '佐賀中部病院'],
+    ['（社福）恩賜財団 済生会唐津病院', '済生会唐津病院'],
+    ['（一社）佐賀県医師会 成人病予防センター', '成人病予防センター'],
+    ['（公財）佐賀病院', '佐賀病院'],
+    ['（独）国立病院機構 佐賀病院', '佐賀病院'],
+    ['公立大学法人 〇〇市立大学附属病院', '〇〇市立大学附属病院'],
+    ['医療法人サンテ会 溝上病院', '溝上病院'],
+    ['学校法人順天堂大学医学部附属順天堂医院', '順天堂大学医学部附属順天堂医院'],
+    ['ロコメディカル 江口病院', 'ロコメディカル江口病院'],
+    ['医療法人〇〇会中央病院', '〇〇会中央病院'],
+    ['医療法人〇〇会総合病院', '〇〇会総合病院'],
+    ['医療法人〇〇会記念病院', '〇〇会記念病院'],
+    ['医療法人〇〇会市民病院', '〇〇会市民病院'],
+    ['医療法人〇〇会県立病院', '〇〇会県立病院'],
+    ['医療法人〇〇会医療センター', '〇〇会医療センター'],
+    ['医療法人〇〇会医院', '〇〇会医院'],
+    ['医療法人〇〇会診療所', '〇〇会診療所'],
+    ['一般社団法人〇〇市医師会立病院', '〇〇市医師会立病院'],
+    ['〇〇生活協同組合診療所', '〇〇生活協同組合診療所'],
+    ['', ''],
+    [null, ''],
+    [undefined, ''],
+  ];
+
+  normCases.forEach(([input, expected]) => {
+    assert.strictEqual(
+      sandbox.normalizeFacilityName(input),
+      expected,
+      `normalizeFacilityName(${JSON.stringify(input)}) === ${JSON.stringify(expected)}`
+    );
+    assert.strictEqual(
+      sandbox.normalizeFacilityCoreName(input),
+      expected,
+      `normalizeFacilityCoreName(${JSON.stringify(input)}) が後方互換エイリアスとして一致すること`
+    );
+  });
+
+  // (b) 施設マスター照合（resolveFacility）および5重ロック（isLock2FacilityMatched）の統合検証
+  state.activeSpreadsheet = new MockSpreadsheet();
+  sandbox.setupAllSheets();
+  const normMasterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+  normMasterSheet.getRange(2, 1, 13, 7).setValues([
+    ['FAC-N01', '特定医療法人樟風会 早津江病院', 'ダミー住所1', '0952-00-0001', '', '', ''],
+    ['FAC-N02', '医療法人静便堂 白石共立病院', 'ダミー住所2', '0952-00-0002', '', '', ''],
+    ['FAC-N03', '医療法人社団高邦会 高木病院', 'ダミー住所3', '0952-00-0003', '', '', ''],
+    ['FAC-N04', '医療法人ロコメディカル 江口病院', 'ダミー住所4', '0952-00-0004', '', '', ''],
+    ['FAC-N05', '佐賀県医療生活協同組合 神野診療所', 'ダミー住所5', '0952-00-0005', '', '', ''],
+    ['FAC-N06', '独立行政法人国立病院機構 佐賀病院', 'ダミー住所6', '0952-00-0006', '', '', ''],
+    ['FAC-N07', '独立行政法人地域医療機能推進機構 佐賀中部病院', 'ダミー住所7', '0952-00-0007', '', '', ''],
+    ['FAC-N08', '社会福祉法人 恩賜財団 済生会唐津病院', 'ダミー住所8', '0952-00-0008', '', '', ''],
+    ['FAC-N09', '地方独立行政法人佐賀県医療センター好生館', 'ダミー住所9', '0952-00-0009', '', '', ''],
+    ['FAC-N10', '国立大学法人佐賀大学医学部附属病院', 'ダミー住所10', '0952-00-0010', '', '', ''],
+    ['FAC-N11', '福岡徳洲会病院', 'ダミー住所11', '0952-00-0011', '', '', ''],
+    ['FAC-N12', '医療法人社団順天堂病院', 'ダミー住所12', '0952-00-0012', '', '', ''],
+    ['FAC-N13', '医療法人明和会クリニック', 'ダミー住所13', '0952-00-0013', '', '', ''],
+  ]);
+  const normMasterList = sandbox.loadFacilityMasterList(state.activeSpreadsheet);
+
+  const resolveCases = [
+    ['早津江病院', 'FAC-N01', 'core'],
+    ['白石共立病院', 'FAC-N02', 'core'],
+    ['（医）高邦会 高木病院', 'FAC-N03', 'core'],
+    ['(医)ﾛｺﾒﾃﾞｨｶﾙ 江口病院', 'FAC-N04', 'core'],
+    ['神野診療所', 'FAC-N05', 'core'],
+    ['国立病院機構(NHO)佐賀病院', 'FAC-N06', 'core'],
+    ['一般財団法人佐賀病院', 'FAC-N06', 'core'],
+    ['地域医療機能推進機構(JCHO)佐賀中部病院', 'FAC-N07', 'core'],
+    ['済生会唐津病院', 'FAC-N08', 'core'],
+    ['佐賀県医療センター好生館', 'FAC-N09', 'core'],
+    ['佐賀大学医学部附属病院', 'FAC-N10', 'core'],
+    ['順天堂病院', 'FAC-N12', 'core'],
+    ['明和会クリニック', 'FAC-N13', 'core'],
+  ];
+  resolveCases.forEach(([input, expectedKey, expectedType]) => {
+    const res = sandbox.resolveFacility(input, normMasterList);
+    assert.strictEqual(res.isMatched, true, `resolveFacility(${input}) が一致すること`);
+    assert.strictEqual(res.lookupKey, expectedKey, `resolveFacility(${input}) の lookupKey が ${expectedKey} であること`);
+    assert.strictEqual(res.matchType, expectedType, `resolveFacility(${input}) の matchType が ${expectedType} であること`);
+  });
+
+  // 汎用名称のみ（病院・クリニック）は確定一致せず partial でブロックされること
+  ['病院', 'クリニック'].forEach((genericName) => {
+    const res = sandbox.resolveFacility(genericName, normMasterList);
+    assert.strictEqual(res.isMatched, false, `resolveFacility(${genericName}) が自動確定しないこと`);
+    assert.strictEqual(res.matchType, 'partial', `resolveFacility(${genericName}) が partial となること`);
+    assert.strictEqual(res.lookupKey, '', `resolveFacility(${genericName}) の lookupKey が空であること`);
+  });
+
+  // ロック2（isLock2FacilityMatched）: 同一施設の表記揺れは一致、順天堂病院×福岡徳洲会病院は誤一致しないこと
+  assert.strictEqual(
+    sandbox.isLock2FacilityMatched(
+      { lookupKey: '', officialName: '済生会唐津病院' },
+      '',
+      '社会福祉法人 恩賜財団 済生会唐津病院',
+      []
+    ),
+    true,
+    'マスタ未登録状態でも「済生会唐津病院」と「社会福祉法人 恩賜財団 済生会唐津病院」がロック2一致すること'
+  );
+  assert.strictEqual(
+    sandbox.isLock2FacilityMatched(
+      { lookupKey: '', officialName: '国立病院機構(NHO)佐賀病院' },
+      '',
+      '独立行政法人国立病院機構 佐賀病院',
+      []
+    ),
+    true,
+    'マスタ未登録状態でも「国立病院機構(NHO)佐賀病院」と「独立行政法人国立病院機構 佐賀病院」がロック2一致すること'
+  );
+  assert.strictEqual(
+    sandbox.isLock2FacilityMatched(
+      { lookupKey: '', officialName: '神野診療所' },
+      '',
+      '佐賀県医療生活協同組合 神野診療所',
+      []
+    ),
+    true,
+    'マスタ未登録状態でも「神野診療所」と「佐賀県医療生活協同組合 神野診療所」がロック2一致すること'
+  );
+  assert.strictEqual(
+    sandbox.isLock2FacilityMatched(
+      { lookupKey: '', officialName: '福岡徳洲会病院' },
+      '',
+      '医療法人社団順天堂病院',
+      []
+    ),
+    false,
+    '「福岡徳洲会病院」と「医療法人社団順天堂病院」が過剰除去で誤一致しないこと'
+  );
+
+  recordPass(
+    '施設名正規化・過剰除去ガード',
+    'normalizeFacilityName の全指定ケース・括弧略称・生協・恩賜財団/済生会・過剰除去ガード・resolveFacility・ロック2照合が期待どおり動作すること'
+  );
+}
+
+// ============================================================================
 // 5. コンプライアンス静的検証 ＆ バンドル同期確認
 // ============================================================================
 {
