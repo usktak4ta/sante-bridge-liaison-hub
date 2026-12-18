@@ -482,6 +482,7 @@ const sandbox = {
       const triggerSpec = {
         handlerFunction,
         everyDaysCount: null,
+        everyWeeksCount: null,
         weekDay: null,
         hour: null,
         getHandlerFunction: () => handlerFunction,
@@ -489,6 +490,10 @@ const sandbox = {
       const timeBuilder = {
         everyDays: (days) => {
           triggerSpec.everyDaysCount = days;
+          return timeBuilder;
+        },
+        everyWeeks: (weeks) => {
+          triggerSpec.everyWeeksCount = weeks;
           return timeBuilder;
         },
         onWeekDay: (wd) => {
@@ -3747,7 +3752,7 @@ function recordPass(category, description) {
     );
   }
 
-  // (3) 安全ガード（0件取得・APIエラー時の無変更保護・Slack PHI/トークン非漏洩）＆ メニュー・毎日3:00トリガー検証
+  // (3) 安全ガード（0件取得・APIエラー時の無変更保護・Slack PHI/トークン非漏洩）＆ メニュー・毎週月曜3:00トリガー検証
   {
     const prevMasterToken = state.props.KINTONE_API_TOKEN_MASTER;
     state.props.KINTONE_API_TOKEN_MASTER = 'secret-master-token-never-leak';
@@ -3819,7 +3824,7 @@ function recordPass(category, description) {
       'Slack通知にレスポンス本文・トークン・スタックトレースが一切含まれないこと'
     );
 
-    // (c) メニュー登録および毎日3:00トリガーの重複防止設定検証
+    // (c) メニュー登録および毎週月曜3:00トリガーの重複防止設定検証
     state.menuItems = [];
     sandbox.onOpen();
     assert(
@@ -3835,10 +3840,10 @@ function recordPass(category, description) {
       state.menuItems.some(
         (m) =>
           m.menu === '⚙️ 初期設定・メンテナンス' &&
-          m.label === '⏰ 施設マスター自動同期トリガー設定（毎日 3:00）' &&
+          m.label === '⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）' &&
           m.fnName === 'setupFacilityMasterSyncTrigger'
       ),
-      'onOpen のメンテナンスサブメニューに毎日3:00トリガー設定メニューが追加されていること'
+      'onOpen のメンテナンスサブメニューに毎週月曜3:00トリガー設定メニューが追加されていること'
     );
 
     // 2回実行しても既存同名トリガーを削除してから作り直すため常に1件のみであること
@@ -3849,16 +3854,22 @@ function recordPass(category, description) {
       (t) => t.getHandlerFunction() === 'runScheduledFacilityMasterSync'
     );
     assert.strictEqual(syncTriggers.length, 1, '同名ハンドラのトリガーが重複せず1件のみ登録されること');
-    assert.strictEqual(syncTriggers[0].everyDaysCount, 1, '毎日実行(everyDays(1))であること');
+    assert.strictEqual(syncTriggers[0].everyWeeksCount, 1, '毎週実行(everyWeeks(1))であること');
+    assert.strictEqual(syncTriggers[0].weekDay, 'MONDAY', '月曜実行(WeekDay.MONDAY)であること');
     assert.strictEqual(syncTriggers[0].hour, 3, '午前3時台(atHour(3))であること');
+    const triggerToast = state.activeSpreadsheet.toasts[state.activeSpreadsheet.toasts.length - 1];
+    assert(
+      triggerToast && triggerToast.msg.includes('毎週月曜 3:00'),
+      '完了トーストが「毎週月曜 3:00」表記であること'
+    );
 
     state.kintoneGetHandler = null;
     if (prevMasterToken !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterToken;
     else delete state.props.KINTONE_API_TOKEN_MASTER;
 
     recordPass(
-      '施設マスター同期③ 安全ガード・PHI/トークン保護・メニュー・毎日3:00トリガー',
-      '0件取得/APIエラー時の既存シート無変更保護・Slack/例外の本文/トークン非漏洩・メンテナンスメニュー登録・毎日3:00定期トリガーの重複排除設定が正常動作すること'
+      '施設マスター同期③ 安全ガード・PHI/トークン保護・メニュー・毎週月曜3:00トリガー',
+      '0件取得/APIエラー時の既存シート無変更保護・Slack/例外の本文/トークン非漏洩・メンテナンスメニュー登録・毎週月曜3:00定期トリガーの重複排除設定が正常動作すること'
     );
   }
 }
