@@ -2931,6 +2931,470 @@ function recordPass(category, description) {
 }
 
 // ============================================================================
+// 4.6. 施設マスター未一致警告・返書消込補強/前方不在ハンドリング・重複登録ガード・対象外ステータス明示
+// ============================================================================
+{
+  const EXPECTED_UNMATCHED_NOTE =
+    '⚠ 施設マスター未一致（手動確認要）。正式名称を入力するかマスター別名へ登録してください';
+
+  // (1) 施設マスター未一致 (matchType: 'none') の警告表示・kintone自由入力POST許可・正式名称修正後の clearNote()
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 2, 7).setValues([
+      ['FAC-D01', '特定医療法人樟風会 早津江病院', 'ダミー住所1', '0952-00-0101', '', '', ''],
+      ['FAC-D02', '○○中央病院', 'ダミー住所2', '03-0000-0001', '', '', ''],
+    ]);
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-31',
+          患者ID: '90001',
+          患者氏名: 'ダミー患者A',
+          連携フェーズ: '前方（紹介・受入）',
+          受入形態: '外来',
+          連携先施設名: '架空未登録クリニック',
+          連携先医師名: 'ダミー医師A',
+          当院担当診療科: '内科',
+          担当医師: '',
+        },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    const cellC10 = inputSheet.getRange(10, 3);
+    assert.strictEqual(cellC10.getValue(), '架空未登録クリニック', '未一致時は入力施設名が維持されること');
+    assert.strictEqual(
+      cellC10.getNote(),
+      EXPECTED_UNMATCHED_NOTE,
+      'expandJsonAndMatchLedger で matchType: "none" の10行目に未一致警告メモが付くこと'
+    );
+
+    // reRunFiveLockMatchingForAllColumns でも未一致メモが付与されること
+    cellC10.clearNote();
+    sandbox.reRunFiveLockMatchingForAllColumns();
+    assert.strictEqual(
+      cellC10.getNote(),
+      EXPECTED_UNMATCHED_NOTE,
+      'reRunFiveLockMatchingForAllColumns で matchType: "none" の10行目に未一致警告メモが付くこと'
+    );
+
+    // 正式名称に修正して再照合すると clearNote() されること（exact / core 双方確認）
+    cellC10.setValue('早津江病院');
+    sandbox.reRunFiveLockMatchingForAllColumns();
+    assert.strictEqual(cellC10.getValue(), '特定医療法人樟風会 早津江病院', 'core一致で正式名称へ変換されること');
+    assert.strictEqual(cellC10.getNote(), '', 'core一致後の再照合で10行目メモが clearNote() されること');
+
+    // 未一致施設のまま executeBatchProcess を実行した場合、メモ付与の上で lookupKey 空・自由入力で POST され、第一報FAXは要確認表記であること
+    cellC10.setValue('架空未登録クリニック');
+    cellC10.clearNote();
+    inputSheet._noteEvents.length = 0;
+    state.httpRequests.length = 0;
+    state.docReplacements.length = 0;
+    inputSheet.getRange(15, 3).setValue(true);
+
+    const batchNoneRes = sandbox.executeBatchProcess();
+    assert.strictEqual(batchNoneRes.kintonePosted, 1, 'matchType: "none" でも kintone POST がブロックされないこと');
+    assert(
+      inputSheet._noteEvents.some((e) => e.row === 10 && e.col === 3 && e.note === EXPECTED_UNMATCHED_NOTE),
+      'executeBatchProcess 実行時に matchType: "none" の10行目へ未一致メモが設定されること'
+    );
+    const nonePostReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method || '').toLowerCase() === 'post'
+    );
+    assert(nonePostReq && nonePostReq.parsedPayload.records.length === 1);
+    assert.strictEqual(nonePostReq.parsedPayload.records[0]['更新用キー'], undefined, '未一致施設は更新用キーが省略されること');
+    assert.strictEqual(
+      nonePostReq.parsedPayload.records[0]['連携先施設名'].value,
+      '架空未登録クリニック',
+      '未一致施設は自由入力の連携先施設名として送信されること'
+    );
+    const noneFaxRep = state.docReplacements.find((r) => r.pat.includes('連携先FAX番号'));
+    assert.strictEqual(
+      noneFaxRep.val,
+      '（要確認: 施設マスター未一致）',
+      '未一致施設の第一報FAX番号は引き続き「（要確認: 施設マスター未一致）」であること'
+    );
+
+    recordPass(
+      '改修① 施設マスター未一致警告',
+      'matchType: "none" 時に10行目へ未一致警告メモが付き、修正後の再照合で clearNote() され、未一致でも自由入力POST・FAX要確認仕様が維持されること'
+    );
+  }
+
+  // (2) 返書消込補強: 法人名表記揺れ跨ぎ一致 ＋ 返書日 >= 前方受診日（同日含む）の優先選択
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['FAC-D01', '特定医療法人樟風会 早津江病院', 'ダミー住所1', '0952-00-0101', '', '', ''],
+    ]);
+    const ledgerSheet = state.activeSpreadsheet.getSheetByName(sandbox.getLedgerSheetName());
+    // 同一患者・同一施設・同一医師の未返書前方レコードを3件配置（過去・同日・未来）
+    ledgerSheet.getRange(2, 1, 3, 18).setValues([
+      [
+        '801', '2026-10-01 09:00:00', '2026-10-01', '90010', 'ダミー患者B',
+        '前方（紹介・受入）', '外来', '', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師B', '内科', '', '未作成', '', '', '不要', '',
+      ],
+      [
+        '802', '2026-10-10 09:00:00', '2026-10-10', '90010', 'ダミー患者B',
+        '前方（紹介・受入）', '外来', '', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師B', '内科', '', '未作成', '', '', '不要', '',
+      ],
+      [
+        '803', '2026-10-20 09:00:00', '2026-10-20', '90010', 'ダミー患者B',
+        '前方（紹介・受入）', '外来', '', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師B', '内科', '', '未作成', '', '', '不要', '',
+      ],
+    ]);
+
+    // マスター未登録（masterList = []）でも「特定医療法人樟風会 早津江病院」vs「早津江病院」が一致し、
+    // 返書日 2026-10-10 に対しては同日の 2026-10-10 (kintone#802) が未来日 2026-10-20 (kintone#803) より優先されること
+    const sameDayRes = sandbox.findFiveLockTarget(
+      {
+        visitDate: '2026-10-10',
+        patientId: '90010',
+        patientName: 'ダミー患者B',
+        phase: '返書（経過・結果報告）',
+        facilityName: '早津江病院',
+        facilityDoctor: 'ダミー医師B',
+      },
+      [],
+      state.activeSpreadsheet
+    );
+    assert.strictEqual(sameDayRes.matched, true, '法人名表記揺れを跨いで5重ロック一致すること');
+    assert.strictEqual(sameDayRes.kintoneRecordId, '802', '返書日と同日の前方レコード(kintone#802)が未来日(803)より優先されること');
+
+    // 返書日 2026-10-05 に対しては 2026-10-01 (kintone#801) が 10-10 / 10-20 より優先されること
+    const earlierRes = sandbox.findFiveLockTarget(
+      {
+        visitDate: '2026-10-05',
+        patientId: '90010',
+        patientName: 'ダミー患者B',
+        phase: '返書（経過・結果報告）',
+        facilityName: '早津江病院',
+        facilityDoctor: 'ダミー医師B',
+      },
+      [],
+      state.activeSpreadsheet
+    );
+    assert.strictEqual(earlierRes.matched, true);
+    assert.strictEqual(earlierRes.kintoneRecordId, '801', '返書日 2026-10-05 に対し返書日>=受診日の 2026-10-01 (kintone#801) が優先されること');
+
+    recordPass(
+      '改修②-1 返書消込補強（表記揺れ跨ぎ・返書日優先）',
+      '法人名表記揺れ（特定医療法人樟風会 早津江病院 vs 早津江病院）を跨ぐ返書消込が成功し、複数候補時は返書日>=前方受診日（同日含む）が優先されること'
+    );
+  }
+
+  // (3) 返書消込パターンA（部分候補あり）＆ パターンB（前方不在・新設クリアメニュー）
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+
+    // onOpen メニューに「📌 消込先なしの返書列を処理済クリア」が登録されていること
+    state.menuItems = [];
+    sandbox.onOpen();
+    assert(
+      state.menuItems.some(
+        (m) =>
+          m.menu === '🏥 SANTE-BRIDGE 連携メニュー' &&
+          m.label === '📌 消込先なしの返書列を処理済クリア' &&
+          m.fnName === 'clearUnmatchedNoForwardReplyColumns'
+      ),
+      'onOpen に「📌 消込先なしの返書列を処理済クリア」メニューが登録されていること'
+    );
+
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 2, 7).setValues([
+      ['FAC-D01', '特定医療法人樟風会 早津江病院', 'ダミー住所1', '0952-00-0101', '', '', ''],
+      ['FAC-D02', '○○中央病院', 'ダミー住所2', '03-0000-0001', '', '', ''],
+    ]);
+    const ledgerSheet = state.activeSpreadsheet.getSheetByName(sandbox.getLedgerSheetName());
+    ledgerSheet.getRange(2, 1, 1, 18).setValues([
+      [
+        '811', '2026-10-01 09:00:00', '2026-10-01', '90020', 'ダミー患者C',
+        '前方（紹介・受入）', '外来', 'FAC-D01', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師C', '内科', '', '未作成', '', '', '不要', '',
+      ],
+    ]);
+
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    // Col 3 (C): 患者ID一致・施設名不一致の返書（パターンA）
+    // Col 4 (D): 患者ID一致・医師名空欄の返書（パターンA）
+    // Col 5 (E): 台帳に前方レコードが存在しない返書（パターンB）
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-15',
+          患者ID: '90020',
+          患者氏名: 'ダミー患者C',
+          連携フェーズ: '返書（経過・結果報告）',
+          受入形態: '外来',
+          連携先施設名: '○○中央病院', // 施設名不一致
+          連携先医師名: 'ダミー医師C',
+        },
+        {
+          受診日: '2026-10-15',
+          患者ID: '90020',
+          患者氏名: 'ダミー患者C',
+          連携フェーズ: '返書（経過・結果報告）',
+          受入形態: '外来',
+          連携先施設名: '早津江病院',
+          連携先医師名: '', // 医師名空欄
+        },
+        {
+          受診日: '2026-10-15',
+          患者ID: '99999',
+          患者氏名: 'ダミー患者D',
+          連携フェーズ: '返書（経過・結果報告）',
+          受入形態: '外来',
+          連携先施設名: '早津江病院',
+          連携先医師名: 'ダミー医師D',
+        },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    // パターンA（Col 3: 施設名不一致 / Col 4: 医師名空欄）検証
+    [3, 4].forEach((col) => {
+      assert.strictEqual(
+        inputSheet.getRange(4, col).getValue(),
+        '⚠ 候補あり（施設/医師名要確認）',
+        `col ${col} の4行目が「⚠ 候補あり（施設/医師名要確認）」であること`
+      );
+      assert.strictEqual(
+        inputSheet.getRange(18, col).getValue(),
+        '',
+        `col ${col} は自動消込されず18行目が空であること`
+      );
+      const note18 = inputSheet.getRange(18, col).getNote();
+      assert(
+        note18.includes('2026-10-01') &&
+          note18.includes('特定医療法人樟風会 早津江病院') &&
+          note18.includes('ダミー医師C'),
+        `col ${col} の18行目メモに候補の受診日・施設名・医師名が記載されること`
+      );
+    });
+
+    // パターンB（Col 5: 前方不在）検証
+    assert.strictEqual(
+      inputSheet.getRange(4, 5).getValue(),
+      '📌 消込先なし（単独報告／過去分）',
+      '前方不在返書の4行目が「📌 消込先なし（単独報告／過去分）」であること'
+    );
+    assert.strictEqual(inputSheet.getRange(18, 5).getValue(), '', '前方不在返書の18行目が空であること');
+
+    // Col 4 の医師名を修正して再照合すると一致し、4行目が「⏳ 未連携」に戻ること
+    inputSheet.getRange(12, 4).setValue('ダミー医師C');
+    sandbox.reRunFiveLockMatchingForAllColumns();
+    assert.strictEqual(
+      inputSheet.getRange(18, 4).getValue(),
+      'kintone#811 / 台帳#2 (2026-10-01受診分)',
+      '医師名修正後の再照合で5重ロック一致すること'
+    );
+    assert.strictEqual(
+      inputSheet.getRange(4, 4).getValue(),
+      '⏳ 未連携',
+      '再照合一致により4行目が「⏳ 未連携」に戻ること'
+    );
+
+    // 新設クリアメニュー: NO選択時は何も消えず、YES選択時のみ「📌 消込先なし」列が消去・左詰めされkintone/台帳無変更であること
+    inputSheet.getRange(15, 5).setValue(true);
+    inputSheet.getRange(17, 5).setValue(true);
+    state.httpRequests.length = 0;
+    state.uiAlerts = [];
+    state.uiAlertResponse = 'NO';
+    const clearNoRes = sandbox.clearUnmatchedNoForwardReplyColumns(state.activeSpreadsheet);
+    assert.strictEqual(clearNoRes.cleared, false, 'NO選択時は cleared: false であること');
+    assert.strictEqual(inputSheet.getRange(7, 5).getValue(), 'ダミー患者D', 'NO選択時は列が消えないこと');
+
+    state.uiAlertResponse = 'YES';
+    const ledgerRowsBefore = ledgerSheet.getLastRow();
+    const clearYesRes = sandbox.clearUnmatchedNoForwardReplyColumns(state.activeSpreadsheet);
+    assert.strictEqual(clearYesRes.cleared, true, 'YES選択時は cleared: true であること');
+    assert.strictEqual(clearYesRes.clearedCount, 1, '📌 消込先なし の1列のみクリアされること');
+    assert.strictEqual(clearYesRes.remainingCount, 2, '残りの2列が保持されること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getValue(), '⚠ 候補あり（施設/医師名要確認）', 'C列の候補あり列が保持されること');
+    assert.strictEqual(inputSheet.getRange(4, 4).getValue(), '⏳ 未連携', 'D列の未連携列が保持されること');
+    assert.strictEqual(inputSheet.getRange(4, 5).getValue(), '', 'クリアされたE列の4行目が空であること');
+    assert.strictEqual(inputSheet.getRange(7, 5).getValue(), '', 'クリアされたE列の患者氏名が空であること');
+    assert.strictEqual(inputSheet.getRange(18, 5).getNote(), '', 'クリアされたE列のNoteが消去されていること');
+    assert.strictEqual(inputSheet.getRange(15, 5).getValue(), false, 'クリアされたE列の15行目チェックボックスが false であること');
+    assert.strictEqual(inputSheet.getRange(17, 5).getValue(), false, 'クリアされたE列の17行目チェックボックスが false であること');
+    assert.strictEqual(state.httpRequests.length, 0, '消込先なしクリア時にkintone通信が発生しないこと');
+    assert.strictEqual(ledgerSheet.getLastRow(), ledgerRowsBefore, '消込先なしクリア時に台帳が変更されないこと');
+
+    recordPass(
+      '改修②-2 返書パターンA/B区別＆消込先なしクリア',
+      '部分候補ありは自動消込されず「⚠ 候補あり（施設/医師名要確認）」＋18行目候補メモ表示、前方不在は「📌 消込先なし（単独報告／過去分）」となり確認YESで安全にクリア・左詰めされること'
+    );
+  }
+
+  // (4) 重複登録ガード（患者ID先頭ゼロ/全角正規化・ID空欄時氏名・施設名正規化・フェーズ違い許可）
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['FAC-D01', '特定医療法人樟風会 早津江病院', 'ダミー住所1', '0952-00-0101', '', '', ''],
+    ]);
+    const ledgerSheet = state.activeSpreadsheet.getSheetByName(sandbox.getLedgerSheetName());
+    ledgerSheet.getRange(2, 1, 2, 18).setValues([
+      [
+        '821', '2026-10-10 09:00:00', '2026-10-10', '0090030', 'ダミー患者E',
+        '前方（紹介・受入）', '入院', 'FAC-D01', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師E', '内科', '', '未作成', '', '', '未送信', '',
+      ],
+      [
+        '822', '2026-10-10 09:05:00', '2026-10-10', '', 'ダミー患者F',
+        '前方（紹介・受入）', '外来', 'FAC-D01', '特定医療法人樟風会 早津江病院',
+        '内科', 'ダミー医師E', '内科', '', '未作成', '', '', '不要', '',
+      ],
+    ]);
+
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    // Col 3 (C): 既存821と重複（全角ID・先頭ゼロなし「９００３０」＋短縮施設名「早津江病院」＋入院第一報TRUE）→ ブロック＆左詰めでC列に残る
+    // Col 4 (D): 既存822と重複（患者ID空欄・空白入り氏名「ダミー 患者F」＋「早津江病院」）→ ブロック＆左詰めでD列に残る
+    // Col 5 (E): 同一患者・同日・同一施設だが連携フェーズが異なる（後方）→ 重複扱いにならず正常POST＆自動クリア
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-10',
+          患者ID: '９００３０',
+          患者氏名: 'ダミー患者E',
+          連携フェーズ: '前方（紹介・受入）',
+          受入形態: '入院',
+          連携先施設名: '早津江病院',
+          連携先医師名: 'ダミー医師E',
+          当院担当診療科: '内科',
+          担当医師: '',
+        },
+        {
+          受診日: '2026-10-10',
+          患者ID: '',
+          患者氏名: 'ダミー 患者F',
+          連携フェーズ: '前方（紹介・受入）',
+          受入形態: '外来',
+          連携先施設名: '早津江病院',
+          連携先医師名: 'ダミー医師E',
+          当院担当診療科: '内科',
+          担当医師: '',
+        },
+        {
+          受診日: '2026-10-10',
+          患者ID: '90030',
+          患者氏名: 'ダミー患者E',
+          連携フェーズ: '後方（逆紹介・送出）',
+          受入形態: '外来',
+          連携先施設名: '早津江病院',
+          連携先医師名: 'ダミー医師E',
+          当院担当診療科: '内科',
+          担当医師: '',
+        },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    // 後方列(Col 5)の18行目ターゲットIDは今回の重複テスト単体検証のため空にしてPOSTのみ確認
+    inputSheet.getRange(18, 5).setValue('');
+
+    state.httpRequests.length = 0;
+    const dupBatchRes = sandbox.executeBatchProcess();
+    assert.strictEqual(dupBatchRes.docsGenerated, 0, '重複ブロックされた入院列では第一報ドキュメントが生成されないこと');
+    assert.strictEqual(dupBatchRes.kintonePosted, 1, '重複2列はブロックされ、フェーズが異なる後方1列のみkintone POSTされること');
+    assert.strictEqual(dupBatchRes.autoClearedCount, 1, '重複2列は自動クリアされず、正常POSTの1列のみクリアされること');
+    assert.strictEqual(ledgerSheet.getLastRow(), 4, '台帳には既存2件＋後方1件の計3件（ヘッダ込みlastRow 4）のみとなること');
+
+    assert.strictEqual(
+      inputSheet.getRange(4, 3).getValue(),
+      '⛔ 重複検出（既存: kintone#821）',
+      'C列の4行目が「⛔ 重複検出（既存: kintone#821）」になること'
+    );
+    assert.strictEqual(inputSheet.getRange(16, 3).getValue(), '', '重複ブロック列の16行目（第一報URL）が空であること');
+    assert.strictEqual(
+      inputSheet.getRange(4, 4).getValue(),
+      '⛔ 重複検出（既存: kintone#822）',
+      '患者ID空欄・スペース入り氏名での重複もD列4行目が「⛔ 重複検出（既存: kintone#822）」になること'
+    );
+    assert.strictEqual(inputSheet.getRange(7, 5).getValue(), '', '完了したE列はクリアされていること');
+
+    recordPass(
+      '改修③ 重複登録ガード',
+      '同一（患者ID先頭ゼロ/半角正規化・空欄時氏名 × 受診日 × 連携フェーズ × 正規化施設名）の新規登録が「⛔ 重複検出（既存: kintone#...）」でブロックされ、第一報生成・kintone POST・台帳追記・自動クリアが抑止されること'
+    );
+  }
+
+  // (5) 対象外3フェーズの展開時ステータス明示「⏭ 連携対象外（確認済）」と一括実行クリア
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['FAC-D02', '○○中央病院', 'ダミー住所2', '03-0000-0001', '', '', ''],
+    ]);
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const ledgerSheet = state.activeSpreadsheet.getSheetByName(sandbox.getLedgerSheetName());
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-31',
+          患者ID: '90041',
+          患者氏名: 'ダミー患者G',
+          連携フェーズ: '報告書・お手紙',
+          受入形態: '外来',
+          連携先施設名: '○○中央病院',
+        },
+        {
+          受診日: '2026-10-31',
+          患者ID: '90042',
+          患者氏名: 'ダミー患者H',
+          連携フェーズ: '教示依頼（照会）',
+          受入形態: '外来',
+          連携先施設名: '○○中央病院',
+        },
+        {
+          受診日: '',
+          患者ID: '90043',
+          患者氏名: 'ダミー患者I',
+          連携フェーズ: 'その他（介護連携・対診）',
+          受入形態: '外来',
+          連携先施設名: '○○中央病院',
+        },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    [3, 4, 5].forEach((col) => {
+      assert.strictEqual(
+        inputSheet.getRange(4, col).getValue(),
+        '⏭ 連携対象外（確認済）',
+        `対象外フェーズ col ${col} の展開時4行目ステータスが「⏭ 連携対象外（確認済）」であること`
+      );
+    });
+
+    state.httpRequests.length = 0;
+    const exclBatchRes = sandbox.executeBatchProcess();
+    assert.strictEqual(exclBatchRes.kintonePosted, 0, '対象外3フェーズはkintone POSTされないこと');
+    assert.strictEqual(exclBatchRes.kintonePutUpdated, 0, '対象外3フェーズはkintone PUTされないこと');
+    assert.strictEqual(exclBatchRes.autoClearedCount, 3, '対象外3フェーズが一括実行で3列すべて完了クリアされること');
+    assert.strictEqual(ledgerSheet.getLastRow(), 1, '対象外3フェーズは台帳に追記されないこと');
+    assert.strictEqual(state.httpRequests.length, 0, '対象外3フェーズのみでkintone通信が発生しないこと');
+
+    recordPass(
+      '改修④ 対象外フェーズ展開時ステータス明示',
+      '報告書・お手紙／教示依頼（照会）／その他（介護連携・対診）が展開時に「⏭ 連携対象外（確認済）」と表示され、一括実行時にPOST/PUTされず完了クリアされること'
+    );
+  }
+}
+
+// ============================================================================
 // 5. コンプライアンス静的検証 ＆ バンドル同期確認
 // ============================================================================
 {
