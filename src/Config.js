@@ -195,9 +195,10 @@ const SANTE_CONFIG = Object.freeze({
     },
   },
 
-  // kintone アプリB (App ID: 195) デフォルト設定＆フィールドコードマッピング
+  // kintone アプリB (App ID: 195) ＆ 施設マスター (App ID: 175) デフォルト設定＆フィールドコードマッピング
   KINTONE: {
     DEFAULT_APP_ID: '195',
+    DEFAULT_MASTER_APP_ID: '175',
     BATCH_LIMIT: 100, // kintone REST API 1リクエストあたりの最大レコード数
     MAX_AUTO_RECOVERY_RETRIES: 8, // フィールド未定義エラー時の自動除外リトライ上限
     REFERRAL_DEPT_OPTIONS: [
@@ -247,12 +248,21 @@ const SANTE_CONFIG = Object.freeze({
       FAX_STATUS: 'FAX送信状況',
       REMARKS: '備考・連絡事項',
     },
+    MASTER_FIELD_CODES: {
+      RECORD_ID: 'レコード番号',
+      LOOKUP_KEY: '更新用キー',
+      OFFICIAL_NAME: '施設名',
+      CORP_NAME: '法人名・会社名',
+      ADDRESS: '住所',
+      FAX_NUMBER: 'FAX番号',
+    },
   },
 
   // PropertiesService のキー名定義
   PROPERTY_KEYS: {
     KINTONE_DOMAIN: 'KINTONE_DOMAIN',                   // 例: sante-mizogami.cybozu.com
     KINTONE_APP_ID: 'KINTONE_APP_ID',                   // デフォルト: 195
+    KINTONE_MASTER_APP_ID: 'KINTONE_MASTER_APP_ID',     // デフォルト: 175（医療機関・施設等データベース）
     KINTONE_API_TOKEN: 'KINTONE_API_TOKEN',             // アプリ195のAPIトークン（閲覧・追加・編集権限）
     KINTONE_API_TOKEN_MASTER: 'KINTONE_API_TOKEN_MASTER', // ルックアップ参照元（医療機関・施設マスター）のAPIトークン
     REPORT_TEMPLATE_DOC_ID: 'REPORT_TEMPLATE_DOC_ID',   // 第一報GoogleドキュメントテンプレートID
@@ -273,6 +283,7 @@ const SANTE_CONFIG = Object.freeze({
  * @return {{
  *   kintoneDomain: string,
  *   kintoneAppId: string,
+ *   kintoneMasterAppId: string,
  *   kintoneApiToken: string,
  *   kintoneApiTokenMaster: string,
  *   reportTemplateDocId: string,
@@ -293,6 +304,9 @@ function getSecretConfig() {
   return {
     kintoneDomain: (props.getProperty(keys.KINTONE_DOMAIN) || '').trim(),
     kintoneAppId: (props.getProperty(keys.KINTONE_APP_ID) || SANTE_CONFIG.KINTONE.DEFAULT_APP_ID).trim(),
+    kintoneMasterAppId: (
+      props.getProperty(keys.KINTONE_MASTER_APP_ID) || SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID
+    ).trim(),
     kintoneApiToken: (props.getProperty(keys.KINTONE_API_TOKEN) || '').trim(),
     kintoneApiTokenMaster: (props.getProperty(keys.KINTONE_API_TOKEN_MASTER) || '').trim(),
     reportTemplateDocId: (props.getProperty(keys.REPORT_TEMPLATE_DOC_ID) || '').trim(),
@@ -317,6 +331,7 @@ function initScriptPropertiesTemplate() {
   const defaults = {
     [SANTE_CONFIG.PROPERTY_KEYS.KINTONE_DOMAIN]: 'your-subdomain.cybozu.com',
     [SANTE_CONFIG.PROPERTY_KEYS.KINTONE_APP_ID]: SANTE_CONFIG.KINTONE.DEFAULT_APP_ID,
+    [SANTE_CONFIG.PROPERTY_KEYS.KINTONE_MASTER_APP_ID]: SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID,
     [SANTE_CONFIG.PROPERTY_KEYS.KINTONE_API_TOKEN]: '',
     [SANTE_CONFIG.PROPERTY_KEYS.KINTONE_API_TOKEN_MASTER]: '',
     [SANTE_CONFIG.PROPERTY_KEYS.REPORT_TEMPLATE_DOC_ID]: '',

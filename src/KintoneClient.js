@@ -619,3 +619,152 @@ function putReplyDatesToKintoneBatch(putTargets) {
     excludedFields: Array.from(sharedExcludedFields),
   };
 }
+
+/**
+ * kintone 施設マスター（医療機関・施設等データベース / App ID: 175）のレコードから
+ * フィールド値を安全に文字列として抽出する
+ * @param {Object} rec
+ * @param {string} fieldCode
+ * @return {string}
+ */
+function extractKintoneFieldValue(rec, fieldCode) {
+  if (!rec || !fieldCode) return '';
+  const field = rec[fieldCode];
+  if (field && typeof field === 'object' && Object.prototype.hasOwnProperty.call(field, 'value')) {
+    return field.value !== null && field.value !== undefined ? String(field.value).trim() : '';
+  }
+  return field !== null && field !== undefined ? String(field).trim() : '';
+}
+
+/**
+ * kintone 施設マスター（App ID: 175）から全件レコードを ID シーク方式でページネーション取得する
+ * - 認証には `KINTONE_API_TOKEN_MASTER` を使用
+ * - `レコード番号 > <lastId> order by レコード番号 asc limit 500` で1,000件超にも対応
+ * - `fields` クエリパラメータで必要6項目のみ取得して通信量を削減
+ * - HTTPエラー時はレスポンス本文・トークンを一切漏らさず HTTPステータスとエラーコードのみで例外送出
+ *
+ * @return {Array<{
+ *   recordId: string,
+ *   lookupKey: string,
+ *   officialName: string,
+ *   corpName: string,
+ *   address: string,
+ *   faxNumber: string
+ * }>}
+ */
+function fetchAllFacilityMasterRecordsFromKintone() {
+  const secret = getSecretConfig();
+  if (!secret.kintoneDomain) {
+    throw new Error('スクリプトプロパティ「KINTONE_DOMAIN」が設定されていません。');
+  }
+  if (!secret.kintoneApiTokenMaster) {
+    throw new Error(
+      'スクリプトプロパティ「KINTONE_API_TOKEN_MASTER」が設定されていません。施設マスター（App ID: 175）の閲覧権限を持つAPIトークンを設定してください。'
+    );
+  }
+
+  const cleanDomain = secret.kintoneDomain
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  const masterAppId = secret.kintoneMasterAppId || SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID;
+  const fc = SANTE_CONFIG.KINTONE.MASTER_FIELD_CODES;
+  const requiredFields = [
+    fc.RECORD_ID,
+    fc.LOOKUP_KEY,
+    fc.OFFICIAL_NAME,
+    fc.CORP_NAME,
+    fc.ADDRESS,
+    fc.FAX_NUMBER,
+  ];
+  const fieldsQuery = requiredFields
+    .map((code, idx) => `fields[${idx}]=${encodeURIComponent(code)}`)
+    .join('&');
+
+  const pageLimit = 500;
+  const maxPages = 50; // 無限ループ防止上限（最大25,000件）
+  const allRecords = [];
+  let lastRecordId = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const queryStr = `${fc.RECORD_ID} > ${lastRecordId} order by ${fc.RECORD_ID} asc limit ${pageLimit}`;
+    const url =
+      `https://${cleanDomain}/k/v1/records.json` +
+      `?app=${encodeURIComponent(masterAppId)}` +
+      `&${fieldsQuery}` +
+      `&query=${encodeURIComponent(queryStr)}`;
+
+    let response;
+    try {
+      response = UrlFetchApp.fetch(url, {
+        method: 'get',
+        headers: {
+          'X-Cybozu-API-Token': secret.kintoneApiTokenMaster,
+        },
+        muteHttpExceptions: true,
+      });
+    } catch (_) {
+      throw new Error('kintone 施設マスター取得中にネットワークエラーが発生しました');
+    }
+
+    const statusCode = response.getResponseCode();
+    const responseText = response.getContentText();
+
+    if (statusCode < 200 || statusCode >= 300) {
+      let errorCode = 'UNKNOWN';
+      try {
+        const parsedErr = JSON.parse(responseText);
+        if (parsedErr && parsedErr.code) {
+          errorCode = String(parsedErr.code);
+        }
+      } catch (_) {
+        // レスポンス本文やトークンは一切例外メッセージ・ログへ含めない
+      }
+      throw new Error(`kintone 施設マスター取得APIエラー (HTTP ${statusCode}, code: ${errorCode})`);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch (_) {
+      throw new Error('kintone 施設マスター取得APIのレスポンス解析に失敗しました');
+    }
+
+    const pageRecords = parsed && Array.isArray(parsed.records) ? parsed.records : [];
+    if (pageRecords.length === 0) {
+      break;
+    }
+
+    let maxIdInPage = lastRecordId;
+    pageRecords.forEach((rawRec) => {
+      const recIdStr =
+        extractKintoneFieldValue(rawRec, fc.RECORD_ID) ||
+        extractKintoneFieldValue(rawRec, '$id');
+      const numericId = parseInt(recIdStr, 10);
+      if (!isNaN(numericId) && numericId > maxIdInPage) {
+        maxIdInPage = numericId;
+      }
+
+      allRecords.push({
+        recordId: recIdStr,
+        lookupKey: extractKintoneFieldValue(rawRec, fc.LOOKUP_KEY),
+        officialName: extractKintoneFieldValue(rawRec, fc.OFFICIAL_NAME),
+        corpName: extractKintoneFieldValue(rawRec, fc.CORP_NAME),
+        address: extractKintoneFieldValue(rawRec, fc.ADDRESS),
+        faxNumber: extractKintoneFieldValue(rawRec, fc.FAX_NUMBER),
+      });
+    });
+
+    if (pageRecords.length < pageLimit) {
+      break;
+    }
+    if (maxIdInPage <= lastRecordId) {
+      throw new Error('kintone 施設マスター取得のページングIDが進展しないため中断しました');
+    }
+    if (page === maxPages - 1) {
+      throw new Error(`kintone 施設マスター取得の最大ページ上限(${maxPages}ページ)を超過しました`);
+    }
+    lastRecordId = maxIdInPage;
+  }
+
+  return allRecords;
+}
