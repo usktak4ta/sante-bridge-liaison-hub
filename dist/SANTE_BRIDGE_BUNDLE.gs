@@ -226,6 +226,7 @@ const SANTE_CONFIG = Object.freeze({
       'リハビリテーション科',
     ],
     OUR_DOCTOR_OPTIONS: [
+      // 常勤7名
       '溝上泰一朗',
       '上床武史',
       '尤郁偉',
@@ -233,10 +234,13 @@ const SANTE_CONFIG = Object.freeze({
       '奈田慎一',
       '村山賢一郎',
       '大江健介',
+      // 非常勤6名
       '吉原智仁',
       '劉軒',
       '泉政寛',
       '佐々木威治',
+      '渡部暁夫',
+      '矢野勝巳',
     ],
     FIELD_CODES: {
       VISIT_DATE: '受診日',
@@ -1668,6 +1672,17 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         kintoneRecordId: rec.kintoneRecordId,
       });
 
+      // kintone POST 側（buildKintonePostRecordPayload）と完全に一致するよう、
+      // 台帳追記側でも担当診療科・担当医師を正規化し、退避メモをR列（備考・連絡事項）へ重複なく反映する
+      const normalizedOur =
+        typeof normalizeOurDeptAndDoctor === 'function'
+          ? normalizeOurDeptAndDoctor(rec.ourDept, rec.ourDoctor, '', rec.remarks)
+          : { dept: rec.ourDept || '', doctor: rec.ourDoctor || '', extraNote: '' };
+      const finalRemarks =
+        typeof mergeExtraNoteIntoRemarks === 'function'
+          ? mergeExtraNoteIntoRemarks(rec.remarks, normalizedOur.extraNote)
+          : String(rec.remarks || '').trim();
+
       return [
         rec.kintoneRecordId,
         rec.registeredAt || formatDateTimeNow(),
@@ -1680,13 +1695,13 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         rec.facilityName,
         rec.facilityDept,
         rec.facilityDoctor,
-        rec.ourDept,
-        rec.ourDoctor,
+        normalizedOur.dept,
+        normalizedOur.doctor,
         rec.replyStatus,
         rec.replyDate,
         rec.firstReportUrl,
         rec.faxStatus,
-        rec.remarks,
+        finalRemarks,
       ];
     });
 
@@ -2395,7 +2410,7 @@ function setupUnrepliedDashboardSheet(ss) {
     .getRange(3, 1, 7, 4)
     .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
 
-  // 3〜16行目（F〜I列）: 担当医師別 未返書内訳表（現役11名＋未割当（空欄）＋合計）
+  // 3行目〜（F〜I列）: 担当医師別 未返書内訳表（OUR_DOCTOR_OPTIONS 全員＋未割当（空欄）＋合計）
   sheet
     .getRange(3, 6, 1, 4) // F3:I3
     .setValues([['担当医師', '外来・検査', '入院', '合計']])
@@ -2424,8 +2439,8 @@ function setupUnrepliedDashboardSheet(ss) {
     sheet.getRange(r, 9).setFormula(`=G${r}+H${r}`).setFontWeight('bold');
   });
 
-  // 未割当（空欄）行（15行目）
-  const unassignedRow = docStartRow + doctors.length; // 15
+  // 未割当（空欄）行（13名時は17行目）
+  const unassignedRow = docStartRow + doctors.length;
   sheet.getRange(unassignedRow, 6).setValue('未割当（空欄）');
   sheet
     .getRange(unassignedRow, 7)
@@ -2441,8 +2456,8 @@ function setupUnrepliedDashboardSheet(ss) {
     );
   sheet.getRange(unassignedRow, 9).setFormula(`=G${unassignedRow}+H${unassignedRow}`).setFontWeight('bold');
 
-  // 合計行（16行目）
-  const totalRow = unassignedRow + 1; // 16
+  // 合計行（13名時は18行目）
+  const totalRow = unassignedRow + 1;
   sheet
     .getRange(totalRow, 6)
     .setValue('合計')
@@ -2468,8 +2483,14 @@ function setupUnrepliedDashboardSheet(ss) {
     .getRange(3, 6, totalRow - 3 + 1, 4)
     .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
 
-  // 17行目〜 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
-  const leftSectionHeader = sheet.getRange(17, 1, 1, 12); // A17:L17
+  // 下段一覧ブロックの開始行を医師数から動的算出（上段KPI／医師別合計行と必ず2行以上の余白を空けて衝突防止）
+  const upperSectionEndRow = Math.max(9, totalRow);
+  const listSectionTitleRow = upperSectionEndRow + 3; // 余白2行（upperSectionEndRow+1, +2）を挟んで配置（13名時は21行目）
+  const listHeaderRow = listSectionTitleRow + 1;      // 13名時は22行目
+  const listDataStartRow = listHeaderRow + 1;         // 13名時は23行目
+
+  // 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
+  const leftSectionHeader = sheet.getRange(listSectionTitleRow, 1, 1, 12);
   leftSectionHeader
     .setValue('🚨 未返書一覧（外来・検査優先・受診日昇順）')
     .setBackground('#7F2B2B')
@@ -2492,7 +2513,7 @@ function setupUnrepliedDashboardSheet(ss) {
     'kintoneレコードID',
   ];
   sheet
-    .getRange(18, 1, 1, unrepliedHeaders.length) // A18:L18
+    .getRange(listHeaderRow, 1, 1, unrepliedHeaders.length)
     .setValues([unrepliedHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -2508,10 +2529,10 @@ function setupUnrepliedDashboardSheet(ss) {
     `},(${L}!F2:F="${forwardStr}")*((${L}!N2:N="${uncreatedStr}")+((${L}!N2:N="")*(${L}!O2:O="")))),` +
     `1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13),` +
     `"🎉 現在、未返書はありません")`;
-  sheet.getRange(19, 1).setFormula(unrepliedListFormula);
+  sheet.getRange(listDataStartRow, 1).setFormula(unrepliedListFormula);
 
-  // 17行目〜 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
-  const rightSectionHeader = sheet.getRange(17, 14, 1, 7); // N17:T17
+  // 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
+  const rightSectionHeader = sheet.getRange(listSectionTitleRow, 14, 1, 7);
   rightSectionHeader
     .setValue('📠 第一報FAX未送信一覧（受診日昇順）')
     .setBackground('#7F6000')
@@ -2529,7 +2550,7 @@ function setupUnrepliedDashboardSheet(ss) {
     '第一報URL',
   ];
   sheet
-    .getRange(18, 14, 1, unsentFaxHeaders.length) // N18:T18
+    .getRange(listHeaderRow, 14, 1, unsentFaxHeaders.length)
     .setValues([unsentFaxHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -2540,26 +2561,26 @@ function setupUnrepliedDashboardSheet(ss) {
     `=IFNA(SORT(FILTER({` +
     `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!M2:M,${L}!P2:P` +
     `},${L}!Q2:Q="${unsentFaxStr}"),1,TRUE),"✅ 未送信の第一報FAXはありません")`;
-  sheet.getRange(19, 14).setFormula(unsentFaxListFormula);
+  sheet.getRange(listDataStartRow, 14).setFormula(unsentFaxListFormula);
 
-  // 条件付き書式（A19:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
+  // 条件付き書式（A<listDataStartRow>:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
   const maxRows = Math.max(sheet.getMaxRows(), 500);
-  const unrepliedListRange = sheet.getRange(19, 1, maxRows - 18, 12);
+  const unrepliedListRange = sheet.getRange(listDataStartRow, 1, maxRows - listHeaderRow, 12);
 
   const urgentOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=AND($A19="🚨 外来・検査",$B19>=14)')
+    .whenFormulaSatisfied(`=AND($A${listDataStartRow}="🚨 外来・検査",$B${listDataStartRow}>=14)`)
     .setBackground('#FCE8E6')
     .setRanges([unrepliedListRange])
     .build();
 
   const normalOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=$A19="🚨 外来・検査"')
+    .whenFormulaSatisfied(`=$A${listDataStartRow}="🚨 外来・検査"`)
     .setBackground('#FEF7E0')
     .setRanges([unrepliedListRange])
     .build();
 
   const inpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=$A19="🏥 入院"')
+    .whenFormulaSatisfied(`=$A${listDataStartRow}="🏥 入院"`)
     .setBackground('#E8F0FE')
     .setRanges([unrepliedListRange])
     .build();
@@ -2571,7 +2592,7 @@ function setupUnrepliedDashboardSheet(ss) {
   ]);
 
   sheet.setColumnWidth(13, 24); // M列スペーサー
-  sheet.setFrozenRows(18);
+  sheet.setFrozenRows(1);
 
   if (!ss && spreadsheet) {
     spreadsheet.toast(
@@ -2873,7 +2894,22 @@ function normalizeReferralDeptOption(rawDept) {
 }
 
 /**
- * 当院担当診療科および担当医師名を正規化する（現役医師11名・5診療科対応）
+ * 既存の備考文字列へ退避メモ（extraNote）を重複なく追記する純粋ヘルパー
+ * @param {string} rawRemarks
+ * @param {string} extraNote
+ * @return {string}
+ */
+function mergeExtraNoteIntoRemarks(rawRemarks, extraNote) {
+  let finalRemarks = String(rawRemarks || '').trim();
+  const note = String(extraNote || '').trim();
+  if (note && !finalRemarks.includes(note)) {
+    finalRemarks = finalRemarks ? `${finalRemarks} / ${note}` : note;
+  }
+  return finalRemarks;
+}
+
+/**
+ * 当院担当診療科および担当医師名を正規化する（現役医師13名〔常勤7名＋非常勤6名〕・5診療科対応）
  * 退職医（野田明生・佐藤恭一）や選択肢外の医師・診療科はドロップダウン値から除外し、
  * 備考欄への退避テキスト（extraNote）として返すことで GAIA_FO01 エラーを防止する
  *
@@ -2890,7 +2926,7 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
     .replace(/(先生|医師|(?:Dr|Ｄｒ)[.．]?)$/i, '');
   let dept = String(rawDept || '').trim();
   let extraNote = '';
-  // 現役11名の姓のみ・略称表記およびよくある誤字補正
+  // 現役13名（常勤7名＋非常勤6名）の姓のみ・略称表記およびよくある誤字補正
   const doctorAliasMap = {
     溝上: '溝上泰一朗',
     尤: '尤郁偉',
@@ -2907,6 +2943,9 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
     大江陽介: '大江健介',
     大江健一: '大江健介',
     村山: '村山賢一郎',
+    渡部: '渡部暁夫',
+    矢野: '矢野勝巳',
+    矢野勝己: '矢野勝巳',
   };
   if (Object.prototype.hasOwnProperty.call(doctorAliasMap, doc)) {
     doc = doctorAliasMap[doc];
@@ -2914,11 +2953,11 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
   if (!doc && String(inquiryCol || '').includes('佐々木')) {
     doc = '佐々木威治';
   }
-  // 医師名から診療科の確定または補完（現役11名）
+  // 医師名から診療科の確定または補完（現役13名）
   if (['溝上泰一朗', '尤郁偉', '劉軒', '上床武史', '田中淳'].includes(doc)) dept = '脳神経内科外科';
   else if (['奈田慎一'].includes(doc)) dept = '血管外科';
-  else if (['吉原智仁', '泉政寛', '佐々木威治'].includes(doc)) dept = '整形外科';
-  else if (['大江健介', '村山賢一郎'].includes(doc)) dept = '内科';
+  else if (['吉原智仁', '泉政寛', '佐々木威治', '矢野勝巳'].includes(doc)) dept = '整形外科';
+  else if (['大江健介', '村山賢一郎', '渡部暁夫'].includes(doc)) dept = '内科';
   // 退職医（野田明生・佐藤恭一）は診療科だけ補完し、医師名は後段で備考へ退避
   else if (doc === '野田明生') dept = '整形外科';
   else if (doc === '佐藤恭一') dept = '内科';
@@ -3040,7 +3079,7 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
 
   setField(fc.FACILITY_DOCTOR, String(item.facilityDoctor || ''));
 
-  // 当院担当診療科・担当医師の11名正規化（空のドロップダウン値は送信せず、退職医・選択肢外は備考へ退避）
+  // 当院担当診療科・担当医師の13名正規化（空のドロップダウン値は送信せず、退職医・選択肢外は備考へ退避）
   const rawRemarks = String(item.remarks || '').trim();
   const normalizedOur = normalizeOurDeptAndDoctor(
     item.ourDept,
@@ -3069,12 +3108,7 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
     setField(fc.FAX_STATUS, faxStatusVal);
   }
 
-  let finalRemarks = rawRemarks;
-  if (normalizedOur.extraNote && !finalRemarks.includes(normalizedOur.extraNote)) {
-    finalRemarks = finalRemarks
-      ? `${finalRemarks} / ${normalizedOur.extraNote}`
-      : normalizedOur.extraNote;
-  }
+  const finalRemarks = mergeExtraNoteIntoRemarks(rawRemarks, normalizedOur.extraNote);
   setField(fc.REMARKS, finalRemarks);
 
   return record;
@@ -4525,7 +4559,7 @@ function transformPastSheetRow(row, facilityMasterList) {
     .replace(/[\s\u3000]+/g, '')
     .trim();
 
-  // row[7], row[8]: 当院診療科・医師（現役11名・5診療科正規化）
+  // row[7], row[8]: 当院診療科・医師（現役13名〔常勤7名＋非常勤6名〕・5診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 
@@ -4576,7 +4610,7 @@ function transformPastSheetRow(row, facilityMasterList) {
 
 /**
  * 【タスク4-1】スプレッドシート内の過去月別タブ（「来院日」ヘッダーを持つシート）を走査・合体し、
- * 返書ステータス4段階自動判定と11名医師正規化を行った上で
+ * 返書ステータス4段階自動判定と13名医師正規化を行った上で
  * 『【kintone一括登録用】紹介・逆紹介』シートを生成する
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
@@ -5783,6 +5817,62 @@ function applyFacilityResolutionToCell(facilityCell, colData, resolved) {
   return officialFacilityName;
 }
 
+const UNREGISTERED_OUR_DOCTOR_WARNING_BG = '#FFF2CC';
+
+/**
+ * 入力シート14行目（担当医師）が OUR_DOCTOR_OPTIONS に未登録かを判定し、
+ * 未登録時のみ事前警告メモを返す純粋ヘルパー
+ * @param {string} rawOurDept
+ * @param {string} rawOurDoctor
+ * @return {{isUnregistered: boolean, normalizedDept: string, normalizedDoctor: string, warningNote: string}}
+ */
+function evaluateOurDoctorInputWarning(rawOurDept, rawOurDoctor) {
+  const trimmedDoc = String(rawOurDoctor || '').trim();
+  if (!trimmedDoc) {
+    return {
+      isUnregistered: false,
+      normalizedDept: String(rawOurDept || '').trim(),
+      normalizedDoctor: '',
+      warningNote: '',
+    };
+  }
+  const normalized = normalizeOurDeptAndDoctor(rawOurDept, trimmedDoc);
+  if (!normalized.doctor) {
+    return {
+      isUnregistered: true,
+      normalizedDept: normalized.dept,
+      normalizedDoctor: '',
+      warningNote: `⚠ 登録外の担当医師名（${trimmedDoc}）です。このまま一括実行すると kintone・台帳の担当医師は空欄となり、備考欄へ退避されます。正規の担当医を追加する場合は kintone（App 195）とシステム設定を更新してください。`,
+    };
+  }
+  return {
+    isUnregistered: false,
+    normalizedDept: normalized.dept,
+    normalizedDoctor: normalized.doctor,
+    warningNote: '',
+  };
+}
+
+/**
+ * 入力シート14行目（担当医師）セルへ未登録医師の警告メモ・薄黄色背景色を付与し、
+ * 正規医師（または空欄）へ修正された際はメモと背景色を自動解除する
+ * @param {GoogleAppsScript.Spreadsheet.Range} doctorCell
+ * @param {string} rawOurDept
+ * @param {string} rawOurDoctor
+ * @return {{isUnregistered: boolean, normalizedDept: string, normalizedDoctor: string, warningNote: string}}
+ */
+function applyOurDoctorValidationToCell(doctorCell, rawOurDept, rawOurDoctor) {
+  const check = evaluateOurDoctorInputWarning(rawOurDept, rawOurDoctor);
+  if (check.isUnregistered) {
+    doctorCell.setNote(check.warningNote);
+    doctorCell.setBackground(UNREGISTERED_OUR_DOCTOR_WARNING_BG);
+  } else {
+    doctorCell.clearNote();
+    doctorCell.setBackground(null);
+  }
+  return check;
+}
+
 /**
  * 【要件A】JSON文字列をパースしてC列以降に横展開し、
  * 施設マスター名寄せ＆年度別台帳との5重ロック自動照合を一括実行する
@@ -5813,11 +5903,20 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   const columnMatrix = Array.from({ length: rowCount }, () => new Array(numCols).fill(''));
   const targetNotes = new Array(numCols).fill('');
   const facilityNotes = new Array(numCols).fill('');
+  const ourDoctorNotes = new Array(numCols).fill('');
+  const ourDoctorWarningFlags = new Array(numCols).fill(false);
 
   let matchedCount = 0;
 
   rawRecords.forEach((rawItem, colIdx) => {
     const rec = normalizeRawJsonRecord(rawItem);
+
+    // 14行目（担当医師）が未登録（OUR_DOCTOR_OPTIONS外）の場合は展開時点で事前警告を付与
+    const doctorCheck = evaluateOurDoctorInputWarning(rec.ourDept, rec.ourDoctor);
+    if (doctorCheck.isUnregistered) {
+      ourDoctorNotes[colIdx] = doctorCheck.warningNote;
+      ourDoctorWarningFlags[colIdx] = true;
+    }
 
     // 施設マスターによる名寄せ（正式名称・更新用キー・FAX番号の取得）
     const resolvedFacility = resolveFacility(rec.facilityName, facilityMasterList);
@@ -5943,6 +6042,16 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   inputSheet
     .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.FACILITY_NAME, startCol, 1, numCols)
     .setNotes([facilityNotes]);
+
+  // 14行目（担当医師）に未登録医師の警告メモ・薄黄色背景色を付与（正規医師・空欄時はクリア）
+  inputSheet
+    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol, 1, numCols)
+    .setNotes([ourDoctorNotes]);
+  for (let cIdx = 0; cIdx < numCols; cIdx++) {
+    inputSheet
+      .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol + cIdx)
+      .setBackground(ourDoctorWarningFlags[cIdx] ? UNREGISTERED_OUR_DOCTOR_WARNING_BG : null);
+  }
 
   // 18行目に照合結果の補足メモを付与
   inputSheet
@@ -6233,12 +6342,7 @@ function executeBatchProcess() {
           '',
           colData.remarks
         );
-        let mergedRemarks = String(colData.remarks || '').trim();
-        if (normalizedOur.extraNote && !mergedRemarks.includes(normalizedOur.extraNote)) {
-          mergedRemarks = mergedRemarks
-            ? `${mergedRemarks} / ${normalizedOur.extraNote}`
-            : normalizedOur.extraNote;
-        }
+        const mergedRemarks = mergeExtraNoteIntoRemarks(colData.remarks, normalizedOur.extraNote);
 
         let faxStatus = SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED;
         if (colData.faxSent) {
@@ -6493,6 +6597,10 @@ function reRunFiveLockMatchingForAllColumns() {
     const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
     applyFacilityResolutionToCell(facilityCell, colData, resolved);
 
+    // 14行目（担当医師）の未登録警告メモ・背景色を最新化（正規医師へ修正された場合は自動解除）
+    const doctorCell = inputSheet.getRange(rows.OUR_DOCTOR, colData.colNumber);
+    applyOurDoctorValidationToCell(doctorCell, colData.ourDept, colData.ourDoctor);
+
     const isReplyOrBackward =
       colData.phase === SANTE_CONFIG.PHASES.REPLY ||
       colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
@@ -6612,11 +6720,23 @@ function rewriteRemainingInputColumnsLeft(inputSheet, remainingColumns, numColsT
     targetRange.setValues(newValues);
     targetRange.setNotes(newNotes);
 
-    // 4行目の背景色を復元
+    // 4行目の背景色および14行目（未登録医師警告）の背景色を復元
+    const ourDeptOffset = rows.OUR_DEPT - statusRow;
+    const ourDoctorOffset = rows.OUR_DOCTOR - statusRow;
     for (let cIdx = 0; cIdx < remCount; cIdx++) {
       const cell = inputSheet.getRange(statusRow, startCol + cIdx);
       cell.setHorizontalAlignment('center').setFontWeight('bold');
       cell.setBackground(getInputStatusCellBackground(remainingColumns[cIdx].syncStatus));
+
+      const docWarn = evaluateOurDoctorInputWarning(
+        remainingColumns[cIdx].values[ourDeptOffset][0],
+        remainingColumns[cIdx].values[ourDoctorOffset][0]
+      );
+      if (docWarn.isUnregistered) {
+        inputSheet
+          .getRange(rows.OUR_DOCTOR, startCol + cIdx)
+          .setBackground(UNREGISTERED_OUR_DOCTOR_WARNING_BG);
+      }
     }
   }
 

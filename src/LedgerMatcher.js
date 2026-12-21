@@ -1122,6 +1122,17 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         kintoneRecordId: rec.kintoneRecordId,
       });
 
+      // kintone POST 側（buildKintonePostRecordPayload）と完全に一致するよう、
+      // 台帳追記側でも担当診療科・担当医師を正規化し、退避メモをR列（備考・連絡事項）へ重複なく反映する
+      const normalizedOur =
+        typeof normalizeOurDeptAndDoctor === 'function'
+          ? normalizeOurDeptAndDoctor(rec.ourDept, rec.ourDoctor, '', rec.remarks)
+          : { dept: rec.ourDept || '', doctor: rec.ourDoctor || '', extraNote: '' };
+      const finalRemarks =
+        typeof mergeExtraNoteIntoRemarks === 'function'
+          ? mergeExtraNoteIntoRemarks(rec.remarks, normalizedOur.extraNote)
+          : String(rec.remarks || '').trim();
+
       return [
         rec.kintoneRecordId,
         rec.registeredAt || formatDateTimeNow(),
@@ -1134,13 +1145,13 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         rec.facilityName,
         rec.facilityDept,
         rec.facilityDoctor,
-        rec.ourDept,
-        rec.ourDoctor,
+        normalizedOur.dept,
+        normalizedOur.doctor,
         rec.replyStatus,
         rec.replyDate,
         rec.firstReportUrl,
         rec.faxStatus,
-        rec.remarks,
+        finalRemarks,
       ];
     });
 
@@ -1849,7 +1860,7 @@ function setupUnrepliedDashboardSheet(ss) {
     .getRange(3, 1, 7, 4)
     .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
 
-  // 3〜16行目（F〜I列）: 担当医師別 未返書内訳表（現役11名＋未割当（空欄）＋合計）
+  // 3行目〜（F〜I列）: 担当医師別 未返書内訳表（OUR_DOCTOR_OPTIONS 全員＋未割当（空欄）＋合計）
   sheet
     .getRange(3, 6, 1, 4) // F3:I3
     .setValues([['担当医師', '外来・検査', '入院', '合計']])
@@ -1878,8 +1889,8 @@ function setupUnrepliedDashboardSheet(ss) {
     sheet.getRange(r, 9).setFormula(`=G${r}+H${r}`).setFontWeight('bold');
   });
 
-  // 未割当（空欄）行（15行目）
-  const unassignedRow = docStartRow + doctors.length; // 15
+  // 未割当（空欄）行（13名時は17行目）
+  const unassignedRow = docStartRow + doctors.length;
   sheet.getRange(unassignedRow, 6).setValue('未割当（空欄）');
   sheet
     .getRange(unassignedRow, 7)
@@ -1895,8 +1906,8 @@ function setupUnrepliedDashboardSheet(ss) {
     );
   sheet.getRange(unassignedRow, 9).setFormula(`=G${unassignedRow}+H${unassignedRow}`).setFontWeight('bold');
 
-  // 合計行（16行目）
-  const totalRow = unassignedRow + 1; // 16
+  // 合計行（13名時は18行目）
+  const totalRow = unassignedRow + 1;
   sheet
     .getRange(totalRow, 6)
     .setValue('合計')
@@ -1922,8 +1933,14 @@ function setupUnrepliedDashboardSheet(ss) {
     .getRange(3, 6, totalRow - 3 + 1, 4)
     .setBorder(true, true, true, true, true, true, '#B4C6E7', SpreadsheetApp.BorderStyle.SOLID);
 
-  // 17行目〜 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
-  const leftSectionHeader = sheet.getRange(17, 1, 1, 12); // A17:L17
+  // 下段一覧ブロックの開始行を医師数から動的算出（上段KPI／医師別合計行と必ず2行以上の余白を空けて衝突防止）
+  const upperSectionEndRow = Math.max(9, totalRow);
+  const listSectionTitleRow = upperSectionEndRow + 3; // 余白2行（upperSectionEndRow+1, +2）を挟んで配置（13名時は21行目）
+  const listHeaderRow = listSectionTitleRow + 1;      // 13名時は22行目
+  const listDataStartRow = listHeaderRow + 1;         // 13名時は23行目
+
+  // 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
+  const leftSectionHeader = sheet.getRange(listSectionTitleRow, 1, 1, 12);
   leftSectionHeader
     .setValue('🚨 未返書一覧（外来・検査優先・受診日昇順）')
     .setBackground('#7F2B2B')
@@ -1946,7 +1963,7 @@ function setupUnrepliedDashboardSheet(ss) {
     'kintoneレコードID',
   ];
   sheet
-    .getRange(18, 1, 1, unrepliedHeaders.length) // A18:L18
+    .getRange(listHeaderRow, 1, 1, unrepliedHeaders.length)
     .setValues([unrepliedHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -1962,10 +1979,10 @@ function setupUnrepliedDashboardSheet(ss) {
     `},(${L}!F2:F="${forwardStr}")*((${L}!N2:N="${uncreatedStr}")+((${L}!N2:N="")*(${L}!O2:O="")))),` +
     `1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13),` +
     `"🎉 現在、未返書はありません")`;
-  sheet.getRange(19, 1).setFormula(unrepliedListFormula);
+  sheet.getRange(listDataStartRow, 1).setFormula(unrepliedListFormula);
 
-  // 17行目〜 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
-  const rightSectionHeader = sheet.getRange(17, 14, 1, 7); // N17:T17
+  // 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
+  const rightSectionHeader = sheet.getRange(listSectionTitleRow, 14, 1, 7);
   rightSectionHeader
     .setValue('📠 第一報FAX未送信一覧（受診日昇順）')
     .setBackground('#7F6000')
@@ -1983,7 +2000,7 @@ function setupUnrepliedDashboardSheet(ss) {
     '第一報URL',
   ];
   sheet
-    .getRange(18, 14, 1, unsentFaxHeaders.length) // N18:T18
+    .getRange(listHeaderRow, 14, 1, unsentFaxHeaders.length)
     .setValues([unsentFaxHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -1994,26 +2011,26 @@ function setupUnrepliedDashboardSheet(ss) {
     `=IFNA(SORT(FILTER({` +
     `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!M2:M,${L}!P2:P` +
     `},${L}!Q2:Q="${unsentFaxStr}"),1,TRUE),"✅ 未送信の第一報FAXはありません")`;
-  sheet.getRange(19, 14).setFormula(unsentFaxListFormula);
+  sheet.getRange(listDataStartRow, 14).setFormula(unsentFaxListFormula);
 
-  // 条件付き書式（A19:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
+  // 条件付き書式（A<listDataStartRow>:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
   const maxRows = Math.max(sheet.getMaxRows(), 500);
-  const unrepliedListRange = sheet.getRange(19, 1, maxRows - 18, 12);
+  const unrepliedListRange = sheet.getRange(listDataStartRow, 1, maxRows - listHeaderRow, 12);
 
   const urgentOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=AND($A19="🚨 外来・検査",$B19>=14)')
+    .whenFormulaSatisfied(`=AND($A${listDataStartRow}="🚨 外来・検査",$B${listDataStartRow}>=14)`)
     .setBackground('#FCE8E6')
     .setRanges([unrepliedListRange])
     .build();
 
   const normalOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=$A19="🚨 外来・検査"')
+    .whenFormulaSatisfied(`=$A${listDataStartRow}="🚨 外来・検査"`)
     .setBackground('#FEF7E0')
     .setRanges([unrepliedListRange])
     .build();
 
   const inpatientRule = SpreadsheetApp.newConditionalFormatRule()
-    .whenFormulaSatisfied('=$A19="🏥 入院"')
+    .whenFormulaSatisfied(`=$A${listDataStartRow}="🏥 入院"`)
     .setBackground('#E8F0FE')
     .setRanges([unrepliedListRange])
     .build();
@@ -2025,7 +2042,7 @@ function setupUnrepliedDashboardSheet(ss) {
   ]);
 
   sheet.setColumnWidth(13, 24); // M列スペーサー
-  sheet.setFrozenRows(18);
+  sheet.setFrozenRows(1);
 
   if (!ss && spreadsheet) {
     spreadsheet.toast(

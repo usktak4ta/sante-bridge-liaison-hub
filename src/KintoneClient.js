@@ -88,7 +88,22 @@ function normalizeReferralDeptOption(rawDept) {
 }
 
 /**
- * 当院担当診療科および担当医師名を正規化する（現役医師11名・5診療科対応）
+ * 既存の備考文字列へ退避メモ（extraNote）を重複なく追記する純粋ヘルパー
+ * @param {string} rawRemarks
+ * @param {string} extraNote
+ * @return {string}
+ */
+function mergeExtraNoteIntoRemarks(rawRemarks, extraNote) {
+  let finalRemarks = String(rawRemarks || '').trim();
+  const note = String(extraNote || '').trim();
+  if (note && !finalRemarks.includes(note)) {
+    finalRemarks = finalRemarks ? `${finalRemarks} / ${note}` : note;
+  }
+  return finalRemarks;
+}
+
+/**
+ * 当院担当診療科および担当医師名を正規化する（現役医師13名〔常勤7名＋非常勤6名〕・5診療科対応）
  * 退職医（野田明生・佐藤恭一）や選択肢外の医師・診療科はドロップダウン値から除外し、
  * 備考欄への退避テキスト（extraNote）として返すことで GAIA_FO01 エラーを防止する
  *
@@ -105,7 +120,7 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
     .replace(/(先生|医師|(?:Dr|Ｄｒ)[.．]?)$/i, '');
   let dept = String(rawDept || '').trim();
   let extraNote = '';
-  // 現役11名の姓のみ・略称表記およびよくある誤字補正
+  // 現役13名（常勤7名＋非常勤6名）の姓のみ・略称表記およびよくある誤字補正
   const doctorAliasMap = {
     溝上: '溝上泰一朗',
     尤: '尤郁偉',
@@ -122,6 +137,9 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
     大江陽介: '大江健介',
     大江健一: '大江健介',
     村山: '村山賢一郎',
+    渡部: '渡部暁夫',
+    矢野: '矢野勝巳',
+    矢野勝己: '矢野勝巳',
   };
   if (Object.prototype.hasOwnProperty.call(doctorAliasMap, doc)) {
     doc = doctorAliasMap[doc];
@@ -129,11 +147,11 @@ function normalizeOurDeptAndDoctor(rawDept, rawDoc, inquiryCol, remarksCol) {
   if (!doc && String(inquiryCol || '').includes('佐々木')) {
     doc = '佐々木威治';
   }
-  // 医師名から診療科の確定または補完（現役11名）
+  // 医師名から診療科の確定または補完（現役13名）
   if (['溝上泰一朗', '尤郁偉', '劉軒', '上床武史', '田中淳'].includes(doc)) dept = '脳神経内科外科';
   else if (['奈田慎一'].includes(doc)) dept = '血管外科';
-  else if (['吉原智仁', '泉政寛', '佐々木威治'].includes(doc)) dept = '整形外科';
-  else if (['大江健介', '村山賢一郎'].includes(doc)) dept = '内科';
+  else if (['吉原智仁', '泉政寛', '佐々木威治', '矢野勝巳'].includes(doc)) dept = '整形外科';
+  else if (['大江健介', '村山賢一郎', '渡部暁夫'].includes(doc)) dept = '内科';
   // 退職医（野田明生・佐藤恭一）は診療科だけ補完し、医師名は後段で備考へ退避
   else if (doc === '野田明生') dept = '整形外科';
   else if (doc === '佐藤恭一') dept = '内科';
@@ -255,7 +273,7 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
 
   setField(fc.FACILITY_DOCTOR, String(item.facilityDoctor || ''));
 
-  // 当院担当診療科・担当医師の11名正規化（空のドロップダウン値は送信せず、退職医・選択肢外は備考へ退避）
+  // 当院担当診療科・担当医師の13名正規化（空のドロップダウン値は送信せず、退職医・選択肢外は備考へ退避）
   const rawRemarks = String(item.remarks || '').trim();
   const normalizedOur = normalizeOurDeptAndDoctor(
     item.ourDept,
@@ -284,12 +302,7 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
     setField(fc.FAX_STATUS, faxStatusVal);
   }
 
-  let finalRemarks = rawRemarks;
-  if (normalizedOur.extraNote && !finalRemarks.includes(normalizedOur.extraNote)) {
-    finalRemarks = finalRemarks
-      ? `${finalRemarks} / ${normalizedOur.extraNote}`
-      : normalizedOur.extraNote;
-  }
+  const finalRemarks = mergeExtraNoteIntoRemarks(rawRemarks, normalizedOur.extraNote);
   setField(fc.REMARKS, finalRemarks);
 
   return record;

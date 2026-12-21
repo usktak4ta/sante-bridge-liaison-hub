@@ -206,7 +206,7 @@ function transformPastSheetRow(row, facilityMasterList) {
     .replace(/[\s\u3000]+/g, '')
     .trim();
 
-  // row[7], row[8]: 当院診療科・医師（現役11名・5診療科正規化）
+  // row[7], row[8]: 当院診療科・医師（現役13名〔常勤7名＋非常勤6名〕・5診療科正規化）
   const rawRemarks = String(row[13] || '').trim();
   const ourNormalized = normalizeOurDeptAndDoctor(row[7], row[8], rawInquiry, rawRemarks);
 
@@ -257,7 +257,7 @@ function transformPastSheetRow(row, facilityMasterList) {
 
 /**
  * 【タスク4-1】スプレッドシート内の過去月別タブ（「来院日」ヘッダーを持つシート）を走査・合体し、
- * 返書ステータス4段階自動判定と11名医師正規化を行った上で
+ * 返書ステータス4段階自動判定と13名医師正規化を行った上で
  * 『【kintone一括登録用】紹介・逆紹介』シートを生成する
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
