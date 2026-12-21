@@ -217,6 +217,7 @@ const SANTE_CONFIG = Object.freeze({
       'リハビリテーション科',
     ],
     OUR_DOCTOR_OPTIONS: [
+      // 常勤7名
       '溝上泰一朗',
       '上床武史',
       '尤郁偉',
@@ -224,10 +225,13 @@ const SANTE_CONFIG = Object.freeze({
       '奈田慎一',
       '村山賢一郎',
       '大江健介',
+      // 非常勤6名
       '吉原智仁',
       '劉軒',
       '泉政寛',
       '佐々木威治',
+      '渡部暁夫',
+      '矢野勝巳',
     ],
     FIELD_CODES: {
       VISIT_DATE: '受診日',

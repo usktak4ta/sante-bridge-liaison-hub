@@ -1383,8 +1383,8 @@ function recordPass(category, description) {
 {
   const santeConfig = vm.runInContext('SANTE_CONFIG', sandbox);
 
-  // 5-1. タスク1: normalizeOurDeptAndDoctor (現役11名通過、退職医2名・選択肢外の備考退避)
-  const expected11Doctors = [
+  // 5-1. タスク1: normalizeOurDeptAndDoctor (現役13名通過、退職医2名・選択肢外の備考退避)
+  const expected13Doctors = [
     '溝上泰一朗',
     '上床武史',
     '尤郁偉',
@@ -1396,14 +1396,16 @@ function recordPass(category, description) {
     '劉軒',
     '泉政寛',
     '佐々木威治',
+    '渡部暁夫',
+    '矢野勝巳',
   ];
   assert.deepStrictEqual(
     Array.from(santeConfig.KINTONE.OUR_DOCTOR_OPTIONS),
-    expected11Doctors,
-    'OUR_DOCTOR_OPTIONS が現役11名と完全一致し、退職医2名（野田明生・佐藤恭一）を含まないこと'
+    expected13Doctors,
+    'OUR_DOCTOR_OPTIONS が現役13名（常勤7名＋非常勤6名）と完全一致し、退職医2名（野田明生・佐藤恭一）を含まないこと'
   );
 
-  expected11Doctors.forEach((docName) => {
+  expected13Doctors.forEach((docName) => {
     const res = sandbox.normalizeOurDeptAndDoctor('', docName, '', '');
     assert.strictEqual(res.doctor, docName, `現役医師 ${docName} がそのまま doctor に残ること`);
     assert(
@@ -4566,9 +4568,9 @@ function recordPass(category, description) {
       );
     }
 
-    // 担当医師別内訳（現役11名＋未割当（空欄）＋合計）
+    // 担当医師別内訳（現役13名＋未割当（空欄）＋合計）と下段動的レイアウト
     const expectedDoctors = Array.from(santeConfigDash.KINTONE.OUR_DOCTOR_OPTIONS);
-    assert.strictEqual(expectedDoctors.length, 11, '現役医師マスタが11名であること');
+    assert.strictEqual(expectedDoctors.length, 13, '現役医師マスタが13名であること');
     expectedDoctors.forEach((doc, idx) => {
       const r = 4 + idx;
       assert.strictEqual(dashSheet.getRange(r, 6).getValue(), doc, `${r}行目F列に医師「${doc}」が設定されていること`);
@@ -4576,13 +4578,19 @@ function recordPass(category, description) {
       assert(dashSheet.getRange(r, 8).getFormula().includes('COUNTIFS'), `${r}行目H列に入院COUNTIFSがあること`);
       assert.strictEqual(dashSheet.getRange(r, 9).getFormula(), `=G${r}+H${r}`, `${r}行目I列に合計数式があること`);
     });
-    assert.strictEqual(dashSheet.getRange(15, 6).getValue(), '未割当（空欄）', '15行目に「未割当（空欄）」行があること');
-    assert.strictEqual(dashSheet.getRange(16, 6).getValue(), '合計', '16行目に「合計」行があること');
-    assert.strictEqual(dashSheet.getRange(16, 7).getFormula(), '=SUM(G4:G15)', '合計行G16がSUM(G4:G15)であること');
+    const unassignedRow = 4 + expectedDoctors.length; // 17
+    const totalRow = unassignedRow + 1;               // 18
+    const listTitleRow = Math.max(9, totalRow) + 3;   // 21 (19, 20行目が余白)
+    const listHeaderRow = listTitleRow + 1;           // 22
+    const listDataRow = listHeaderRow + 1;            // 23
 
-    // 左ブロック（A18:L18, A19）＆ M列スペーサー ＆ 右ブロック（N18:T18, N19）
+    assert.strictEqual(dashSheet.getRange(unassignedRow, 6).getValue(), '未割当（空欄）', `${unassignedRow}行目に「未割当（空欄）」行があること`);
+    assert.strictEqual(dashSheet.getRange(totalRow, 6).getValue(), '合計', `${totalRow}行目に「合計」行があること`);
+    assert.strictEqual(dashSheet.getRange(totalRow, 7).getFormula(), `=SUM(G4:G${unassignedRow})`, `合計行G${totalRow}がSUM(G4:G${unassignedRow})であること`);
+
+    // 左ブロック（A:L）＆ M列スペーサー ＆ 右ブロック（N:T）
     assert.deepStrictEqual(
-      dashSheet.getRange(18, 1, 1, 12).getValues()[0],
+      dashSheet.getRange(listHeaderRow, 1, 1, 12).getValues()[0],
       [
         '区分',
         '経過日数',
@@ -4597,50 +4605,50 @@ function recordPass(category, description) {
         '備考・連絡事項',
         'kintoneレコードID',
       ],
-      '左ブロック18行目ヘッダー（A18:L18）が仕様通りであること'
+      `左ブロック${listHeaderRow}行目ヘッダー（A${listHeaderRow}:L${listHeaderRow}）が仕様通りであること`
     );
-    assert.strictEqual(dashSheet.getRange(18, 13).getValue(), '', 'M列（13列目）が空きスペーサーであること');
+    assert.strictEqual(dashSheet.getRange(listHeaderRow, 13).getValue(), '', 'M列（13列目）が空きスペーサーであること');
     assert.deepStrictEqual(
-      dashSheet.getRange(18, 14, 1, 7).getValues()[0],
+      dashSheet.getRange(listHeaderRow, 14, 1, 7).getValues()[0],
       ['受診日', '形態', '患者ID', '患者氏名', '連携先施設名', '担当医師', '第一報URL'],
-      '右ブロック18行目ヘッダー（N18:T18）が仕様通りであること'
+      `右ブロック${listHeaderRow}行目ヘッダー（N${listHeaderRow}:T${listHeaderRow}）が仕様通りであること`
     );
 
-    const a19Formula = dashSheet.getRange(19, 1).getFormula();
+    const unrepliedFormula = dashSheet.getRange(listDataRow, 1).getFormula();
     assert(
-      a19Formula.includes('FILTER') &&
-        a19Formula.includes('SORT') &&
-        a19Formula.includes(ledgerSheetName) &&
-        a19Formula.includes('🚨 外来・検査') &&
-        a19Formula.includes('🏥 入院') &&
-        a19Formula.includes('TODAY()') &&
-        a19Formula.includes('🎉 現在、未返書はありません'),
-      'A19に外来・検査優先・受診日昇順のFILTER/SORT動的数式と0件時メッセージが設定されていること'
+      unrepliedFormula.includes('FILTER') &&
+        unrepliedFormula.includes('SORT') &&
+        unrepliedFormula.includes(ledgerSheetName) &&
+        unrepliedFormula.includes('🚨 外来・検査') &&
+        unrepliedFormula.includes('🏥 入院') &&
+        unrepliedFormula.includes('TODAY()') &&
+        unrepliedFormula.includes('🎉 現在、未返書はありません'),
+      `A${listDataRow}に外来・検査優先・受診日昇順のFILTER/SORT動的数式と0件時メッセージが設定されていること`
     );
 
-    const n19Formula = dashSheet.getRange(19, 14).getFormula();
+    const unsentFaxFormula = dashSheet.getRange(listDataRow, 14).getFormula();
     assert(
-      n19Formula.includes('FILTER') &&
-        n19Formula.includes('SORT') &&
-        n19Formula.includes(ledgerSheetName) &&
-        n19Formula.includes('Q2:Q="未送信"') &&
-        n19Formula.includes('✅ 未送信の第一報FAXはありません'),
-      'N19に第一報FAX未送信（Q列="未送信"）のFILTER/SORT数式と0件時メッセージが設定されていること'
+      unsentFaxFormula.includes('FILTER') &&
+        unsentFaxFormula.includes('SORT') &&
+        unsentFaxFormula.includes(ledgerSheetName) &&
+        unsentFaxFormula.includes('Q2:Q="未送信"') &&
+        unsentFaxFormula.includes('✅ 未送信の第一報FAXはありません'),
+      `N${listDataRow}に第一報FAX未送信（Q列="未送信"）のFILTER/SORT数式と0件時メッセージが設定されていること`
     );
 
-    // A19:L の条件付き書式（#FCE8E6 / #FEF7E0 / #E8F0FE）
+    // A<listDataRow>:L の条件付き書式（#FCE8E6 / #FEF7E0 / #E8F0FE）
     const dashRules = dashSheet.getConditionalFormatRules();
-    assert.strictEqual(dashRules.length, 3, 'A19:Lに3つの条件付き書式が設定されていること');
+    assert.strictEqual(dashRules.length, 3, `A${listDataRow}:Lに3つの条件付き書式が設定されていること`);
     assert(
-      dashRules.some((r) => r.formulaVal === '=AND($A19="🚨 外来・検査",$B19>=14)' && r.bgVal === '#FCE8E6'),
+      dashRules.some((r) => r.formulaVal === `=AND($A${listDataRow}="🚨 外来・検査",$B${listDataRow}>=14)` && r.bgVal === '#FCE8E6'),
       '外来・検査14日以上に薄赤(#FCE8E6)条件付き書式が設定されていること'
     );
     assert(
-      dashRules.some((r) => r.formulaVal === '=$A19="🚨 外来・検査"' && r.bgVal === '#FEF7E0'),
+      dashRules.some((r) => r.formulaVal === `=$A${listDataRow}="🚨 外来・検査"` && r.bgVal === '#FEF7E0'),
       '外来・検査に薄黄(#FEF7E0)条件付き書式が設定されていること'
     );
     assert(
-      dashRules.some((r) => r.formulaVal === '=$A19="🏥 入院"' && r.bgVal === '#E8F0FE'),
+      dashRules.some((r) => r.formulaVal === `=$A${listDataRow}="🏥 入院"` && r.bgVal === '#E8F0FE'),
       '入院に薄青(#E8F0FE)条件付き書式が設定されていること'
     );
 
@@ -4668,7 +4676,322 @@ function recordPass(category, description) {
 
     recordPass(
       '実運用ブラッシュアップ⑤ 台帳Q列ハイライト＆未返書・FAX未送信一覧ダッシュボード構築',
-      '台帳Q列に入力規則と未送信ハイライト(#FFF2CC)が設定され、📋 未返書・FAX未送信一覧タブにKPI・医師別11名集計・A19/N19横並びFILTER/SORT数式・3段階条件付き書式・新メニュー2項目が正しく構築されること'
+      '台帳Q列に入力規則と未送信ハイライト(#FFF2CC)が設定され、📋 未返書・FAX未送信一覧タブにKPI・医師別13名動的集計・横並びFILTER/SORT数式・3段階条件付き書式・新メニュー2項目が正しく構築されること'
+    );
+  }
+}
+
+// ============================================================================
+// 4-10. PR #13 検証（医師13名体制化：渡部暁夫・矢野勝巳追加、未登録医師の事前警告＆
+//       kintone/台帳R列退避一貫性、ダッシュボード13名動的レイアウト衝突防止）
+// ============================================================================
+{
+  // --------------------------------------------------------------------------
+  // ① 渡部暁夫（内科）・矢野勝巳（整形外科）の正規化・略称・誤字・前方/後方/過去移行
+  // --------------------------------------------------------------------------
+  {
+    const watanabeCases = ['渡部暁夫', '渡部 暁夫', '渡部　暁夫', '渡部', '渡部先生', 'Dr.渡部', '渡部医師'];
+    watanabeCases.forEach((rawDoc) => {
+      const res = sandbox.normalizeOurDeptAndDoctor('', rawDoc, '', '');
+      assert.strictEqual(res.doctor, '渡部暁夫', `「${rawDoc}」が「渡部暁夫」に正規化されること`);
+      assert.strictEqual(res.dept, '内科', `「${rawDoc}」の診療科が「内科」に補完されること`);
+      assert.strictEqual(res.extraNote, '', `「${rawDoc}」で extraNote が空であること`);
+    });
+
+    const yanoCases = ['矢野勝巳', '矢野 勝巳', '矢野', '矢野先生', 'Dr.矢野', '矢野勝己', '矢野 勝己 医師'];
+    yanoCases.forEach((rawDoc) => {
+      const res = sandbox.normalizeOurDeptAndDoctor('', rawDoc, '', '');
+      assert.strictEqual(res.doctor, '矢野勝巳', `「${rawDoc}」が「矢野勝巳」に正規化されること`);
+      assert.strictEqual(res.dept, '整形外科', `「${rawDoc}」の診療科が「整形外科」に補完されること`);
+      assert.strictEqual(res.extraNote, '', `「${rawDoc}」で extraNote が空であること`);
+    });
+
+    // 前方・後方の展開〜一括実行で kintone POST および年度別台帳の両方へ空欄にならず記録されること
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    ss.getSheetByName('施設マスター').getRange(2, 1, 1, 7).setValues([
+      ['KEY-DOC13-01', 'ダミー13名病院', '佐賀県ダミー市', '0952-00-1313', '', '', ''],
+    ]);
+
+    const json13 = JSON.stringify([
+      {
+        受診日: '2026-10-21',
+        患者ID: '97001',
+        患者氏名: 'ダミー後方渡部',
+        連携フェーズ: '後方（逆紹介・送出）',
+        '受入・送出形態': '外来',
+        連携先施設名: 'ダミー13名病院',
+        連携先医師名: 'ダミー紹介医A',
+        当院担当診療科: '内科',
+        担当医師: '渡部暁夫',
+      },
+      {
+        受診日: '2026-10-22',
+        患者ID: '97002',
+        患者氏名: 'ダミー前方渡部略称',
+        連携フェーズ: '前方（紹介・受入）',
+        '受入・送出形態': '外来',
+        連携先施設名: 'ダミー13名病院',
+        連携先医師名: 'ダミー紹介医A',
+        当院担当診療科: '',
+        担当医師: '渡部',
+      },
+      {
+        受診日: '2026-10-23',
+        患者ID: '97003',
+        患者氏名: 'ダミー後方矢野誤字',
+        連携フェーズ: '後方（逆紹介・送出）',
+        '受入・送出形態': '外来',
+        連携先施設名: 'ダミー13名病院',
+        連携先医師名: 'ダミー紹介医B',
+        当院担当診療科: '',
+        担当医師: '矢野勝己',
+      },
+      {
+        受診日: '2026-10-24',
+        患者ID: '97004',
+        患者氏名: 'ダミー前方矢野略称',
+        連携フェーズ: '前方（紹介・受入）',
+        '受入・送出形態': '入院',
+        連携先施設名: 'ダミー13名病院',
+        連携先医師名: 'ダミー紹介医B',
+        当院担当診療科: '整形外科',
+        担当医師: '矢野',
+      },
+    ]);
+    sandbox.expandJsonAndMatchLedger(json13, ss);
+
+    // 展開時点で4列とも正規医師扱いなので14行目に未登録警告メモ・黄色背景が付かないこと
+    [3, 4, 5, 6].forEach((col) => {
+      assert.strictEqual(inputSheet.getRange(14, col).getNote(), '', `col ${col} の14行目に不要な警告メモが付かないこと`);
+      assert.strictEqual(inputSheet.getRange(14, col).getBackground(), '', `col ${col} の14行目に不要な警告背景色が付かないこと`);
+    });
+
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    const postReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    assert(postReq, 'kintone POST が送信されること');
+    const posted = postReq.parsedPayload.records;
+    assert.strictEqual(posted.length, 4, '4件すべてPOSTされること');
+
+    const findPosted = (pid) => posted.find((r) => r['患者ID'].value === pid);
+    ['97001', '97002'].forEach((pid) => {
+      assert.strictEqual(findPosted(pid)['当院担当診療科'].value, '内科', `kintone POST ${pid} の診療科が「内科」であること`);
+      assert.strictEqual(findPosted(pid)['担当医師'].value, '渡部暁夫', `kintone POST ${pid} の担当医師が「渡部暁夫」であること`);
+    });
+    ['97003', '97004'].forEach((pid) => {
+      assert.strictEqual(findPosted(pid)['当院担当診療科'].value, '整形外科', `kintone POST ${pid} の診療科が「整形外科」であること`);
+      assert.strictEqual(findPosted(pid)['担当医師'].value, '矢野勝巳', `kintone POST ${pid} の担当医師が「矢野勝巳」であること`);
+    });
+
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    const ledgerVals = ledgerSheet.getRange(2, 1, 4, 18).getValues();
+    const findLedger = (pid) => ledgerVals.find((r) => r[3] === pid);
+    ['97001', '97002'].forEach((pid) => {
+      assert.strictEqual(findLedger(pid)[11], '内科', `台帳L列 ${pid} が「内科」であること`);
+      assert.strictEqual(findLedger(pid)[12], '渡部暁夫', `台帳M列 ${pid} が「渡部暁夫」で空欄にならないこと`);
+    });
+    ['97003', '97004'].forEach((pid) => {
+      assert.strictEqual(findLedger(pid)[11], '整形外科', `台帳L列 ${pid} が「整形外科」であること`);
+      assert.strictEqual(findLedger(pid)[12], '矢野勝巳', `台帳M列 ${pid} が「矢野勝巳」で空欄にならないこと`);
+    });
+
+    // 過去データ移行 transformPastSheetRow でも渡部暁夫・矢野勝巳が正しく変換されること
+    const masterList = sandbox.loadFacilityMasterList(ss);
+    const pastWatanabe = sandbox.transformPastSheetRow(
+      ['2026-10-21', '97011', 'ダミー過去渡部', 'ダミー13名病院', '内科', 'ダミー紹介医A', '外来', '', '渡部 暁夫', '', '', '', '逆紹介', ''],
+      masterList
+    );
+    const pastYano = sandbox.transformPastSheetRow(
+      ['2026-10-22', '97012', 'ダミー過去矢野', 'ダミー13名病院', '整形', 'ダミー紹介医B', '外来', '', '矢野勝己', '', '', '', '紹介', ''],
+      masterList
+    );
+    assert.strictEqual(pastWatanabe.rowArray[11], '内科');
+    assert.strictEqual(pastWatanabe.rowArray[12], '渡部暁夫');
+    assert(!pastWatanabe.rowArray[15].includes('旧/他担当医'), '過去移行で渡部暁夫が退避扱いにならないこと');
+    assert.strictEqual(pastYano.rowArray[11], '整形外科');
+    assert.strictEqual(pastYano.rowArray[12], '矢野勝巳');
+    assert(!pastYano.rowArray[15].includes('旧/他担当医'), '過去移行で矢野勝巳が退避扱いにならないこと');
+
+    recordPass(
+      '医師13名化① 渡部暁夫（内科）・矢野勝巳（整形外科）追加＆表記揺れ補正',
+      '前方・後方・過去移行のすべてで「渡部暁夫（渡部/渡部 暁夫）」が内科／渡部暁夫、「矢野勝巳（矢野/矢野勝己）」が整形外科／矢野勝巳としてkintoneおよび台帳へ空欄なく登録されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ② 未登録医師の入力シート事前警告・解除＆kintone/台帳R列一貫退避
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    ss.getSheetByName('施設マスター').getRange(2, 1, 1, 7).setValues([
+      ['KEY-DOC13-02', 'ダミー警告病院', '佐賀県ダミー市', '0952-00-1414', '', '', ''],
+    ]);
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-25',
+          患者ID: '98001',
+          患者氏名: 'ダミー未登録医A',
+          連携フェーズ: '後方（逆紹介・送出）',
+          '受入・送出形態': '外来',
+          連携先施設名: 'ダミー警告病院',
+          連携先医師名: 'ダミー紹介医X',
+          当院担当診療科: '内科',
+          担当医師: '非常勤太郎',
+          '備考・連絡事項': '紹介メモあり',
+        },
+        {
+          受診日: '2026-10-26',
+          患者ID: '98002',
+          患者氏名: 'ダミー修正対象B',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '外来',
+          連携先施設名: 'ダミー警告病院',
+          連携先医師名: 'ダミー紹介医X',
+          当院担当診療科: '内科',
+          担当医師: '未登録花子',
+        },
+      ]),
+      ss
+    );
+
+    // 展開直後: 14行目に薄黄色(#FFF2CC)背景＋警告メモが付くこと
+    const col3Note = inputSheet.getRange(14, 3).getNote();
+    const col3Bg = inputSheet.getRange(14, 3).getBackground();
+    assert.strictEqual(col3Bg.toUpperCase(), '#FFF2CC', '未登録医師の14行目背景色が #FFF2CC であること');
+    assert(
+      col3Note.includes('⚠ 登録外の担当医師名（非常勤太郎）です。') &&
+        col3Note.includes('kintone・台帳の担当医師は空欄となり、備考欄へ退避されます'),
+      '未登録医師の14行目に事前警告メモが付与されること'
+    );
+    assert.strictEqual(inputSheet.getRange(14, 4).getBackground().toUpperCase(), '#FFF2CC');
+
+    // Col 4 の担当医師を正規医師（渡部暁夫）へ修正して再照合すると14行目の警告メモ＆背景色が自動解除されること
+    inputSheet.getRange(14, 4).setValue('渡部暁夫');
+    sandbox.reRunFiveLockMatchingForAllColumns();
+    assert.strictEqual(inputSheet.getRange(14, 4).getNote(), '', '正規医師修正後の再照合で14行目警告メモがクリアされること');
+    assert.strictEqual(inputSheet.getRange(14, 4).getBackground(), '', '正規医師修正後の再照合で14行目背景色が解除されること');
+    // Col 3（未修正）の警告は維持されること
+    assert.strictEqual(inputSheet.getRange(14, 3).getBackground().toUpperCase(), '#FFF2CC');
+    assert(inputSheet.getRange(14, 3).getNote().includes('非常勤太郎'));
+
+    // 一括実行時: 未登録医師（Col 3）は kintone側・台帳R列側の両方に「旧/他担当医:非常勤太郎」が重複なく退避され、M列は空欄であること
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    const postReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    const postedUnreg = postReq.parsedPayload.records.find((r) => r['患者ID'].value === '98001');
+    assert.strictEqual(postedUnreg['担当医師'], undefined, '未登録医師は kintone 担当医師フィールドを送信しないこと');
+    assert.strictEqual(
+      postedUnreg['備考・連絡事項'].value,
+      '紹介メモあり / 旧/他担当医:非常勤太郎',
+      'kintone 備考・連絡事項に退避メモが重複なく記録されること'
+    );
+
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    const ledgerVals = ledgerSheet.getRange(2, 1, 2, 18).getValues();
+    const ledgerUnreg = ledgerVals.find((r) => r[3] === '98001');
+    assert.strictEqual(ledgerUnreg[12], '', '未登録医師の台帳M列は空欄であること');
+    assert.strictEqual(
+      ledgerUnreg[17],
+      '紹介メモあり / 旧/他担当医:非常勤太郎',
+      '台帳R列にも kintone と同一の退避メモが重複なく記録されること'
+    );
+
+    // 直接 appendRecordsToLedger に未登録医師が渡された経路（過去移行シート手動編集等）でも台帳R列へ退避メモが反映されること
+    sandbox.appendRecordsToLedger(
+      [
+        {
+          kintoneRecordId: '9809',
+          registeredAt: '2026-10-27 09:00:00',
+          visitDate: '2026-10-27',
+          patientId: '98009',
+          patientName: 'ダミー直接追記',
+          phase: '前方（紹介・受入）',
+          visitType: '外来',
+          lookupKey: 'KEY-DOC13-02',
+          facilityName: 'ダミー警告病院',
+          facilityDept: '内科',
+          facilityDoctor: 'ダミー紹介医X',
+          ourDept: '内科',
+          ourDoctor: '非常勤次郎',
+          replyStatus: '未作成',
+          replyDate: '',
+          firstReportUrl: '',
+          faxStatus: '不要',
+          remarks: '移行メモ',
+        },
+      ],
+      ss
+    );
+    const afterDirectVals = ledgerSheet.getRange(2, 1, 3, 18).getValues();
+    const directRow = afterDirectVals.find((r) => r[3] === '98009');
+    assert.strictEqual(directRow[12], '', '直接追記経路でも未登録医師はM列空欄へ正規化されること');
+    assert.strictEqual(
+      directRow[17],
+      '移行メモ / 旧/他担当医:非常勤次郎',
+      '直接追記経路でも台帳R列へ退避メモが確実に記録されること'
+    );
+
+    recordPass(
+      '医師13名化② 未登録医師の事前警告・解除＆kintone/台帳R列一貫退避',
+      '未登録医師の展開時に14行目へ薄黄色(#FFF2CC)＋警告メモが付き、正規医師修正後の再照合で自動解除され、そのまま一括実行／直接追記した場合はkintone・台帳R列の両方へ退避メモが重複なく記録されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ③ ダッシュボード13名展開と上段・下段の余白確保（衝突防止）検証
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const dashSheet = sandbox.setupUnrepliedDashboardSheet(ss);
+
+    // 渡部暁夫（15行目）・矢野勝巳（16行目）・未割当（17行目）・合計（18行目）
+    assert.strictEqual(dashSheet.getRange(15, 6).getValue(), '渡部暁夫', '15行目F列に「渡部暁夫」が描画されること');
+    assert.strictEqual(dashSheet.getRange(16, 6).getValue(), '矢野勝巳', '16行目F列に「矢野勝巳」が描画されること');
+    assert.strictEqual(dashSheet.getRange(17, 6).getValue(), '未割当（空欄）', '17行目F列に「未割当（空欄）」が描画されること');
+    assert.strictEqual(dashSheet.getRange(18, 6).getValue(), '合計', '18行目F列に「合計」が描画されること');
+    assert.strictEqual(dashSheet.getRange(18, 7).getFormula(), '=SUM(G4:G17)', 'G18が13名＋未割当すべてをSUM集計すること');
+    assert.strictEqual(dashSheet.getRange(18, 8).getFormula(), '=SUM(H4:H17)', 'H18が13名＋未割当すべてをSUM集計すること');
+    assert.strictEqual(dashSheet.getRange(18, 9).getFormula(), '=SUM(I4:I17)', 'I18が13名＋未割当すべてをSUM集計すること');
+
+    // 上段合計行(18行目)と下段見出し行(21行目)の間に2行（19行目・20行目）の空き余白があり衝突しないこと
+    [19, 20].forEach((blankRow) => {
+      for (let col = 1; col <= 20; col++) {
+        assert.strictEqual(
+          dashSheet.getRange(blankRow, col).getValue(),
+          '',
+          `余白行(${blankRow}行目, 列${col})が空であり上段・下段が衝突していないこと`
+        );
+      }
+    });
+    assert(
+      String(dashSheet.getRange(21, 1).getValue()).includes('🚨 未返書一覧'),
+      '下段左ブロック見出しが21行目（2行余白後）に配置されること'
+    );
+    assert(
+      String(dashSheet.getRange(21, 14).getValue()).includes('📠 第一報FAX未送信一覧'),
+      '下段右ブロック見出しが21行目（2行余白後）に配置されること'
+    );
+    assert(dashSheet.getRange(23, 1).getFormula().includes('FILTER'), 'A23に未返書FILTER/SORT数式が配置されること');
+    assert(dashSheet.getRange(23, 14).getFormula().includes('FILTER'), 'N23にFAX未送信FILTER/SORT数式が配置されること');
+
+    recordPass(
+      '医師13名化③ ダッシュボード13名動的レイアウト（余白確保・衝突防止）',
+      'setupUnrepliedDashboardSheet で渡部暁夫・矢野勝巳を含む全13名＋未割当＋合計行(18行目)が描画され、2行の余白(19〜20行目)を挟んで21行目以降に下段一覧・数式・条件付き書式が衝突なく配置されること'
     );
   }
 }

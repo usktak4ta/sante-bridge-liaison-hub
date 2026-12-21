@@ -551,6 +551,62 @@ function applyFacilityResolutionToCell(facilityCell, colData, resolved) {
   return officialFacilityName;
 }
 
+const UNREGISTERED_OUR_DOCTOR_WARNING_BG = '#FFF2CC';
+
+/**
+ * 入力シート14行目（担当医師）が OUR_DOCTOR_OPTIONS に未登録かを判定し、
+ * 未登録時のみ事前警告メモを返す純粋ヘルパー
+ * @param {string} rawOurDept
+ * @param {string} rawOurDoctor
+ * @return {{isUnregistered: boolean, normalizedDept: string, normalizedDoctor: string, warningNote: string}}
+ */
+function evaluateOurDoctorInputWarning(rawOurDept, rawOurDoctor) {
+  const trimmedDoc = String(rawOurDoctor || '').trim();
+  if (!trimmedDoc) {
+    return {
+      isUnregistered: false,
+      normalizedDept: String(rawOurDept || '').trim(),
+      normalizedDoctor: '',
+      warningNote: '',
+    };
+  }
+  const normalized = normalizeOurDeptAndDoctor(rawOurDept, trimmedDoc);
+  if (!normalized.doctor) {
+    return {
+      isUnregistered: true,
+      normalizedDept: normalized.dept,
+      normalizedDoctor: '',
+      warningNote: `⚠ 登録外の担当医師名（${trimmedDoc}）です。このまま一括実行すると kintone・台帳の担当医師は空欄となり、備考欄へ退避されます。正規の担当医を追加する場合は kintone（App 195）とシステム設定を更新してください。`,
+    };
+  }
+  return {
+    isUnregistered: false,
+    normalizedDept: normalized.dept,
+    normalizedDoctor: normalized.doctor,
+    warningNote: '',
+  };
+}
+
+/**
+ * 入力シート14行目（担当医師）セルへ未登録医師の警告メモ・薄黄色背景色を付与し、
+ * 正規医師（または空欄）へ修正された際はメモと背景色を自動解除する
+ * @param {GoogleAppsScript.Spreadsheet.Range} doctorCell
+ * @param {string} rawOurDept
+ * @param {string} rawOurDoctor
+ * @return {{isUnregistered: boolean, normalizedDept: string, normalizedDoctor: string, warningNote: string}}
+ */
+function applyOurDoctorValidationToCell(doctorCell, rawOurDept, rawOurDoctor) {
+  const check = evaluateOurDoctorInputWarning(rawOurDept, rawOurDoctor);
+  if (check.isUnregistered) {
+    doctorCell.setNote(check.warningNote);
+    doctorCell.setBackground(UNREGISTERED_OUR_DOCTOR_WARNING_BG);
+  } else {
+    doctorCell.clearNote();
+    doctorCell.setBackground(null);
+  }
+  return check;
+}
+
 /**
  * 【要件A】JSON文字列をパースしてC列以降に横展開し、
  * 施設マスター名寄せ＆年度別台帳との5重ロック自動照合を一括実行する
@@ -581,11 +637,20 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   const columnMatrix = Array.from({ length: rowCount }, () => new Array(numCols).fill(''));
   const targetNotes = new Array(numCols).fill('');
   const facilityNotes = new Array(numCols).fill('');
+  const ourDoctorNotes = new Array(numCols).fill('');
+  const ourDoctorWarningFlags = new Array(numCols).fill(false);
 
   let matchedCount = 0;
 
   rawRecords.forEach((rawItem, colIdx) => {
     const rec = normalizeRawJsonRecord(rawItem);
+
+    // 14行目（担当医師）が未登録（OUR_DOCTOR_OPTIONS外）の場合は展開時点で事前警告を付与
+    const doctorCheck = evaluateOurDoctorInputWarning(rec.ourDept, rec.ourDoctor);
+    if (doctorCheck.isUnregistered) {
+      ourDoctorNotes[colIdx] = doctorCheck.warningNote;
+      ourDoctorWarningFlags[colIdx] = true;
+    }
 
     // 施設マスターによる名寄せ（正式名称・更新用キー・FAX番号の取得）
     const resolvedFacility = resolveFacility(rec.facilityName, facilityMasterList);
@@ -711,6 +776,16 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   inputSheet
     .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.FACILITY_NAME, startCol, 1, numCols)
     .setNotes([facilityNotes]);
+
+  // 14行目（担当医師）に未登録医師の警告メモ・薄黄色背景色を付与（正規医師・空欄時はクリア）
+  inputSheet
+    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol, 1, numCols)
+    .setNotes([ourDoctorNotes]);
+  for (let cIdx = 0; cIdx < numCols; cIdx++) {
+    inputSheet
+      .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol + cIdx)
+      .setBackground(ourDoctorWarningFlags[cIdx] ? UNREGISTERED_OUR_DOCTOR_WARNING_BG : null);
+  }
 
   // 18行目に照合結果の補足メモを付与
   inputSheet
@@ -1001,12 +1076,7 @@ function executeBatchProcess() {
           '',
           colData.remarks
         );
-        let mergedRemarks = String(colData.remarks || '').trim();
-        if (normalizedOur.extraNote && !mergedRemarks.includes(normalizedOur.extraNote)) {
-          mergedRemarks = mergedRemarks
-            ? `${mergedRemarks} / ${normalizedOur.extraNote}`
-            : normalizedOur.extraNote;
-        }
+        const mergedRemarks = mergeExtraNoteIntoRemarks(colData.remarks, normalizedOur.extraNote);
 
         let faxStatus = SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED;
         if (colData.faxSent) {
@@ -1261,6 +1331,10 @@ function reRunFiveLockMatchingForAllColumns() {
     const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
     applyFacilityResolutionToCell(facilityCell, colData, resolved);
 
+    // 14行目（担当医師）の未登録警告メモ・背景色を最新化（正規医師へ修正された場合は自動解除）
+    const doctorCell = inputSheet.getRange(rows.OUR_DOCTOR, colData.colNumber);
+    applyOurDoctorValidationToCell(doctorCell, colData.ourDept, colData.ourDoctor);
+
     const isReplyOrBackward =
       colData.phase === SANTE_CONFIG.PHASES.REPLY ||
       colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
@@ -1380,11 +1454,23 @@ function rewriteRemainingInputColumnsLeft(inputSheet, remainingColumns, numColsT
     targetRange.setValues(newValues);
     targetRange.setNotes(newNotes);
 
-    // 4行目の背景色を復元
+    // 4行目の背景色および14行目（未登録医師警告）の背景色を復元
+    const ourDeptOffset = rows.OUR_DEPT - statusRow;
+    const ourDoctorOffset = rows.OUR_DOCTOR - statusRow;
     for (let cIdx = 0; cIdx < remCount; cIdx++) {
       const cell = inputSheet.getRange(statusRow, startCol + cIdx);
       cell.setHorizontalAlignment('center').setFontWeight('bold');
       cell.setBackground(getInputStatusCellBackground(remainingColumns[cIdx].syncStatus));
+
+      const docWarn = evaluateOurDoctorInputWarning(
+        remainingColumns[cIdx].values[ourDeptOffset][0],
+        remainingColumns[cIdx].values[ourDoctorOffset][0]
+      );
+      if (docWarn.isUnregistered) {
+        inputSheet
+          .getRange(rows.OUR_DOCTOR, startCol + cIdx)
+          .setBackground(UNREGISTERED_OUR_DOCTOR_WARNING_BG);
+      }
     }
   }
 
