@@ -7279,10 +7279,10 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
       fontColors[r][dstIdx] = rawFontColor || null;
 
       const rawFontWeight = String(allFontWeights[r][srcIdx] || '').trim();
-      fontWeights[r][dstIdx] = rawFontWeight || (r === 0 && syncStatus ? 'bold' : null);
+      fontWeights[r][dstIdx] = rawFontWeight || null;
 
       const rawHAlign = String(allHorizontalAlignments[r][srcIdx] || '').trim();
-      horizontalAlignments[r][dstIdx] = rawHAlign || (r === 0 && syncStatus ? 'center' : null);
+      horizontalAlignments[r][dstIdx] = rawHAlign || null;
 
       const rawVAlign = String(allVerticalAlignments[r][srcIdx] || '').trim();
       verticalAlignments[r][dstIdx] = rawVAlign || null;
@@ -8061,7 +8061,7 @@ function runSystemHealthCheck(ss, baseDate) {
   } else if (reminderCount === 1) {
     reminderTriggerStatus = '要確認（1件のみ・2本不足）';
   } else if (reminderCount === 2) {
-    reminderTriggerStatus = '登録済（2件 ※曜日はGAS仕様上取得不可のためトリガー画面で月・木を確認）';
+    reminderTriggerStatus = '登録済（2件・曜日は未確認）';
   } else {
     reminderTriggerStatus = `要確認（重複の可能性・${reminderCount}件）`;
   }

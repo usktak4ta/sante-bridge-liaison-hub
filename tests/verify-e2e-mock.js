@@ -5998,7 +5998,14 @@ function recordPass(category, description) {
       ssClear
     );
 
-    // D列(col 4)の10行目・14行目・18行目に背景色・メモ・文字色・太字・水平/垂直配置、15・17行目にチェック状態(true)を設定
+    // D列(col 4)の4行目・10行目・14行目・18行目に背景色・メモ・文字色・太字・水平/垂直配置、15・17行目にチェック状態(true)を設定
+    inputSheet
+      .getRange(4, 4)
+      .setBackground('#FFE599')
+      .setFontColor('#7F6000')
+      .setFontWeight('bold')
+      .setHorizontalAlignment('center')
+      .setVerticalAlignment('middle');
     inputSheet
       .getRange(10, 4)
       .setBackground('#FCE8E6')
@@ -6035,7 +6042,12 @@ function recordPass(category, description) {
     assert(inputSheet._batchOps.includes('getVerticalAlignments'), '左詰めで getVerticalAlignments が使われていること');
     assert(inputSheet._batchOps.includes('setVerticalAlignments'), '左詰めで setVerticalAlignments が使われていること');
 
-    // D列がC列(col 3)へ忠実に左詰め復元されていること
+    // D列がC列(col 3)へ忠実に左詰め復元されていること（4行目の書式を含む）
+    assert.strictEqual(inputSheet.getRange(4, 3).getFontColor(), '#7F6000', '4行目の文字色が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getFontWeight(), 'bold', '4行目の太字が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), 'center', '4行目の水平配置が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getVerticalAlignment(), 'middle', '4行目の垂直配置が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getBackground(), '#fff2cc', '4行目のステータス背景色（executeBatchProcess更新後）が左詰めでそのまま保たれること');
     assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー残存患者2', '未処理D列がC列へ左詰めされること');
     assert.strictEqual(inputSheet.getRange(6, 3).getValue(), '0099512', '先頭ゼロ患者IDが維持されること');
     assert.strictEqual(inputSheet.getRange(6, 3).getNumberFormat(), '@', '6行目テキスト書式(@)が移設されること');
@@ -6060,6 +6072,27 @@ function recordPass(category, description) {
     for (let r = 4; r <= 20; r++) {
       assert.strictEqual(inputSheet.getRange(r, 3).hasBorder(), true, `残存データC列の${r}行目に標準枠線が再適用されていること`);
     }
+
+    // さらに clearCompletedColumns 経由で、4行目のカスタム背景色・文字色・空書式（太字/中央補完されないこと）がそのまま保たれることを検証
+    inputSheet.getRange(4, 3).setValue('✅ kintone反映済');
+    inputSheet.getRange(17, 3).setValue(true); // C列をクリア対象にする
+    inputSheet
+      .getRange(4, 4)
+      .setValue('⏳ 未連携')
+      .setBackground('#FFE599')
+      .setFontColor('#38761D')
+      .setFontWeight('')
+      .setHorizontalAlignment('')
+      .setVerticalAlignment('bottom');
+    inputSheet.getRange(7, 4).setValue('ダミー4行目書式保持患者');
+    const clearRow4Res = sandbox.clearCompletedColumns();
+    assert.strictEqual(clearRow4Res.clearedCount, 1);
+    assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー4行目書式保持患者');
+    assert.strictEqual(inputSheet.getRange(4, 3).getBackground(), '#FFE599', '4行目の元背景色(#FFE599)が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getFontColor(), '#38761D', '4行目の元文字色(#38761D)が左詰めでそのまま保たれること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getFontWeight(), '', '4行目の太字が空のまま補完されず忠実復元されること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), '', '4行目の水平配置が空のまま補完されず忠実復元されること');
+    assert.strictEqual(inputSheet.getRange(4, 3).getVerticalAlignment(), 'bottom', '4行目の元垂直配置(bottom)が左詰めでそのまま保たれること');
 
     // ヘルパー①: 標準入力範囲（C〜L列: col 3〜12）の空き列がクリーンな手入力テンプレートになっていること
     const assertStandardZoneClean = (sheetObj, colIdx, contextLabel) => {
@@ -6342,16 +6375,18 @@ function recordPass(category, description) {
       assert.strictEqual(sandbox.isPlaceholderSecretValue('your-subdomain.cybozu.com'), true, 'your-subdomain.cybozu.com が仮値判定されること');
       assert.strictEqual(sandbox.isPlaceholderSecretValue('  YOUR-SUBDOMAIN.CYBOZU.COM  '), true, '前後空白・大文字小文字揺れの your-subdomain.cybozu.com も仮値判定されること');
       assert.strictEqual(sandbox.isPlaceholderSecretValue('my-sample-folder'), false, 'my-sample-folder を仮値と誤検知しないこと');
-      assert.strictEqual(sandbox.isPlaceholderSecretValue('example-folder-id'), false, 'example を含む正当IDを仮値と誤検知しないこと');
-      assert.strictEqual(sandbox.isPlaceholderSecretValue('dummy-test-name'), false, 'dummy を含む正当値を仮値と誤検知しないこと');
-      assert.strictEqual(sandbox.isPlaceholderSecretValue('YOUR_CUSTOM_CHANNEL'), false, 'YOUR_ 始まり文字列を仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('example.cybozu.com'), false, 'example.cybozu.com を仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('dummy-folder-id'), false, 'dummy-folder-id を仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('YOUR_API_TOKEN_HERE'), false, 'YOUR_API_TOKEN_HERE を仮値と誤検知しないこと');
 
-      // (a) 未設定・初期仮値（your-subdomain.cybozu.com のみ）・正当な my-sample-folder・トリガー0件・年度不一致の診断
+      // (a) 未設定・初期仮値（your-subdomain.cybozu.com のみ）・正当値（my-sample-folder / dummy-folder-id / YOUR_API_TOKEN_HERE）・トリガー0件・年度不一致の診断
       state.props = {
         ...secretSentinels,
         KINTONE_DOMAIN: 'your-subdomain.cybozu.com',
+        KINTONE_API_TOKEN: 'YOUR_API_TOKEN_HERE',
         KINTONE_API_TOKEN_MASTER: '',
-        REPORT_OUTPUT_FOLDER_ID: 'my-sample-folder',
+        REPORT_TEMPLATE_DOC_ID: 'my-sample-folder',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-id',
       };
       state.triggers = [];
       ssHealth.getSheetByName('📋 未返書・FAX未送信一覧').getRange(9, 3).setValue('基準年度: 2020年度（2020年度_連携台帳のみ）');
@@ -6364,9 +6399,19 @@ function recordPass(category, description) {
         'テンプレート初期値 your-subdomain.cybozu.com のみが「未設定（仮値）」と判定されること'
       );
       assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN').status,
+        '設定済',
+        'YOUR_API_TOKEN_HERE が仮値と誤検知されず「設定済」と判定されること'
+      );
+      assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'REPORT_TEMPLATE_DOC_ID').status,
+        '設定済',
+        'my-sample-folder が仮値と誤検知されず「設定済」と判定されること'
+      );
+      assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'REPORT_OUTPUT_FOLDER_ID').status,
         '設定済',
-        'my-sample-folder のような正当値は「設定済」と判定され誤検知しないこと'
+        'dummy-folder-id が仮値と誤検知されず「設定済」と判定されること'
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN_MASTER').status,
@@ -6425,8 +6470,13 @@ function recordPass(category, description) {
         '未返書リマインドトリガー3件以上が重複警告されること'
       );
 
-      // (c) 全項目正常系診断（施設マスター同期ちょうど1件＋未返書リマインドちょうど2件）
-      state.props = { ...secretSentinels, REPORT_OUTPUT_FOLDER_ID: 'my-sample-folder' };
+      // (c) 全項目正常系診断（example.cybozu.com・dummy-folder-id・YOUR_API_TOKEN_HERE もすべて「設定済」、施設マスター同期ちょうど1件＋未返書リマインドちょうど2件）
+      state.props = {
+        ...secretSentinels,
+        KINTONE_DOMAIN: 'example.cybozu.com',
+        KINTONE_API_TOKEN: 'YOUR_API_TOKEN_HERE',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-id',
+      };
       state.triggers = [
         { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
         { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
@@ -6435,12 +6485,27 @@ function recordPass(category, description) {
       state.uiAlerts = [];
       const healthy = sandbox.runSystemHealthCheck(ssHealth);
       assert.strictEqual(healthy.ok, true, '全プロパティ設定済・マスター1件＋リマインド2件登録済・全シート/年度一致時は ok: true であること');
+      assert.strictEqual(
+        healthy.properties.find((p) => p.key === 'KINTONE_DOMAIN').status,
+        '設定済',
+        'example.cybozu.com が「設定済」と判定されること'
+      );
+      assert.strictEqual(
+        healthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN').status,
+        '設定済',
+        'YOUR_API_TOKEN_HERE が「設定済」と判定されること'
+      );
+      assert.strictEqual(
+        healthy.properties.find((p) => p.key === 'REPORT_OUTPUT_FOLDER_ID').status,
+        '設定済',
+        'dummy-folder-id が「設定済」と判定されること'
+      );
       assert.strictEqual(healthy.triggers.facilityMasterSync.status, '登録済（1件）');
       assert.strictEqual(healthy.triggers.unrepliedReminder.registered, true);
       assert.strictEqual(healthy.triggers.unrepliedReminder.count, 2);
       assert.strictEqual(
         healthy.triggers.unrepliedReminder.status,
-        '登録済（2件 ※曜日はGAS仕様上取得不可のためトリガー画面で月・木を確認）'
+        '登録済（2件・曜日は未確認）'
       );
       assert.strictEqual(healthy.sheets.input.status, '一致');
       assert.strictEqual(healthy.sheets.currentLedger.status, '一致');
@@ -6467,7 +6532,10 @@ function recordPass(category, description) {
         );
       });
       assert(!combinedOutput.includes('your-subdomain.cybozu.com'), '仮値そのものも出力に含まれないこと');
-      assert(!combinedOutput.includes('my-sample-folder'), '正当フォルダIDそのものも出力に含まれないこと');
+      assert(!combinedOutput.includes('example.cybozu.com'), 'ドメイン設定値が出力に含まれないこと');
+      assert(!combinedOutput.includes('dummy-folder-id'), 'フォルダID設定値が出力に含まれないこと');
+      assert(!combinedOutput.includes('YOUR_API_TOKEN_HERE'), 'トークン設定値が出力に含まれないこと');
+      assert(!combinedOutput.includes('my-sample-folder'), 'テンプレートID設定値が出力に含まれないこと');
       assert(!combinedOutput.includes(phiName), 'ヘルスチェック結果に患者氏名PHIが含まれないこと');
       assert(!combinedOutput.includes(phiId), 'ヘルスチェック結果に患者ID PHIが含まれないこと');
 
