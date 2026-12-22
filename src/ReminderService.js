@@ -680,6 +680,9 @@ function sendUnrepliedReminders(baseDate, ss) {
  */
 function runScheduledUnrepliedReminder() {
   try {
+    if (typeof ensureDashboardMatchesCurrentFiscalYear === 'function') {
+      ensureDashboardMatchesCurrentFiscalYear(SpreadsheetApp.getActiveSpreadsheet());
+    }
     executeUnrepliedReminderNotification();
   } catch (err) {
     notifySlackError(
@@ -690,6 +693,13 @@ function runScheduledUnrepliedReminder() {
     );
     throw err;
   }
+}
+
+/**
+ * 未返書定期リマインドのエイリアスエントリポイント
+ */
+function runUnrepliedReminderBatch() {
+  return runScheduledUnrepliedReminder();
 }
 
 /**

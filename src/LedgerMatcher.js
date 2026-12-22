@@ -349,14 +349,48 @@ function resolveFacility(rawFacilityName, facilityMasterList) {
 }
 
 /**
+ * シートの実最大行数（getMaxRows）を超えない安全なデータ行数を返す
+ * （実最大行数が startRow 未満の場合のみ必要最小限だけ拡張する）
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @param {number} startRow 1-based 開始行
+ * @return {number} 1以上の安全な行数
+ */
+function getSafeSheetDataRowCount(sheet, startRow) {
+  const safeStart = Math.max(1, Number(startRow) || 2);
+  const maxRows = typeof sheet.getMaxRows === 'function' ? sheet.getMaxRows() : safeStart;
+  if (maxRows >= safeStart) {
+    return maxRows - safeStart + 1;
+  }
+  if (typeof sheet.insertRowsAfter === 'function' && maxRows >= 1) {
+    sheet.insertRowsAfter(maxRows, safeStart - maxRows);
+    return 1;
+  }
+  return 1;
+}
+
+/**
+ * シートの実最大列数（getMaxColumns）が requiredCols 未満の場合のみ自動で列を追加する
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @param {number} requiredCols 必要な1-based列数
+ */
+function ensureSheetMinColumns(sheet, requiredCols) {
+  if (!sheet || !requiredCols || typeof sheet.getMaxColumns !== 'function') return;
+  const maxCols = sheet.getMaxColumns();
+  if (maxCols < requiredCols && typeof sheet.insertColumnsAfter === 'function' && maxCols >= 1) {
+    sheet.insertColumnsAfter(maxCols, requiredCols - maxCols);
+  }
+}
+
+/**
  * 年度別台帳シートにヘッダー装飾（#0F4C5C）、行列スクロール固定（1行目・5列目E列まで）、
- * およびN列（返書ステータス）の条件付き書式ルールを適用する
+ * 全選択肢列（F/G/L/M/N/Q/S列）のプルダウン入力規則、およびN列・Q列の条件付き書式ルールを適用する
  * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
  */
 function applyLedgerSheetFormatting(sheet) {
   if (!sheet) return;
 
   const headers = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS;
+  ensureSheetMinColumns(sheet, headers.length);
   const headerRange = sheet.getRange(1, 1, 1, headers.length);
 
   // ヘッダーが未設定の場合は見出し文字列をセット
@@ -366,7 +400,8 @@ function applyLedgerSheetFormatting(sheet) {
   }
 
   // 既存の18列台帳に対しても、S1（19列目）が空欄なら「紹介先診療科」ヘッダーを非破壊補完する
-  const referralDeptCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REFERRAL_DEPT; // 19 (S列)
+  const colNum = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM;
+  const referralDeptCol = colNum.REFERRAL_DEPT; // 19 (S列)
   const s1Cell = sheet.getRange(1, referralDeptCol);
   if (!String(s1Cell.getValue() || '').trim()) {
     s1Cell.setValue(headers[SANTE_CONFIG.LEDGER_COLUMNS.INDEX.REFERRAL_DEPT]);
@@ -383,43 +418,49 @@ function applyLedgerSheetFormatting(sheet) {
   sheet.setFrozenRows(1);
   sheet.setFrozenColumns(5);
 
-  // S列（紹介先診療科: 19列目）への7択プルダウン入力規則設定（既存 A〜R列のデータには一切触らない）
-  const faxStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.FAX_STATUS; // 17 (Q列)
-  const replyStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REPLY_STATUS; // 14 (N列)
-  const maxRows = Math.max(sheet.getMaxRows(), 500);
-  const referralDeptRange = sheet.getRange(2, referralDeptCol, maxRows - 1, 1);
-  const referralDeptValidation = SpreadsheetApp.newDataValidation()
-    .requireValueInList(
-      SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
-        '脳神経内科外科',
-        '整形外科',
-        '内科',
-        '血管外科',
-        'リハビリテーション科',
-        '放射線科・検査',
-        '指定なし（担当医・救急等）',
-      ],
-      true
-    )
-    .setAllowInvalid(true)
-    .build();
-  referralDeptRange.setDataValidation(referralDeptValidation);
+  // シート実最大行数を超えない安全な範囲（2行目〜getMaxRows()）へ各選択肢プルダウンを設定
+  const dataRowCount = getSafeSheetDataRowCount(sheet, 2);
+  const buildListRule = (values) =>
+    SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(true).build();
 
-  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
-  const faxStatusRange = sheet.getRange(2, faxStatusCol, maxRows - 1, 1);
+  // F列（連携フェーズ: 台帳登録対象の前方・後方の2択のみに限定）
+  sheet
+    .getRange(2, colNum.PHASE, dataRowCount, 1)
+    .setDataValidation(
+      buildListRule([SANTE_CONFIG.PHASES.FORWARD, SANTE_CONFIG.PHASES.BACKWARD])
+    );
 
-  const faxStatusValidation = SpreadsheetApp.newDataValidation()
-    .requireValueInList(
-      [
-        SANTE_CONFIG.FAX_STATUS.UNSENT,
-        SANTE_CONFIG.FAX_STATUS.SENT,
-        SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED,
-      ],
-      true
-    )
-    .setAllowInvalid(true)
-    .build();
-  faxStatusRange.setDataValidation(faxStatusValidation);
+  // G列（受入・送出形態: 3択）
+  const visitTypeList = [SANTE_CONFIG.VISIT_TYPES.OUTPATIENT, SANTE_CONFIG.VISIT_TYPES.INPATIENT];
+  if (SANTE_CONFIG.VISIT_TYPES.EXAM) visitTypeList.push(SANTE_CONFIG.VISIT_TYPES.EXAM);
+  sheet.getRange(2, colNum.VISIT_TYPE, dataRowCount, 1).setDataValidation(buildListRule(visitTypeList));
+
+  // L列（当院担当診療科: 5択）
+  sheet
+    .getRange(2, colNum.OUR_DEPT, dataRowCount, 1)
+    .setDataValidation(buildListRule(SANTE_CONFIG.KINTONE.OUR_DEPT_OPTIONS));
+
+  // M列（担当医師: 13名）
+  sheet
+    .getRange(2, colNum.OUR_DOCTOR, dataRowCount, 1)
+    .setDataValidation(buildListRule(SANTE_CONFIG.KINTONE.OUR_DOCTOR_OPTIONS));
+
+  // S列（紹介先診療科: 7択、既存 A〜R列のデータには一切触らない）
+  sheet
+    .getRange(2, referralDeptCol, dataRowCount, 1)
+    .setDataValidation(buildListRule(SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS));
+
+  // Q列（FAX送信状況: 3択・未送信ハイライト条件付き書式）
+  const faxStatusCol = colNum.FAX_STATUS; // 17 (Q列)
+  const replyStatusCol = colNum.REPLY_STATUS; // 14 (N列)
+  const faxStatusRange = sheet.getRange(2, faxStatusCol, dataRowCount, 1);
+  faxStatusRange.setDataValidation(
+    buildListRule([
+      SANTE_CONFIG.FAX_STATUS.UNSENT,
+      SANTE_CONFIG.FAX_STATUS.SENT,
+      SANTE_CONFIG.FAX_STATUS.NOT_REQUIRED,
+    ])
+  );
 
   const unsentFaxRule = SpreadsheetApp.newConditionalFormatRule()
     .whenTextEqualTo(SANTE_CONFIG.FAX_STATUS.UNSENT)
@@ -427,22 +468,16 @@ function applyLedgerSheetFormatting(sheet) {
     .setRanges([faxStatusRange])
     .build();
 
-  // N列（返書ステータス: 14列目）へのプルダウン入力規則・条件付き書式設定
-  const statusRange = sheet.getRange(2, replyStatusCol, maxRows - 1, 1);
-
-  const replyStatusValidation = SpreadsheetApp.newDataValidation()
-    .requireValueInList(
-      [
-        SANTE_CONFIG.REPLY_STATUS.UNCREATED,
-        SANTE_CONFIG.REPLY_STATUS.COMPLETED,
-        SANTE_CONFIG.REPLY_STATUS.NOT_REQUIRED,
-        SANTE_CONFIG.REPLY_STATUS.NOT_APPLICABLE,
-      ],
-      true
-    )
-    .setAllowInvalid(true)
-    .build();
-  statusRange.setDataValidation(replyStatusValidation);
+  // N列（返書ステータス: 4択・条件付き書式設定）
+  const statusRange = sheet.getRange(2, replyStatusCol, dataRowCount, 1);
+  statusRange.setDataValidation(
+    buildListRule([
+      SANTE_CONFIG.REPLY_STATUS.UNCREATED,
+      SANTE_CONFIG.REPLY_STATUS.COMPLETED,
+      SANTE_CONFIG.REPLY_STATUS.NOT_REQUIRED,
+      SANTE_CONFIG.REPLY_STATUS.NOT_APPLICABLE,
+    ])
+  );
 
   const uncreatedRule = SpreadsheetApp.newConditionalFormatRule()
     .whenTextEqualTo(SANTE_CONFIG.REPLY_STATUS.UNCREATED)
@@ -1611,8 +1646,8 @@ function applyFacilityMasterFormatting(sheet) {
   sheet.setFrozenRows(1);
 
   const keyCol = SANTE_CONFIG.FACILITY_MASTER_COLUMNS.INDEX.LOOKUP_KEY + 1; // 1 (A列)
-  const maxRows = Math.max(sheet.getMaxRows(), sheet.getLastRow(), 500);
-  const keyRange = sheet.getRange(2, keyCol, maxRows - 1, 1);
+  const keyRowCount = getSafeSheetDataRowCount(sheet, 2);
+  const keyRange = sheet.getRange(2, keyCol, keyRowCount, 1);
 
   const dupRule = SpreadsheetApp.newConditionalFormatRule()
     .whenFormulaSatisfied('=COUNTIF($A$2:$A, A2)>1')
@@ -1769,21 +1804,84 @@ function syncFacilityMasterFromKintone(options) {
 }
 
 /**
+ * ダッシュボードの基準年度・参照台帳構成メタ文字列を生成する
+ * @param {number} currentFy
+ * @param {string} currentLedgerName
+ * @param {string} prevLedgerName
+ * @param {boolean} hasPrevLedger
+ * @return {string}
+ */
+function buildDashboardFiscalMetaText(currentFy, currentLedgerName, prevLedgerName, hasPrevLedger) {
+  return hasPrevLedger
+    ? `基準年度: ${currentFy}年度（${currentLedgerName}＋${prevLedgerName}）`
+    : `基準年度: ${currentFy}年度（${currentLedgerName}のみ）`;
+}
+
+/**
  * `📋 未返書・FAX未送信一覧` ダッシュボードタブを作成・更新する
- * 現在年度の連携台帳（`getLedgerSheetName()`）を参照するリアルタイム数式（COUNTIFS / FILTER / SORT）で構成し、
- * 左ブロック（A〜L: 未返書一覧）と右ブロック（N〜T: 第一報FAX未送信一覧）を横並び配置（M列スペーサー）にすることで
- * 動的配列の `#REF!` 衝突を構造的に防止する
+ * - 当年度台帳が未作成（例: 4月1日）であっても自動作成してから数式を構築する
+ * - 前年度台帳が存在する場合のみ「当年度＋前年度」の2シート統合（COUNTIFS合算・HSTACK→VSTACK先結合→LET＋1回FILTER/SORT）を構成し、
+ *   存在しない場合は当年度のみで安全に構築する（#REF! 防止）
+ * - IFERROR / IFNA によるエラー隠蔽を廃止し、上段KPIセルが0のときだけ IF(件数セル=0, ...) でメッセージ表示する
+ * - 左ブロック（未返書一覧: A〜M列）と右ブロック（第一報FAX未送信一覧: O〜W列）の間に余白列（N列）を動的確保し列衝突を防止する
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Date=} baseDate
  * @return {GoogleAppsScript.Spreadsheet.Sheet}
  */
-function setupUnrepliedDashboardSheet(ss) {
+function setupUnrepliedDashboardSheet(ss, baseDate) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
   const dashboardName =
     (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
     '📋 未返書・FAX未送信一覧';
-  const ledgerSheetName = getLedgerSheetName();
-  const L = `'${ledgerSheetName.replace(/'/g, "''")}'`;
+
+  const refDate = baseDate || new Date();
+  const currentFy = getFiscalYear(refDate);
+  // 4月1日等の新年度直後でも当年度台帳不在による #REF! を防ぐため、必ず先に当年度台帳を用意する
+  const currentLedgerSheet = getOrCreateLedgerSheet(currentFy, spreadsheet);
+  const currentLedgerName = currentLedgerSheet.getName();
+  const prevLedgerName = getLedgerSheetName(currentFy - 1);
+  const prevLedgerSheet = spreadsheet.getSheetByName(prevLedgerName);
+  const hasPrevLedger = Boolean(prevLedgerSheet);
+
+  const escapeSheetRef = (name) => `'${String(name).replace(/'/g, "''")}'`;
+  const L1 = escapeSheetRef(currentLedgerName);
+  const L2 = hasPrevLedger ? escapeSheetRef(prevLedgerName) : '';
+  const activeSheetRefs = hasPrevLedger ? [L1, L2] : [L1];
+
+  const unrepliedHeaders = [
+    '区分',
+    '経過日数',
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '連携先医師名',
+    '当院担当診療科',
+    '担当医師',
+    '備考・連絡事項',
+    'kintoneレコードID',
+    '対象台帳名',
+  ];
+  const unsentFaxHeaders = [
+    '受診日',
+    '形態',
+    '患者ID',
+    '患者氏名',
+    '連携先施設名',
+    '担当医師',
+    '第一報URL',
+    'kintoneレコードID',
+    '対象台帳名',
+  ];
+
+  // 左ブロック列数から余白列・右ブロック開始列を動的に算出（左右の接触・上書き衝突を構造的に防止）
+  const leftColCount = unrepliedHeaders.length; // 13 (A〜M列)
+  const spacerCol = leftColCount + 1;           // 14 (N列)
+  const rightStartCol = spacerCol + 1;          // 15 (O列)
+  const rightColCount = unsentFaxHeaders.length; // 9 (O〜W列)
+  const totalRequiredCols = rightStartCol + rightColCount - 1; // 23 (W列)
 
   let sheet = spreadsheet.getSheetByName(dashboardName);
   if (!sheet) {
@@ -1791,6 +1889,14 @@ function setupUnrepliedDashboardSheet(ss) {
   } else if (sheet.clear) {
     sheet.clear();
   }
+  ensureSheetMinColumns(sheet, totalRequiredCols);
+
+  const fiscalMetaText = buildDashboardFiscalMetaText(
+    currentFy,
+    currentLedgerName,
+    prevLedgerName,
+    hasPrevLedger
+  );
 
   // 1行目: タイトルバー＋案内
   const titleRange = sheet.getRange(1, 1, 1, 10); // A1:J1
@@ -1802,9 +1908,13 @@ function setupUnrepliedDashboardSheet(ss) {
     .setFontSize(13);
   if (titleRange.merge) titleRange.merge();
 
-  const noteRange = sheet.getRange(1, 11, 1, 10); // K1:T1
+  const noteSpanCols = Math.max(1, totalRequiredCols - 10);
+  const noteRange = sheet.getRange(1, 11, 1, noteSpanCols); // K1:W1
+  const noticeText = hasPrevLedger
+    ? `※自動集計シートです（${fiscalMetaText}）。ステータス変更は各年度台帳タブで行ってください`
+    : `※自動集計シートです（${fiscalMetaText}）。ステータス変更は「${currentLedgerName}」タブで行ってください`;
   noteRange
-    .setValue(`※自動集計シートです。ステータス変更は「${ledgerSheetName}」タブで行ってください`)
+    .setValue(noticeText)
     .setBackground('#0F4C5C')
     .setFontColor('#E0F2F1')
     .setFontSize(10)
@@ -1833,35 +1943,44 @@ function setupUnrepliedDashboardSheet(ss) {
   const inpatientStr = SANTE_CONFIG.VISIT_TYPES.INPATIENT;
   const unsentFaxStr = SANTE_CONFIG.FAX_STATUS.UNSENT;
 
+  // 当年度＋前年度（存在時）の COUNTIFS を合算生成するヘルパー（下段 FILTER 条件と完全一致）
+  const buildUnrepliedCountifsFormula = (extraCriteriaFn) => {
+    const terms = activeSheetRefs.map((L) => {
+      const extra = extraCriteriaFn ? extraCriteriaFn(L) : '';
+      const extraPart = extra ? `,${extra}` : '';
+      return (
+        `COUNTIFS(${L}!$F$2:$F,"${forwardStr}"${extraPart},${L}!$N$2:$N,"${uncreatedStr}")` +
+        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}"${extraPart},${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      );
+    });
+    return `=${terms.join('+')}`;
+  };
+  const buildUnsentFaxCountifsFormula = () =>
+    `=${activeSheetRefs.map((L) => `COUNTIFS(${L}!$Q$2:$Q,"${unsentFaxStr}")`).join('+')}`;
+
   const kpiItems = [
     {
       row: 5,
       label: '⏳ 未返書 合計件数',
-      formula:
-        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      formula: buildUnrepliedCountifsFormula(),
       bg: '#F8F9FA',
     },
     {
       row: 6,
       label: '🚨 うち 外来・検査（要優先）',
-      formula:
-        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      formula: buildUnrepliedCountifsFormula((L) => `${L}!$G$2:$G,"<>${inpatientStr}"`),
       bg: '#FEF7E0',
     },
     {
       row: 7,
       label: '🏥 うち 入院（経過フォロー）',
-      formula:
-        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`,
+      formula: buildUnrepliedCountifsFormula((L) => `${L}!$G$2:$G,"${inpatientStr}"`),
       bg: '#E8F0FE',
     },
     {
       row: 8,
       label: '📠 第一報FAX 未送信件数',
-      formula: `=COUNTIFS(${L}!$Q$2:$Q,"${unsentFaxStr}")`,
+      formula: buildUnsentFaxCountifsFormula(),
       bg: '#FFF2CC',
     },
   ];
@@ -1880,11 +1999,12 @@ function setupUnrepliedDashboardSheet(ss) {
       .setBackground(item.bg);
   });
 
+  // 9行目: 基準年度・参照台帳メタセル（ensureDashboardMatchesCurrentFiscalYear がこの値で年度切替を自動検知）
   const refLabelRange = sheet.getRange(9, 1, 1, 2);
-  refLabelRange.setValue('📚 参照台帳').setBackground('#F1F3F4').setFontWeight('bold');
+  refLabelRange.setValue('📚 基準年度・参照台帳').setBackground('#F1F3F4').setFontWeight('bold');
   if (refLabelRange.merge) refLabelRange.merge();
   const refValRange = sheet.getRange(9, 3, 1, 2);
-  refValRange.setValue(ledgerSheetName).setBackground('#F1F3F4').setHorizontalAlignment('right');
+  refValRange.setValue(fiscalMetaText).setBackground('#F1F3F4').setHorizontalAlignment('right');
   if (refValRange.merge) refValRange.merge();
 
   sheet
@@ -1908,14 +2028,12 @@ function setupUnrepliedDashboardSheet(ss) {
     sheet
       .getRange(r, 7)
       .setFormula(
-        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+        buildUnrepliedCountifsFormula((L) => `${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"<>${inpatientStr}"`)
       );
     sheet
       .getRange(r, 8)
       .setFormula(
-        `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-          `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+        buildUnrepliedCountifsFormula((L) => `${L}!$M$2:$M,$F${r},${L}!$G$2:$G,"${inpatientStr}"`)
       );
     sheet.getRange(r, 9).setFormula(`=G${r}+H${r}`).setFontWeight('bold');
   });
@@ -1926,14 +2044,12 @@ function setupUnrepliedDashboardSheet(ss) {
   sheet
     .getRange(unassignedRow, 7)
     .setFormula(
-      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      buildUnrepliedCountifsFormula((L) => `${L}!$M$2:$M,"",${L}!$G$2:$G,"<>${inpatientStr}"`)
     );
   sheet
     .getRange(unassignedRow, 8)
     .setFormula(
-      `=COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"${uncreatedStr}")` +
-        `+COUNTIFS(${L}!$F$2:$F,"${forwardStr}",${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}",${L}!$N$2:$N,"",${L}!$O$2:$O,"")`
+      buildUnrepliedCountifsFormula((L) => `${L}!$M$2:$M,"",${L}!$G$2:$G,"${inpatientStr}"`)
     );
   sheet.getRange(unassignedRow, 9).setFormula(`=G${unassignedRow}+H${unassignedRow}`).setFontWeight('bold');
 
@@ -1966,12 +2082,22 @@ function setupUnrepliedDashboardSheet(ss) {
 
   // 下段一覧ブロックの開始行を医師数から動的算出（上段KPI／医師別合計行と必ず2行以上の余白を空けて衝突防止）
   const upperSectionEndRow = Math.max(9, totalRow);
-  const listSectionTitleRow = upperSectionEndRow + 3; // 余白2行（upperSectionEndRow+1, +2）を挟んで配置（13名時は21行目）
+  const listSectionTitleRow = upperSectionEndRow + 3; // 余白2行（13名時は21行目）
   const listHeaderRow = listSectionTitleRow + 1;      // 13名時は22行目
   const listDataStartRow = listHeaderRow + 1;         // 13名時は23行目
 
-  // 左ブロック（A〜L列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
-  const leftSectionHeader = sheet.getRange(listSectionTitleRow, 1, 1, 12);
+  // 各台帳シートの A2:R（18列）に行数を揃えた「対象台帳名」列（19列目）を HSTACK 付与する共通式
+  // ※単一文字列を HSTACK へ直接渡すと2行目以降が #N/A になるため ARRAYFORMULA(IF(ROW(...), "台帳名")) で行数を一致させる
+  const buildSheetTaggedRowsExpr = (sheetRef, rawSheetName) => {
+    const escapedLabel = String(rawSheetName).replace(/"/g, '""');
+    return `HSTACK(${sheetRef}!A2:R,ARRAYFORMULA(IF(ROW(${sheetRef}!A2:A),"${escapedLabel}")))`;
+  };
+  const combinedAllRowsExpr = hasPrevLedger
+    ? `VSTACK(${buildSheetTaggedRowsExpr(L1, currentLedgerName)},${buildSheetTaggedRowsExpr(L2, prevLedgerName)})`
+    : buildSheetTaggedRowsExpr(L1, currentLedgerName);
+
+  // 左ブロック（A〜M列, 13列）: 🚨 未返書一覧（外来・検査優先・受診日昇順）
+  const leftSectionHeader = sheet.getRange(listSectionTitleRow, 1, 1, leftColCount);
   leftSectionHeader
     .setValue('🚨 未返書一覧（外来・検査優先・受診日昇順）')
     .setBackground('#7F2B2B')
@@ -1979,41 +2105,29 @@ function setupUnrepliedDashboardSheet(ss) {
     .setFontWeight('bold');
   if (leftSectionHeader.merge) leftSectionHeader.merge();
 
-  const unrepliedHeaders = [
-    '区分',
-    '経過日数',
-    '受診日',
-    '形態',
-    '患者ID',
-    '患者氏名',
-    '連携先施設名',
-    '連携先医師名',
-    '当院担当診療科',
-    '担当医師',
-    '備考・連絡事項',
-    'kintoneレコードID',
-  ];
   sheet
-    .getRange(listHeaderRow, 1, 1, unrepliedHeaders.length)
+    .getRange(listHeaderRow, 1, 1, leftColCount)
     .setValues([unrepliedHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
     .setFontWeight('bold')
     .setHorizontalAlignment('center');
 
+  // IFERROR / IFNA による隠蔽を撤廃し、上段KPI($D$5)が0のときだけメッセージ表示。
+  // LET で結合配列を1回だけ定義し、FILTER→HSTACK(優先度,区分,経過日数,表示11列)→SORT→CHOOSECOLS で安全に展開
   const unrepliedListFormula =
-    `=IFERROR(CHOOSECOLS(SORT(FILTER({` +
-    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}",2,1)),` +
-    `ARRAYFORMULA(IF(${L}!G2:G="${inpatientStr}","🏥 入院","🚨 外来・検査")),` +
-    `ARRAYFORMULA(IF(${L}!C2:C="","",IFERROR(INT(TODAY()-VALUE(${L}!C2:C)),""))),` +
-    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!K2:K,${L}!L2:L,${L}!M2:M,${L}!R2:R,${L}!A2:A` +
-    `},(${L}!F2:F="${forwardStr}")*((${L}!N2:N="${uncreatedStr}")+((${L}!N2:N="")*(${L}!O2:O="")))),` +
-    `1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13),` +
-    `"🎉 現在、未返書はありません")`;
+    `=IF($D$5=0,"🎉 現在、未返書はありません",LET(` +
+    `all,${combinedAllRowsExpr},` +
+    `f,FILTER(all,(INDEX(all,0,6)="${forwardStr}")*((INDEX(all,0,14)="${uncreatedStr}")+((INDEX(all,0,14)="")*(INDEX(all,0,15)="")))),` +
+    `prio,ARRAYFORMULA(IF(INDEX(f,0,7)="${inpatientStr}",2,1)),` +
+    `cat,ARRAYFORMULA(IF(INDEX(f,0,7)="${inpatientStr}","🏥 入院","🚨 外来・検査")),` +
+    `days,ARRAYFORMULA(IF(INDEX(f,0,3)="","",INT(TODAY()-VALUE(INDEX(f,0,3))))),` +
+    `tbl,HSTACK(prio,cat,days,CHOOSECOLS(f,3,7,4,5,9,11,12,13,18,1,19)),` +
+    `CHOOSECOLS(SORT(tbl,1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13,14)))`;
   sheet.getRange(listDataStartRow, 1).setFormula(unrepliedListFormula);
 
-  // 右ブロック（N〜T列、M列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
-  const rightSectionHeader = sheet.getRange(listSectionTitleRow, 14, 1, 7);
+  // 右ブロック（O〜W列, 9列、N列スペーサー）: 📠 第一報FAX未送信一覧（受診日昇順）
+  const rightSectionHeader = sheet.getRange(listSectionTitleRow, rightStartCol, 1, rightColCount);
   rightSectionHeader
     .setValue('📠 第一報FAX未送信一覧（受診日昇順）')
     .setBackground('#7F6000')
@@ -2021,32 +2135,25 @@ function setupUnrepliedDashboardSheet(ss) {
     .setFontWeight('bold');
   if (rightSectionHeader.merge) rightSectionHeader.merge();
 
-  const unsentFaxHeaders = [
-    '受診日',
-    '形態',
-    '患者ID',
-    '患者氏名',
-    '連携先施設名',
-    '担当医師',
-    '第一報URL',
-  ];
   sheet
-    .getRange(listHeaderRow, 14, 1, unsentFaxHeaders.length)
+    .getRange(listHeaderRow, rightStartCol, 1, rightColCount)
     .setValues([unsentFaxHeaders])
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
     .setFontWeight('bold')
     .setHorizontalAlignment('center');
 
+  // IFNA を撤廃し、上段KPI($D$8)が0のときだけメッセージ表示。kintoneレコードID(col1)と対象台帳名(col19)を含む
   const unsentFaxListFormula =
-    `=IFNA(SORT(FILTER({` +
-    `${L}!C2:C,${L}!G2:G,${L}!D2:D,${L}!E2:E,${L}!I2:I,${L}!M2:M,${L}!P2:P` +
-    `},${L}!Q2:Q="${unsentFaxStr}"),1,TRUE),"✅ 未送信の第一報FAXはありません")`;
-  sheet.getRange(listDataStartRow, 14).setFormula(unsentFaxListFormula);
+    `=IF($D$8=0,"✅ 未送信の第一報FAXはありません",LET(` +
+    `all,${combinedAllRowsExpr},` +
+    `f,FILTER(all,INDEX(all,0,17)="${unsentFaxStr}"),` +
+    `SORT(CHOOSECOLS(f,3,7,4,5,9,13,16,1,19),1,TRUE)))`;
+  sheet.getRange(listDataStartRow, rightStartCol).setFormula(unsentFaxListFormula);
 
-  // 条件付き書式（A<listDataStartRow>:L）: 外来・検査 14日以上=薄赤 / 外来・検査=薄黄 / 入院=薄青
-  const maxRows = Math.max(sheet.getMaxRows(), 500);
-  const unrepliedListRange = sheet.getRange(listDataStartRow, 1, maxRows - listHeaderRow, 12);
+  // 条件付き書式（A<listDataStartRow>:M）: シート実最大行数を超えない範囲で設定
+  const listCondRowCount = getSafeSheetDataRowCount(sheet, listDataStartRow);
+  const unrepliedListRange = sheet.getRange(listDataStartRow, 1, listCondRowCount, leftColCount);
 
   const urgentOutpatientRule = SpreadsheetApp.newConditionalFormatRule()
     .whenFormulaSatisfied(`=AND($A${listDataStartRow}="🚨 外来・検査",$B${listDataStartRow}>=14)`)
@@ -2072,16 +2179,69 @@ function setupUnrepliedDashboardSheet(ss) {
     inpatientRule,
   ]);
 
-  sheet.setColumnWidth(13, 24); // M列スペーサー
+  sheet.setColumnWidth(spacerCol, 24); // 余白列スペーサー（N列）
   sheet.setFrozenRows(1);
 
   if (!ss && spreadsheet) {
     spreadsheet.toast(
-      `「${dashboardName}」を ${ledgerSheetName} 参照で作成・更新しました。`,
+      `「${dashboardName}」を ${fiscalMetaText} で作成・更新しました。`,
       '📋 ダッシュボード更新完了',
       6
     );
   }
 
   return sheet;
+}
+
+/**
+ * ダッシュボードが存在する場合に基準年度および前年度台帳シート有無との一致を検証し、
+ * 年度切替（4月1日等）や前年度台帳追加によるズレを検知したら自動で再構築する。
+ * 万一の例外時にも呼び出し元の本体処理（展開・一括実行・定期処理）を止めないよう try/catch で隔離する（PHI非出力）。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Date=} baseDate
+ * @return {{checked: boolean, rebuilt: boolean, reason: string, fiscalYear?: number}}
+ */
+function ensureDashboardMatchesCurrentFiscalYear(ss, baseDate) {
+  try {
+    const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+    if (!spreadsheet) {
+      return { checked: false, rebuilt: false, reason: 'NO_SPREADSHEET' };
+    }
+    const dashboardName =
+      (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
+      '📋 未返書・FAX未送信一覧';
+    const dashSheet = spreadsheet.getSheetByName(dashboardName);
+    if (!dashSheet) {
+      return { checked: true, rebuilt: false, reason: 'DASHBOARD_NOT_EXISTS' };
+    }
+
+    const refDate = baseDate || new Date();
+    const currentFy = getFiscalYear(refDate);
+    const currentLedgerName = getLedgerSheetName(currentFy);
+    const prevLedgerName = getLedgerSheetName(currentFy - 1);
+    const hasPrevLedger = Boolean(spreadsheet.getSheetByName(prevLedgerName));
+    const expectedMeta = buildDashboardFiscalMetaText(
+      currentFy,
+      currentLedgerName,
+      prevLedgerName,
+      hasPrevLedger
+    );
+    const actualMeta = String(dashSheet.getRange(9, 3).getValue() || '').trim();
+
+    if (actualMeta !== expectedMeta) {
+      setupUnrepliedDashboardSheet(spreadsheet, refDate);
+      Logger.log(
+        `[ダッシュボード年度自動更新] 基準年度/参照台帳の更新を検知し再構築しました (FY:${currentFy}, hasPrev:${hasPrevLedger})`
+      );
+      return { checked: true, rebuilt: true, reason: 'FISCAL_META_MISMATCH', fiscalYear: currentFy };
+    }
+
+    return { checked: true, rebuilt: false, reason: 'UP_TO_DATE', fiscalYear: currentFy };
+  } catch (err) {
+    Logger.log(
+      `[ダッシュボード年度確認スキップ] ${err && err.message ? err.message : 'unknown error'}`
+    );
+    return { checked: false, rebuilt: false, reason: 'ERROR_ISOLATED' };
+  }
 }

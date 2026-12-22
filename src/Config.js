@@ -23,7 +23,7 @@ const SANTE_INPUT_ROWS = Object.freeze({
 });
 
 const SANTE_INPUT_ROW_LABELS = Object.freeze([
-  '受診日',
+  '受診日（返書時は返書日）',
   '患者ID',
   '患者氏名',
   '連携フェーズ',
