@@ -1497,6 +1497,10 @@ function clearInputColumnRangeCompletely(inputSheet, startCol, numCols) {
   clearRange.setBackground(null);
   clearRange.setBorder(false, false, false, false, false, false);
   clearRange.setNumberFormat('');
+  if (typeof clearRange.setFontColor === 'function') clearRange.setFontColor(null);
+  if (typeof clearRange.setFontWeight === 'function') clearRange.setFontWeight('normal');
+  if (typeof clearRange.setHorizontalAlignment === 'function') clearRange.setHorizontalAlignment(null);
+  if (typeof clearRange.setVerticalAlignment === 'function') clearRange.setVerticalAlignment(null);
 }
 
 /**
@@ -1605,7 +1609,7 @@ function collectNonEmptyRemainingColumnIndices(inputSheet, excludedColNumbers, n
 
 /**
  * 入力シート上で残存させる列（keepColNumbers）について、
- * 4〜20行目の値・メモ・背景色・表示形式・データ検証を2D配列バッチ読み取りで一括スナップショット化する
+ * 4〜20行目の値・メモ・背景色・表示形式・データ検証・文字色・太さ・水平/垂直配置を2D配列バッチ読み取りで一括スナップショット化する
  *
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @param {Array<number>} keepColNumbers 残存させる1-based列番号配列（昇順）
@@ -1617,7 +1621,11 @@ function collectNonEmptyRemainingColumnIndices(inputSheet, excludedColNumbers, n
  *   notes: Array<Array<string>>,
  *   backgrounds: Array<Array<string|null>>,
  *   numberFormats: Array<Array<string>>,
- *   dataValidations: Array<Array<*>>
+ *   dataValidations: Array<Array<*>>,
+ *   fontColors: Array<Array<string|null>>,
+ *   fontWeights: Array<Array<string|null>>,
+ *   horizontalAlignments: Array<Array<string|null>>,
+ *   verticalAlignments: Array<Array<string|null>>
  * }}
  */
 function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToScan) {
@@ -1635,6 +1643,10 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
       backgrounds: [],
       numberFormats: [],
       dataValidations: [],
+      fontColors: [],
+      fontWeights: [],
+      horizontalAlignments: [],
+      verticalAlignments: [],
     };
   }
 
@@ -1656,6 +1668,22 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
     typeof fullRange.getDataValidations === 'function'
       ? fullRange.getDataValidations()
       : Array.from({ length: totalRows }, () => new Array(spanCols).fill(null));
+  const allFontColors =
+    typeof fullRange.getFontColors === 'function'
+      ? fullRange.getFontColors()
+      : Array.from({ length: totalRows }, () => new Array(spanCols).fill(null));
+  const allFontWeights =
+    typeof fullRange.getFontWeights === 'function'
+      ? fullRange.getFontWeights()
+      : Array.from({ length: totalRows }, () => new Array(spanCols).fill(null));
+  const allHorizontalAlignments =
+    typeof fullRange.getHorizontalAlignments === 'function'
+      ? fullRange.getHorizontalAlignments()
+      : Array.from({ length: totalRows }, () => new Array(spanCols).fill(null));
+  const allVerticalAlignments =
+    typeof fullRange.getVerticalAlignments === 'function'
+      ? fullRange.getVerticalAlignments()
+      : Array.from({ length: totalRows }, () => new Array(spanCols).fill(null));
 
   const remCount = keepColNumbers.length;
   const values = Array.from({ length: totalRows }, () => new Array(remCount).fill(''));
@@ -1663,6 +1691,10 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
   const backgrounds = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
   const numberFormats = Array.from({ length: totalRows }, () => new Array(remCount).fill(''));
   const dataValidations = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+  const fontColors = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+  const fontWeights = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+  const horizontalAlignments = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+  const verticalAlignments = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
 
   const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
   const faxSentOffset = rows.FAX_SENT - statusRow;
@@ -1709,6 +1741,18 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
       }
 
       dataValidations[r][dstIdx] = allDataValidations[r][srcIdx] || null;
+
+      const rawFontColor = String(allFontColors[r][srcIdx] || '').trim();
+      fontColors[r][dstIdx] = rawFontColor || null;
+
+      const rawFontWeight = String(allFontWeights[r][srcIdx] || '').trim();
+      fontWeights[r][dstIdx] = rawFontWeight || (r === 0 && syncStatus ? 'bold' : null);
+
+      const rawHAlign = String(allHorizontalAlignments[r][srcIdx] || '').trim();
+      horizontalAlignments[r][dstIdx] = rawHAlign || (r === 0 && syncStatus ? 'center' : null);
+
+      const rawVAlign = String(allVerticalAlignments[r][srcIdx] || '').trim();
+      verticalAlignments[r][dstIdx] = rawVAlign || null;
     }
   });
 
@@ -1720,13 +1764,18 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
     backgrounds: backgrounds,
     numberFormats: numberFormats,
     dataValidations: dataValidations,
+    fontColors: fontColors,
+    fontWeights: fontWeights,
+    horizontalAlignments: horizontalAlignments,
+    verticalAlignments: verticalAlignments,
   };
 }
 
 /**
  * 残存する未処理列の2Dスナップショットを C列（startCol=3）から左詰めで一括バッチ再配置し、
  * 10行目（施設名警告）・14行目（担当医師警告）・18行目（ターゲット）を含む全行の
- * 値・メモ・背景色・表示形式・入力規則・チェックボックスを忠実に復元する共通ヘルパー。
+ * 値・メモ・背景色・表示形式・入力規則・チェックボックス・文字色・太さ・水平/垂直配置を忠実に復元し、
+ * 残データ列へ標準枠線を再適用する共通ヘルパー。
  * 空いた列は2ゾーンで整備する：
  * - 標準入力範囲（C〜L列）: プルダウン＋15・17行目の実チェックボックス(false)＋標準枠線を維持（他行値/警告背景/メモは空）
  * - 拡張列（M列以降）: 値・FALSE・背景色・罫線・入力規則・メモまで完全白紙化
@@ -1751,6 +1800,10 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
     const backgrounds = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
     const numberFormats = Array.from({ length: totalRows }, () => new Array(remCount).fill(''));
     const dataValidations = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+    const fontColors = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+    const fontWeights = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+    const horizontalAlignments = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
+    const verticalAlignments = Array.from({ length: totalRows }, () => new Array(remCount).fill(null));
     const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
     const faxSentOffset = rows.FAX_SENT - statusRow;
     const visitDateOffset = rows.VISIT_DATE - statusRow;
@@ -1774,6 +1827,10 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
           backgrounds[r][cIdx] = colObj.syncStatus
             ? getInputStatusCellBackground(colObj.syncStatus)
             : null;
+          if (colObj.syncStatus) {
+            fontWeights[r][cIdx] = 'bold';
+            horizontalAlignments[r][cIdx] = 'center';
+          }
         } else if (r === ourDoctorOffset && docWarn.isUnregistered) {
           backgrounds[r][cIdx] = UNREGISTERED_OUR_DOCTOR_WARNING_BG;
         }
@@ -1790,6 +1847,10 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
       backgrounds: backgrounds,
       numberFormats: numberFormats,
       dataValidations: dataValidations,
+      fontColors: fontColors,
+      fontWeights: fontWeights,
+      horizontalAlignments: horizontalAlignments,
+      verticalAlignments: verticalAlignments,
     };
   } else {
     snapshot = snapshotOrLegacy || {
@@ -1800,6 +1861,10 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
       backgrounds: [],
       numberFormats: [],
       dataValidations: [],
+      fontColors: [],
+      fontWeights: [],
+      horizontalAlignments: [],
+      verticalAlignments: [],
     };
   }
 
@@ -1845,10 +1910,20 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
     if (typeof targetRange.setBackgrounds === 'function') {
       targetRange.setBackgrounds(snapshot.backgrounds);
     }
-    inputSheet
-      .getRange(statusRow, startCol, 1, remCount)
-      .setHorizontalAlignment('center')
-      .setFontWeight('bold');
+    if (snapshot.fontColors && typeof targetRange.setFontColors === 'function') {
+      targetRange.setFontColors(snapshot.fontColors);
+    }
+    if (snapshot.fontWeights && typeof targetRange.setFontWeights === 'function') {
+      targetRange.setFontWeights(snapshot.fontWeights);
+    }
+    if (snapshot.horizontalAlignments && typeof targetRange.setHorizontalAlignments === 'function') {
+      targetRange.setHorizontalAlignments(snapshot.horizontalAlignments);
+    }
+    if (snapshot.verticalAlignments && typeof targetRange.setVerticalAlignments === 'function') {
+      targetRange.setVerticalAlignments(snapshot.verticalAlignments);
+    }
+    // GAS Range API に getBorder() は存在しないため、残データ列（4〜20行目）へ標準枠線を明示再適用する
+    targetRange.setBorder(true, true, true, true, true, true, '#d9d9d9', SpreadsheetApp.BorderStyle.SOLID);
   }
 
   // 3. 空いた列のうち標準入力範囲（C〜L列: col 3〜12）は即手入力できるクリーンテンプレートへ整える
@@ -2345,32 +2420,22 @@ function runScheduledFacilityMasterSync() {
 }
 
 /**
- * スクリプトプロパティの値がテンプレート初期値や仮値（プレースホルダ）かを判定する
+ * スクリプトプロパティの値がテンプレート初期値（your-subdomain.cybozu.com）かを厳密判定する
+ * 正当なドメイン・ID・トークン等への誤検知を防ぐため、初期化処理が入れる仮値との完全一致のみを対象とする
  * ※値自体は一切ログ・診断出力へ出さない
  * @param {string} rawVal
  * @return {boolean}
  */
 function isPlaceholderSecretValue(rawVal) {
-  const s = String(rawVal || '').trim();
-  if (!s) return false;
-  const lower = s.toLowerCase();
-  if (lower === 'your-subdomain.cybozu.com') return true;
-  if (/^your[_-]/i.test(s) || /\byour[_-]?[a-z0-9_-]*\b/i.test(s)) return true;
-  if (
-    /(?:^|[./:@_-])(example|dummy|placeholder|sample|changeme|todo)(?:$|[./:@_-])/i.test(lower)
-  ) {
-    return true;
-  }
-  if (/^x{3,}$/i.test(s) || /(?:^|[/._-])x{3,}(?:$|[/._-])/i.test(s)) return true;
-  if (/^<[^>]+>$/.test(s) || /^\{\{[^}]+\}\}$/.test(s)) return true;
-  return false;
+  return String(rawVal || '').trim().toLowerCase() === 'your-subdomain.cybozu.com';
 }
 
 /**
  * メニュー「⚙️ 初期設定・メンテナンス > 🩺 システム稼働ヘルスチェック」
  * 秘匿値（APIトークン・Webhook URL・ドメイン・フォルダID等）および患者PHIを一切出力せず、
- * 1. 必須スクリプトプロパティの設定有無（仮値・プレースホルダ検知含む）
- * 2. 定期トリガー登録有無（runScheduledFacilityMasterSync: 1件以上 / runScheduledUnrepliedReminder: 月・木の2件）
+ * 1. 必須スクリプトプロパティの設定有無（テンプレート仮値 your-subdomain.cybozu.com 完全一致検知含む）
+ * 2. 定期トリガー登録件数（runScheduledFacilityMasterSync: ちょうど1件 / runScheduledUnrepliedReminder: ちょうど2件・重複警告あり）
+ *    ※GAS Trigger API 仕様上、登録済トリガーの曜日自体は取得不可のため件数整合のみを判定
  * 3. 必須シートの存在・ヘッダー列数整合・ダッシュボード基準年度整合
  * を診断してダイアログ表示し、構造化診断結果オブジェクトを返却する。
  *
@@ -2430,7 +2495,7 @@ function runSystemHealthCheck(ss, baseDate) {
     };
   });
 
-  // 2. 定期トリガー登録有無（未返書リマインドは月曜・木曜の2本揃っているかまで検査）
+  // 2. 定期トリガー登録件数（重複登録も警告検知。曜日自体はGAS仕様上取得不可）
   let triggerHandlers = [];
   try {
     if (typeof ScriptApp !== 'undefined' && ScriptApp.getProjectTriggers) {
@@ -2446,25 +2511,36 @@ function runSystemHealthCheck(ss, baseDate) {
     (h) => h === 'runScheduledUnrepliedReminder'
   ).length;
 
-  const hasMasterSyncTrigger = masterSyncCount >= 1;
-  const hasReminderTriggersComplete = reminderCount >= 2;
+  const hasMasterSyncTriggerOk = masterSyncCount === 1;
+  let masterSyncTriggerStatus;
+  if (masterSyncCount === 0) {
+    masterSyncTriggerStatus = '未登録';
+  } else if (masterSyncCount === 1) {
+    masterSyncTriggerStatus = '登録済（1件）';
+  } else {
+    masterSyncTriggerStatus = `要確認（重複の可能性・${masterSyncCount}件）`;
+  }
+
+  const hasReminderTriggersOk = reminderCount === 2;
   let reminderTriggerStatus;
   if (reminderCount === 0) {
     reminderTriggerStatus = '未登録';
   } else if (reminderCount === 1) {
-    reminderTriggerStatus = '要確認（1件のみ・月/木2本不足）';
+    reminderTriggerStatus = '要確認（1件のみ・2本不足）';
+  } else if (reminderCount === 2) {
+    reminderTriggerStatus = '登録済（2件 ※曜日はGAS仕様上取得不可のためトリガー画面で月・木を確認）';
   } else {
-    reminderTriggerStatus = `登録済（${reminderCount}件）`;
+    reminderTriggerStatus = `要確認（重複の可能性・${reminderCount}件）`;
   }
 
   const triggers = {
     facilityMasterSync: {
-      registered: hasMasterSyncTrigger,
+      registered: hasMasterSyncTriggerOk,
       count: masterSyncCount,
-      status: hasMasterSyncTrigger ? `登録済（${masterSyncCount}件）` : '未登録',
+      status: masterSyncTriggerStatus,
     },
     unrepliedReminder: {
-      registered: hasReminderTriggersComplete,
+      registered: hasReminderTriggersOk,
       count: reminderCount,
       status: reminderTriggerStatus,
     },
@@ -2578,7 +2654,7 @@ function runSystemHealthCheck(ss, baseDate) {
   const allRequiredPropsOk = properties.every((p) =>
     p.required ? p.configured : !p.isPlaceholder
   );
-  const allTriggersOk = hasMasterSyncTrigger && hasReminderTriggersComplete;
+  const allTriggersOk = hasMasterSyncTriggerOk && hasReminderTriggersOk;
   const allSheetsOk =
     inputOk && currentLedgerHeaderMatched && masterHeaderMatched && dashboardFiscalMatched;
   const ok = allRequiredPropsOk && allTriggersOk && allSheetsOk;
@@ -2586,10 +2662,10 @@ function runSystemHealthCheck(ss, baseDate) {
   const lines = [
     `【総合判定】${ok ? '✅ 正常（全項目クリア）' : '⚠ 要確認項目あり'}（対象会計年度: ${currentFy}年度）`,
     '',
-    '■ 1. スクリプトプロパティ設定有無（秘匿値は非表示・仮値検知あり）',
+    '■ 1. スクリプトプロパティ設定有無（秘匿値は非表示・初期仮値検知あり）',
     ...properties.map((p) => `  ・${p.key}: ${p.status}`),
     '',
-    '■ 2. 定期トリガー登録有無',
+    '■ 2. 定期トリガー登録件数（曜日はGAS仕様上取得不可のため件数のみ判定）',
     `  ・施設マスター自動同期 (${FACILITY_MASTER_SYNC_TRIGGER_HANDLER}): ${triggers.facilityMasterSync.status}`,
     `  ・未返書定期リマインド (runScheduledUnrepliedReminder): ${triggers.unrepliedReminder.status}`,
     '',

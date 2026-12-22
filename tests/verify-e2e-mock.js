@@ -267,13 +267,136 @@ class MockRange {
   hasBorder() {
     return Boolean(this.sheet._getCell(this.row, this.col).hasBorder);
   }
-  setHorizontalAlignment() {
+  setHorizontalAlignment(align) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).horizontalAlignment = align ? String(align) : '';
+      }
+    }
     return this;
   }
-  setFontWeight() {
+  getHorizontalAlignment() {
+    return this.sheet._getCell(this.row, this.col).horizontalAlignment || '';
+  }
+  getHorizontalAlignments() {
+    this.sheet._batchOps.push('getHorizontalAlignments');
+    const res = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowArr = [];
+      for (let c = 0; c < this.numCols; c++) {
+        rowArr.push(this.sheet._getCell(this.row + r, this.col + c).horizontalAlignment || '');
+      }
+      res.push(rowArr);
+    }
+    return res;
+  }
+  setHorizontalAlignments(matrix) {
+    this.sheet._batchOps.push('setHorizontalAlignments');
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const val = matrix[r] && matrix[r][c] !== undefined ? matrix[r][c] : null;
+        this.sheet._getCell(this.row + r, this.col + c).horizontalAlignment = val ? String(val) : '';
+      }
+    }
     return this;
   }
-  setFontColor() {
+  setVerticalAlignment(align) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).verticalAlignment = align ? String(align) : '';
+      }
+    }
+    return this;
+  }
+  getVerticalAlignment() {
+    return this.sheet._getCell(this.row, this.col).verticalAlignment || '';
+  }
+  getVerticalAlignments() {
+    this.sheet._batchOps.push('getVerticalAlignments');
+    const res = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowArr = [];
+      for (let c = 0; c < this.numCols; c++) {
+        rowArr.push(this.sheet._getCell(this.row + r, this.col + c).verticalAlignment || '');
+      }
+      res.push(rowArr);
+    }
+    return res;
+  }
+  setVerticalAlignments(matrix) {
+    this.sheet._batchOps.push('setVerticalAlignments');
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const val = matrix[r] && matrix[r][c] !== undefined ? matrix[r][c] : null;
+        this.sheet._getCell(this.row + r, this.col + c).verticalAlignment = val ? String(val) : '';
+      }
+    }
+    return this;
+  }
+  setFontWeight(weight) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).fontWeight = weight ? String(weight) : '';
+      }
+    }
+    return this;
+  }
+  getFontWeight() {
+    return this.sheet._getCell(this.row, this.col).fontWeight || '';
+  }
+  getFontWeights() {
+    this.sheet._batchOps.push('getFontWeights');
+    const res = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowArr = [];
+      for (let c = 0; c < this.numCols; c++) {
+        rowArr.push(this.sheet._getCell(this.row + r, this.col + c).fontWeight || '');
+      }
+      res.push(rowArr);
+    }
+    return res;
+  }
+  setFontWeights(matrix) {
+    this.sheet._batchOps.push('setFontWeights');
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const val = matrix[r] && matrix[r][c] !== undefined ? matrix[r][c] : null;
+        this.sheet._getCell(this.row + r, this.col + c).fontWeight = val ? String(val) : '';
+      }
+    }
+    return this;
+  }
+  setFontColor(color) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).fontColor = color ? String(color) : '';
+      }
+    }
+    return this;
+  }
+  getFontColor() {
+    return this.sheet._getCell(this.row, this.col).fontColor || '';
+  }
+  getFontColors() {
+    this.sheet._batchOps.push('getFontColors');
+    const res = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowArr = [];
+      for (let c = 0; c < this.numCols; c++) {
+        rowArr.push(this.sheet._getCell(this.row + r, this.col + c).fontColor || '');
+      }
+      res.push(rowArr);
+    }
+    return res;
+  }
+  setFontColors(matrix) {
+    this.sheet._batchOps.push('setFontColors');
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const val = matrix[r] && matrix[r][c] !== undefined ? matrix[r][c] : null;
+        this.sheet._getCell(this.row + r, this.col + c).fontColor = val ? String(val) : '';
+      }
+    }
     return this;
   }
   setFontSize() {
@@ -5875,9 +5998,20 @@ function recordPass(category, description) {
       ssClear
     );
 
-    // D列(col 4)の10行目・14行目・18行目に背景色・メモ、15・17行目にチェック状態(true)を設定
-    inputSheet.getRange(10, 4).setBackground('#FCE8E6');
-    inputSheet.getRange(18, 4).setBackground('#E8F0FE').setNote('ダミー18行目カスタムメモ');
+    // D列(col 4)の10行目・14行目・18行目に背景色・メモ・文字色・太字・水平/垂直配置、15・17行目にチェック状態(true)を設定
+    inputSheet
+      .getRange(10, 4)
+      .setBackground('#FCE8E6')
+      .setFontColor('#CC0000')
+      .setFontWeight('bold')
+      .setHorizontalAlignment('right')
+      .setVerticalAlignment('top');
+    inputSheet
+      .getRange(18, 4)
+      .setBackground('#E8F0FE')
+      .setNote('ダミー18行目カスタムメモ')
+      .setFontColor('#1A73E8')
+      .setVerticalAlignment('middle');
     inputSheet.getRange(15, 4).setValue(true);
     inputSheet.getRange(17, 4).setValue(true);
 
@@ -5892,16 +6026,30 @@ function recordPass(category, description) {
     assert(inputSheet._batchOps.includes('setNumberFormats'), '左詰めで setNumberFormats が使われていること');
     assert(inputSheet._batchOps.includes('getDataValidations'), '左詰めで getDataValidations が使われていること');
     assert(inputSheet._batchOps.includes('setDataValidations'), '左詰めで setDataValidations が使われていること');
+    assert(inputSheet._batchOps.includes('getFontColors'), '左詰めで getFontColors が使われていること');
+    assert(inputSheet._batchOps.includes('setFontColors'), '左詰めで setFontColors が使われていること');
+    assert(inputSheet._batchOps.includes('getFontWeights'), '左詰めで getFontWeights が使われていること');
+    assert(inputSheet._batchOps.includes('setFontWeights'), '左詰めで setFontWeights が使われていること');
+    assert(inputSheet._batchOps.includes('getHorizontalAlignments'), '左詰めで getHorizontalAlignments が使われていること');
+    assert(inputSheet._batchOps.includes('setHorizontalAlignments'), '左詰めで setHorizontalAlignments が使われていること');
+    assert(inputSheet._batchOps.includes('getVerticalAlignments'), '左詰めで getVerticalAlignments が使われていること');
+    assert(inputSheet._batchOps.includes('setVerticalAlignments'), '左詰めで setVerticalAlignments が使われていること');
 
     // D列がC列(col 3)へ忠実に左詰め復元されていること
     assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー残存患者2', '未処理D列がC列へ左詰めされること');
     assert.strictEqual(inputSheet.getRange(6, 3).getValue(), '0099512', '先頭ゼロ患者IDが維持されること');
     assert.strictEqual(inputSheet.getRange(6, 3).getNumberFormat(), '@', '6行目テキスト書式(@)が移設されること');
     assert.strictEqual(inputSheet.getRange(10, 3).getBackground(), '#FCE8E6', '10行目の背景色が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(10, 3).getFontColor(), '#CC0000', '10行目の文字色が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(10, 3).getFontWeight(), 'bold', '10行目の太字が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(10, 3).getHorizontalAlignment(), 'right', '10行目の水平配置が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(10, 3).getVerticalAlignment(), 'top', '10行目の垂直配置が忠実に左詰め移設されること');
     assert(inputSheet.getRange(10, 3).getNote().includes('施設マスター未一致'), '10行目の施設名未一致メモが忠実に左詰め移設されること');
     assert.strictEqual(inputSheet.getRange(14, 3).getBackground(), '#FFF2CC', '14行目の未登録医師警告背景色が忠実に左詰め移設されること');
     assert(inputSheet.getRange(14, 3).getNote().includes('ダミー未登録医X'), '14行目の未登録医師警告メモが忠実に左詰め移設されること');
     assert.strictEqual(inputSheet.getRange(18, 3).getBackground(), '#E8F0FE', '18行目の背景色が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(18, 3).getFontColor(), '#1A73E8', '18行目の文字色が忠実に左詰め移設されること');
+    assert.strictEqual(inputSheet.getRange(18, 3).getVerticalAlignment(), 'middle', '18行目の垂直配置が忠実に左詰め移設されること');
     assert.strictEqual(inputSheet.getRange(18, 3).getNote(), 'ダミー18行目カスタムメモ', '18行目のメモが忠実に左詰め移設されること');
     assert.strictEqual(inputSheet.getRange(15, 3).hasCheckbox(), true, '残存C列の15行目にチェックボックスが復元されること');
     assert.strictEqual(inputSheet.getRange(15, 3).getValue(), true, '残存C列の15行目のチェック状態(true)が復元されること');
@@ -5909,7 +6057,9 @@ function recordPass(category, description) {
     assert.strictEqual(inputSheet.getRange(17, 3).getValue(), true, '残存C列の17行目のチェック状態(true)が復元されること');
     assert.strictEqual(inputSheet.getRange(8, 3).getDataValidation().listValues.length, 6, '残存C列の8行目プルダウンが復元されること');
     assert.strictEqual(inputSheet.getRange(14, 3).getDataValidation().listValues.length, 13, '残存C列の14行目医師プルダウンが復元されること');
-    assert.strictEqual(inputSheet.getRange(8, 3).hasBorder(), true, '残存C列の罫線が維持されること');
+    for (let r = 4; r <= 20; r++) {
+      assert.strictEqual(inputSheet.getRange(r, 3).hasBorder(), true, `残存データC列の${r}行目に標準枠線が再適用されていること`);
+    }
 
     // ヘルパー①: 標準入力範囲（C〜L列: col 3〜12）の空き列がクリーンな手入力テンプレートになっていること
     const assertStandardZoneClean = (sheetObj, colIdx, contextLabel) => {
@@ -6032,8 +6182,8 @@ function recordPass(category, description) {
     }
 
     recordPass(
-      'PR#15③ 2D配列バッチ左詰め・一部入力列保護＆2ゾーンクリア/手動フルリセット（C〜L維持／M以降完全白紙）',
-      '左詰め時に10/14/18行目の背景色・メモ・入力規則・チェックボックスが2D配列バッチで移設され、備考のみ・メモのみの途中列も保護され、空いたC〜L列はプルダウン＋実チェックボックスfalse維持、M列以降は完全白紙化されること'
+      'PR#15③ 2D配列バッチ左詰め（文字色/太さ/配置/標準枠線含む）・一部入力列保護＆2ゾーンクリア/手動フルリセット',
+      '左詰め時に10/14/18行目の背景色・メモ・文字色・太字・水平/垂直配置・入力規則・チェックボックス・標準枠線が2D配列バッチで復元され、備考のみ・メモのみの途中列も保護され、空いたC〜L列はプルダウン＋実チェックボックスfalse維持、M列以降は完全白紙化されること'
     );
   }
 
@@ -6188,39 +6338,35 @@ function recordPass(category, description) {
       ssHealth.getSheetByName(sandbox.getLedgerSheetName()).getRange(2, 4).setValue(phiId);
       ssHealth.getSheetByName(sandbox.getLedgerSheetName()).getRange(2, 5).setValue(phiName);
 
-      // (a) 未設定・仮値（your-subdomain.cybozu.com / YOUR_... / dummy / xxx）・トリガー0件・年度不一致の異常系診断
+      // isPlaceholderSecretValue の厳密検証（your-subdomain.cybozu.com 完全一致のみ仮値、my-sample-folder 等の正当値は誤検知しないこと）
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('your-subdomain.cybozu.com'), true, 'your-subdomain.cybozu.com が仮値判定されること');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('  YOUR-SUBDOMAIN.CYBOZU.COM  '), true, '前後空白・大文字小文字揺れの your-subdomain.cybozu.com も仮値判定されること');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('my-sample-folder'), false, 'my-sample-folder を仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('example-folder-id'), false, 'example を含む正当IDを仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('dummy-test-name'), false, 'dummy を含む正当値を仮値と誤検知しないこと');
+      assert.strictEqual(sandbox.isPlaceholderSecretValue('YOUR_CUSTOM_CHANNEL'), false, 'YOUR_ 始まり文字列を仮値と誤検知しないこと');
+
+      // (a) 未設定・初期仮値（your-subdomain.cybozu.com のみ）・正当な my-sample-folder・トリガー0件・年度不一致の診断
       state.props = {
         ...secretSentinels,
         KINTONE_DOMAIN: 'your-subdomain.cybozu.com',
-        KINTONE_API_TOKEN: 'YOUR_API_TOKEN_HERE',
         KINTONE_API_TOKEN_MASTER: '',
-        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-id',
-        LW_CLIENT_SECRET: 'xxxx',
+        REPORT_OUTPUT_FOLDER_ID: 'my-sample-folder',
       };
       state.triggers = [];
       ssHealth.getSheetByName('📋 未返書・FAX未送信一覧').getRange(9, 3).setValue('基準年度: 2020年度（2020年度_連携台帳のみ）');
       state.uiAlerts = [];
       const unhealthy = sandbox.runSystemHealthCheck(ssHealth);
-      assert.strictEqual(unhealthy.ok, false, '未設定/仮値・トリガー未登録・年度不一致がある場合は ok: false であること');
+      assert.strictEqual(unhealthy.ok, false, '未設定/初期仮値・トリガー未登録・年度不一致がある場合は ok: false であること');
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'KINTONE_DOMAIN').status,
         '未設定（仮値）',
-        'テンプレート初期値 your-subdomain.cybozu.com が「未設定（仮値）」と判定されること'
-      );
-      assert.strictEqual(
-        unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN').status,
-        '未設定（仮値）',
-        'YOUR_... 仮値が「未設定（仮値）」と判定されること'
+        'テンプレート初期値 your-subdomain.cybozu.com のみが「未設定（仮値）」と判定されること'
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'REPORT_OUTPUT_FOLDER_ID').status,
-        '未設定（仮値）',
-        'dummy 仮値が「未設定（仮値）」と判定されること'
-      );
-      assert.strictEqual(
-        unhealthy.properties.find((p) => p.key === 'LW_CLIENT_SECRET').status,
-        '未設定（仮値）',
-        'xxxx 仮値が「未設定（仮値）」と判定されること'
+        '設定済',
+        'my-sample-folder のような正当値は「設定済」と判定され誤検知しないこと'
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN_MASTER').status,
@@ -6237,7 +6383,7 @@ function recordPass(category, description) {
       assert.strictEqual(unhealthy.triggers.unrepliedReminder.count, 0);
       assert.strictEqual(unhealthy.sheets.dashboard.status, '不一致');
 
-      // (b) 未返書リマインドトリガーが1件のみ（月・木2本不足）のとき警告判定されること
+      // (b) 未返書リマインドトリガーが1件のみ（2本不足）のとき警告判定されること
       state.props = { ...secretSentinels };
       state.triggers = [
         { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
@@ -6245,17 +6391,42 @@ function recordPass(category, description) {
       ];
       sandbox.setupUnrepliedDashboardSheet(ssHealth);
       const partialTriggers = sandbox.runSystemHealthCheck(ssHealth);
-      assert.strictEqual(partialTriggers.ok, false, '未返書リマインドトリガーが1件のみ（月/木2本不足）の場合は ok: false であること');
+      assert.strictEqual(partialTriggers.ok, false, '未返書リマインドトリガーが1件のみ（2本不足）の場合は ok: false であること');
       assert.strictEqual(partialTriggers.triggers.unrepliedReminder.registered, false);
       assert.strictEqual(partialTriggers.triggers.unrepliedReminder.count, 1);
       assert.strictEqual(
         partialTriggers.triggers.unrepliedReminder.status,
-        '要確認（1件のみ・月/木2本不足）',
+        '要確認（1件のみ・2本不足）',
         '1件のみのとき不足・要確認と明示されること'
       );
 
-      // (c) 全項目正常系診断（runScheduledUnrepliedReminder が月・木2件揃っている場合）
-      state.props = { ...secretSentinels };
+      // (b-2) トリガー重複（未返書リマインド3件 / 施設マスター同期2件）のとき重複警告判定されること
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+      const dupTriggers = sandbox.runSystemHealthCheck(ssHealth);
+      assert.strictEqual(dupTriggers.ok, false, 'トリガー重複（マスター2件／リマインド3件）の場合は ok: false であること');
+      assert.strictEqual(dupTriggers.triggers.facilityMasterSync.registered, false);
+      assert.strictEqual(dupTriggers.triggers.facilityMasterSync.count, 2);
+      assert.strictEqual(
+        dupTriggers.triggers.facilityMasterSync.status,
+        '要確認（重複の可能性・2件）',
+        '週次同期トリガー2件以上が重複警告されること'
+      );
+      assert.strictEqual(dupTriggers.triggers.unrepliedReminder.registered, false);
+      assert.strictEqual(dupTriggers.triggers.unrepliedReminder.count, 3);
+      assert.strictEqual(
+        dupTriggers.triggers.unrepliedReminder.status,
+        '要確認（重複の可能性・3件）',
+        '未返書リマインドトリガー3件以上が重複警告されること'
+      );
+
+      // (c) 全項目正常系診断（施設マスター同期ちょうど1件＋未返書リマインドちょうど2件）
+      state.props = { ...secretSentinels, REPORT_OUTPUT_FOLDER_ID: 'my-sample-folder' };
       state.triggers = [
         { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
         { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
@@ -6263,11 +6434,14 @@ function recordPass(category, description) {
       ];
       state.uiAlerts = [];
       const healthy = sandbox.runSystemHealthCheck(ssHealth);
-      assert.strictEqual(healthy.ok, true, '全プロパティ正規設定済・マスター1件＋リマインド2件登録済・全シート/年度一致時は ok: true であること');
+      assert.strictEqual(healthy.ok, true, '全プロパティ設定済・マスター1件＋リマインド2件登録済・全シート/年度一致時は ok: true であること');
       assert.strictEqual(healthy.triggers.facilityMasterSync.status, '登録済（1件）');
       assert.strictEqual(healthy.triggers.unrepliedReminder.registered, true);
       assert.strictEqual(healthy.triggers.unrepliedReminder.count, 2);
-      assert.strictEqual(healthy.triggers.unrepliedReminder.status, '登録済（2件）');
+      assert.strictEqual(
+        healthy.triggers.unrepliedReminder.status,
+        '登録済（2件 ※曜日はGAS仕様上取得不可のためトリガー画面で月・木を確認）'
+      );
       assert.strictEqual(healthy.sheets.input.status, '一致');
       assert.strictEqual(healthy.sheets.currentLedger.status, '一致');
       assert.strictEqual(healthy.sheets.facilityMaster.status, '一致');
@@ -6281,6 +6455,7 @@ function recordPass(category, description) {
       const combinedOutput = [
         JSON.stringify(unhealthy),
         JSON.stringify(partialTriggers),
+        JSON.stringify(dupTriggers),
         JSON.stringify(healthy),
         ...state.uiAlerts.map((a) => a.prompt),
       ].join('\n');
@@ -6292,7 +6467,7 @@ function recordPass(category, description) {
         );
       });
       assert(!combinedOutput.includes('your-subdomain.cybozu.com'), '仮値そのものも出力に含まれないこと');
-      assert(!combinedOutput.includes('YOUR_API_TOKEN_HERE'), '仮値トークンそのものも出力に含まれないこと');
+      assert(!combinedOutput.includes('my-sample-folder'), '正当フォルダIDそのものも出力に含まれないこと');
       assert(!combinedOutput.includes(phiName), 'ヘルスチェック結果に患者氏名PHIが含まれないこと');
       assert(!combinedOutput.includes(phiId), 'ヘルスチェック結果に患者ID PHIが含まれないこと');
 
@@ -6353,8 +6528,8 @@ function recordPass(category, description) {
       assert.strictEqual(migrationItems.length, 4, '過去データ移行系メニュー4項目すべてが維持されていること');
 
       recordPass(
-        'PR#15⑤ 厳密ヘルスチェック（仮値検知・2本トリガー・秘匿値/PHI非出力）＆既存表示名維持メニュー整理',
-        'runSystemHealthCheck が仮値（your-subdomain.cybozu.com等）を未設定（仮値）、リマインド1件のみを不足警告・2件を登録済と判定し秘匿値/PHIゼロ、runUnrepliedReminderBatch非存在、onOpenの既存4表示名がmainと完全一致すること'
+        'PR#15⑤ 厳密ヘルスチェック（your-subdomain完全一致・重複トリガー検知・秘匿値/PHI非出力）＆既存表示名維持メニュー整理',
+        'runSystemHealthCheck が your-subdomain.cybozu.com 完全一致のみを未設定（仮値）として正当IDを誤検知せず、トリガー0件/不足/重複(マスター2件以上・リマインド3件以上)を正確判定し秘匿値/PHIゼロ、runUnrepliedReminderBatch非存在、onOpenの既存4表示名がmainと完全一致すること'
       );
     } finally {
       state.props = savedProps;
