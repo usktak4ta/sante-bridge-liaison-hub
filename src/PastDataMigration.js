@@ -197,9 +197,9 @@ function transformPastSheetRow(row, facilityMasterList) {
     ? resolvedFacility.officialName || rawFacilityName
     : rawFacilityName;
 
-  // row[4]: 紹介元診療科 → 連携先診療科（自由記述）＋ 紹介先診療科（5択合致時のみ）
+  // row[4]: 紹介元診療科 → 連携先診療科（自由記述）。過去Excelには独立した「紹介先診療科」列がないため空欄を維持
   const facilityDept = String(row[4] || '').trim();
-  const referralDept = normalizeReferralDeptOption(facilityDept);
+  const referralDept = '';
 
   // row[5]: 紹介元医師名（空白除去）
   const facilityDoctor = String(row[5] || '')
@@ -646,7 +646,7 @@ function sendPastDataToKintoneAppB(ss) {
     const lookupKeyVal = String(row[6] || '').trim();
     const displayFacilityName = String(row[7] || '').trim(); // 連携先施設名_0（台帳記録用）
     const facilityDeptVal = String(row[8] || '').trim();
-    const referralDeptVal = String(row[9] || '').trim();
+    const referralDeptVal = normalizeReferralDeptOption(String(row[9] || '').trim(), phaseVal);
     const facilityDoctorVal = String(row[10] || '').trim();
     const ourDeptVal = String(row[11] || '').trim();
     const ourDoctorVal = String(row[12] || '').trim();
@@ -730,6 +730,7 @@ function sendPastDataToKintoneAppB(ss) {
           lookupKey: rec.lookupKey,
           facilityName: rec._ledgerFacilityName,
           facilityDept: rec.facilityDept,
+          referralDept: rec.referralDept,
           facilityDoctor: rec.facilityDoctor,
           ourDept: rec.ourDept,
           ourDoctor: rec.ourDoctor,

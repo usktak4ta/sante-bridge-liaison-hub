@@ -12,6 +12,44 @@
  * サンテ溝上病院 地域連携・紹介返書管理＆第一報自動化システム
  */
 
+const SANTE_INPUT_ROWS = Object.freeze({
+  VISIT_DATE: 5,          // 5行目: 受診日 (YYYY-MM-DD)
+  PATIENT_ID: 6,          // 6行目: 患者ID
+  PATIENT_NAME: 7,        // 7行目: 患者氏名
+  PHASE: 8,               // 8行目: 連携フェーズ
+  VISIT_TYPE: 9,          // 9行目: 受入・送出形態
+  FACILITY_NAME: 10,      // 10行目: 連携先施設名
+  FACILITY_DEPT: 11,      // 11行目: 連携先診療科
+  FACILITY_DOCTOR: 12,    // 12行目: 連携先医師名
+  OUR_DEPT: 13,           // 13行目: 当院担当診療科
+  OUR_DOCTOR: 14,         // 14行目: 担当医師
+  NEED_FIRST_REPORT: 15,  // 15行目: 📝 第一報作成 (チェックボックス)
+  REPORT_DOC_URL: 16,     // 16行目: 🔗 報告書ドキュメント (URL)
+  FAX_SENT: 17,           // 17行目: ✅ FAX送信完了 (チェックボックス)
+  TARGET_RECORD_INFO: 18, // 18行目: 🎯 返書消込ターゲットID
+  REMARKS: 19,            // 19行目: 備考・連絡事項
+  REFERRAL_DEPT: 20,      // 20行目: 紹介先診療科（宛先科）
+});
+
+const SANTE_INPUT_ROW_LABELS = Object.freeze([
+  '受診日',
+  '患者ID',
+  '患者氏名',
+  '連携フェーズ',
+  '受入・送出形態',
+  '連携先施設名',
+  '連携先診療科',
+  '連携先医師名',
+  '当院担当診療科',
+  '担当医師',
+  '📝 第一報作成',
+  '🔗 報告書ドキュメント',
+  '✅ FAX送信完了',
+  '🎯 返書消込ターゲットID',
+  '備考・連絡事項',
+  '紹介先診療科（宛先科）',
+]);
+
 const SANTE_CONFIG = Object.freeze({
   SYSTEM_NAME: 'SANTE-BRIDGE (地域連携・紹介返書管理＆第一報自動化システム)',
   VERSION: '2.0.0',
@@ -25,7 +63,9 @@ const SANTE_CONFIG = Object.freeze({
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
   },
 
-  // タブ①: 紹介・逆紹介入力 シート座標定義
+  // タブ①: 紹介・逆紹介入力 シート座標定義（既存4〜19行目は維持し、20行目へ紹介先診療科を追加）
+  INPUT_ROWS: SANTE_INPUT_ROWS,
+  INPUT_ROW_LABELS: SANTE_INPUT_ROW_LABELS,
   INPUT_LAYOUT: {
     PASTE_CELL: 'C2',
     PASTE_RANGE: 'C2:C3',
@@ -33,41 +73,9 @@ const SANTE_CONFIG = Object.freeze({
     DATA_START_COL: 3, // C列以降に1患者＝1列で横展開
     STATUS_ROW: 4, // C4以降: 列処理ステータス表示行
     ROW_START: 5,
-    ROW_END: 19,
-    ROWS: {
-      VISIT_DATE: 5,          // 5行目: 受診日 (YYYY-MM-DD)
-      PATIENT_ID: 6,          // 6行目: 患者ID
-      PATIENT_NAME: 7,        // 7行目: 患者氏名
-      PHASE: 8,               // 8行目: 連携フェーズ
-      VISIT_TYPE: 9,          // 9行目: 受入・送出形態
-      FACILITY_NAME: 10,      // 10行目: 連携先施設名
-      FACILITY_DEPT: 11,      // 11行目: 連携先診療科
-      FACILITY_DOCTOR: 12,    // 12行目: 連携先医師名
-      OUR_DEPT: 13,           // 13行目: 当院担当診療科
-      OUR_DOCTOR: 14,         // 14行目: 担当医師
-      NEED_FIRST_REPORT: 15,  // 15行目: 📝 第一報作成 (チェックボックス)
-      REPORT_DOC_URL: 16,     // 16行目: 🔗 報告書ドキュメント (URL)
-      FAX_SENT: 17,           // 17行目: ✅ FAX送信完了 (チェックボックス)
-      TARGET_RECORD_INFO: 18, // 18行目: 🎯 返書消込ターゲットID
-      REMARKS: 19,            // 19行目: 備考・連絡事項
-    },
-    LABELS: [
-      '受診日',
-      '患者ID',
-      '患者氏名',
-      '連携フェーズ',
-      '受入・送出形態',
-      '連携先施設名',
-      '連携先診療科',
-      '連携先医師名',
-      '当院担当診療科',
-      '担当医師',
-      '📝 第一報作成',
-      '🔗 報告書ドキュメント',
-      '✅ FAX送信完了',
-      '🎯 返書消込ターゲットID',
-      '備考・連絡事項',
-    ],
+    ROW_END: 20,
+    ROWS: SANTE_INPUT_ROWS,
+    LABELS: SANTE_INPUT_ROW_LABELS,
   },
 
   // 連携フェーズ定数（入力シート上は6分類、kintoneアプリB側は従来4択のまま）
@@ -119,7 +127,7 @@ const SANTE_CONFIG = Object.freeze({
     DUPLICATE_PREFIX: '⛔ 重複検出',
   },
 
-  // タブ②: 年度別連携台帳 カラム定義（A列〜R列: 全18列）
+  // タブ②: 年度別連携台帳 カラム定義（既存 A列〜R列は完全維持し、右端 S列=19列目へ「紹介先診療科」を追加）
   LEDGER_COLUMNS: {
     HEADERS: [
       'kintoneレコードID', // A列 (1)
@@ -140,6 +148,7 @@ const SANTE_CONFIG = Object.freeze({
       '第一報URL',         // P列 (16)
       'FAX送信状況',       // Q列 (17)
       '備考・連絡事項',    // R列 (18)
+      '紹介先診療科',      // S列 (19)
     ],
     // 0-based インデックス（配列操作用）
     INDEX: {
@@ -161,6 +170,7 @@ const SANTE_CONFIG = Object.freeze({
       FIRST_REPORT_URL: 15,
       FAX_STATUS: 16,
       REMARKS: 17,
+      REFERRAL_DEPT: 18,
     },
     // 1-based 列番号（Sheet.getRange 用）
     COL_NUM: {
@@ -182,6 +192,7 @@ const SANTE_CONFIG = Object.freeze({
       FIRST_REPORT_URL: 16,
       FAX_STATUS: 17,
       REMARKS: 18,
+      REFERRAL_DEPT: 19,
     },
   },
 
@@ -217,6 +228,8 @@ const SANTE_CONFIG = Object.freeze({
       '内科',
       '血管外科',
       'リハビリテーション科',
+      '放射線科・検査',
+      '指定なし（担当医・救急等）',
     ],
     OUR_DEPT_OPTIONS: [
       '脳神経内科外科',
@@ -915,7 +928,14 @@ function applyLedgerSheetFormatting(sheet) {
     headerRange.setValues([headers]);
   }
 
-  // A1:R1 ヘッダー装飾（ディープティール #0F4C5C / 白太字 / 中央揃え）
+  // 既存の18列台帳に対しても、S1（19列目）が空欄なら「紹介先診療科」ヘッダーを非破壊補完する
+  const referralDeptCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REFERRAL_DEPT; // 19 (S列)
+  const s1Cell = sheet.getRange(1, referralDeptCol);
+  if (!String(s1Cell.getValue() || '').trim()) {
+    s1Cell.setValue(headers[SANTE_CONFIG.LEDGER_COLUMNS.INDEX.REFERRAL_DEPT]);
+  }
+
+  // A1:S1 ヘッダー装飾（ディープティール #0F4C5C / 白太字 / 中央揃え）
   headerRange
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -926,10 +946,29 @@ function applyLedgerSheetFormatting(sheet) {
   sheet.setFrozenRows(1);
   sheet.setFrozenColumns(5);
 
-  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
+  // S列（紹介先診療科: 19列目）への7択プルダウン入力規則設定（既存 A〜R列のデータには一切触らない）
   const faxStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.FAX_STATUS; // 17 (Q列)
   const replyStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REPLY_STATUS; // 14 (N列)
   const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const referralDeptRange = sheet.getRange(2, referralDeptCol, maxRows - 1, 1);
+  const referralDeptValidation = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
+        '脳神経内科外科',
+        '整形外科',
+        '内科',
+        '血管外科',
+        'リハビリテーション科',
+        '放射線科・検査',
+        '指定なし（担当医・救急等）',
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  referralDeptRange.setDataValidation(referralDeptValidation);
+
+  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
   const faxStatusRange = sheet.getRange(2, faxStatusCol, maxRows - 1, 1);
 
   const faxStatusValidation = SpreadsheetApp.newDataValidation()
@@ -1577,7 +1616,7 @@ function sortLedgerSheetByVisitDate(sheet) {
   const lastRow = sheet.getLastRow();
   if (lastRow < 3) return false;
 
-  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 18 (A〜R列)
+  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 19 (A〜S列)
   const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   const dataRange = sheet.getRange(2, 1, lastRow - 1, numCols);
   const rows = dataRange.getValues();
@@ -1682,6 +1721,10 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         typeof mergeExtraNoteIntoRemarks === 'function'
           ? mergeExtraNoteIntoRemarks(rec.remarks, normalizedOur.extraNote)
           : String(rec.remarks || '').trim();
+      const normalizedReferralDept =
+        typeof normalizeReferralDeptOption === 'function'
+          ? normalizeReferralDeptOption(rec.referralDept, rec.phase)
+          : '';
 
       return [
         rec.kintoneRecordId,
@@ -1702,6 +1745,7 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         rec.firstReportUrl,
         rec.faxStatus,
         finalRemarks,
+        normalizedReferralDept,
       ];
     });
 
@@ -2850,15 +2894,21 @@ function getKintoneRequestContext() {
 }
 
 /**
- * 診療科文字列を kintone アプリBの「紹介先診療科」5択
- * （脳神経内科外科 / 整形外科 / 内科 / 血管外科 / リハビリテーション科）へ正規化する。
- * 5択に正規化できない場合は空文字を返し、選択肢不正エラー（GAIA_FO01）を防止する。
+ * 書類の宛先科（紹介先診療科＝他院からのニーズ）を kintone アプリBの「紹介先診療科」7択へ正規化する。
+ * - phase が渡されており、かつ「前方（紹介・受入）」以外（後方等）の場合は、入力値に関わらず必ず '' を返す。
+ * - 前方（または phase 未指定の単体呼び出し）では7択へ正規化し、該当しない未登録文字列は '' を返して GAIA_FO01 を防止する。
  *
- * @param {string} rawDept
- * @return {string} 5択のいずれか、または空文字 ''
+ * @param {string} rawReferralDept
+ * @param {string=} phase
+ * @return {string} 7択のいずれか、または空文字 ''
  */
-function normalizeReferralDeptOption(rawDept) {
-  const s = normalizeCompactString(rawDept);
+function normalizeReferralDeptOption(rawReferralDept, phase) {
+  const phaseStr = String(phase || '').trim();
+  if (phaseStr && phaseStr !== SANTE_CONFIG.PHASES.FORWARD) {
+    return '';
+  }
+
+  const s = normalizeCompactString(rawReferralDept);
   if (!s) return '';
 
   const validOptions = SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
@@ -2867,27 +2917,79 @@ function normalizeReferralDeptOption(rawDept) {
     '内科',
     '血管外科',
     'リハビリテーション科',
+    '放射線科・検査',
+    '指定なし（担当医・救急等）',
   ];
 
+  // すでに7択のいずれかに完全一致
   if (validOptions.includes(s)) {
     return s;
   }
 
+  const upper = s.toUpperCase();
+
+  // 放射線科・検査
   if (
-    s === '脳神経内科' ||
-    s === '脳神経外科' ||
-    s === '脳神経内科・外科' ||
-    s === '脳神経外科・内科' ||
-    s === '脳外' ||
-    s === '脳内'
+    s.includes('放射線') ||
+    upper.includes('MRI') ||
+    upper.includes('CT') ||
+    s.includes('エコー') ||
+    s.includes('内視鏡') ||
+    s.includes('画像') ||
+    s.includes('検査') ||
+    s.includes('読影')
+  ) {
+    return '放射線科・検査';
+  }
+
+  // 指定なし（担当医・救急等）
+  if (
+    s.includes('指定なし') ||
+    s.includes('担当医') ||
+    s.includes('救急') ||
+    s.includes('御侍史') ||
+    s.includes('御机下') ||
+    s.includes('一般外来') ||
+    s.includes('未指定')
+  ) {
+    return '指定なし（担当医・救急等）';
+  }
+
+  // 血管外科（※脳神経系より先に判定）
+  if (s.includes('血管外科') || s.includes('血外')) {
+    return '血管外科';
+  }
+
+  // 脳神経内科外科
+  if (
+    s.includes('脳神経') ||
+    s.includes('脳外') ||
+    s.includes('脳内') ||
+    s.includes('脳血管') ||
+    s.includes('神経内科')
   ) {
     return '脳神経内科外科';
   }
-  if (s === '整形') {
+
+  // 整形外科
+  if (s.includes('整形')) {
     return '整形外科';
   }
-  if (s === 'リハ科' || s === 'リハビリ科' || s === 'リハビリテーション') {
+
+  // リハビリテーション科
+  if (s.includes('リハ')) {
     return 'リハビリテーション科';
+  }
+
+  // 内科
+  if (
+    s.includes('内科') ||
+    s.includes('循環器') ||
+    s.includes('消化器') ||
+    s.includes('呼吸器') ||
+    s.includes('総合診療')
+  ) {
+    return '内科';
   }
 
   return '';
@@ -3070,9 +3172,8 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
 
   const facilityDeptStr = String(item.facilityDept || '');
   setField(fc.FACILITY_DEPT, facilityDeptStr);
-  const normalizedReferralDept = normalizeReferralDeptOption(
-    item.referralDept !== undefined ? item.referralDept : facilityDeptStr
-  );
+  // 「紹介先診療科」は連携先診療科（facilityDept）を流用せず、独立項目 referralDept のみを前方限定で7択正規化送信する
+  const normalizedReferralDept = normalizeReferralDeptOption(item.referralDept, phaseVal);
   if (normalizedReferralDept) {
     setField(fc.REFERRAL_DEPT, normalizedReferralDept);
   }
@@ -4550,9 +4651,9 @@ function transformPastSheetRow(row, facilityMasterList) {
     ? resolvedFacility.officialName || rawFacilityName
     : rawFacilityName;
 
-  // row[4]: 紹介元診療科 → 連携先診療科（自由記述）＋ 紹介先診療科（5択合致時のみ）
+  // row[4]: 紹介元診療科 → 連携先診療科（自由記述）。過去Excelには独立した「紹介先診療科」列がないため空欄を維持
   const facilityDept = String(row[4] || '').trim();
-  const referralDept = normalizeReferralDeptOption(facilityDept);
+  const referralDept = '';
 
   // row[5]: 紹介元医師名（空白除去）
   const facilityDoctor = String(row[5] || '')
@@ -4999,7 +5100,7 @@ function sendPastDataToKintoneAppB(ss) {
     const lookupKeyVal = String(row[6] || '').trim();
     const displayFacilityName = String(row[7] || '').trim(); // 連携先施設名_0（台帳記録用）
     const facilityDeptVal = String(row[8] || '').trim();
-    const referralDeptVal = String(row[9] || '').trim();
+    const referralDeptVal = normalizeReferralDeptOption(String(row[9] || '').trim(), phaseVal);
     const facilityDoctorVal = String(row[10] || '').trim();
     const ourDeptVal = String(row[11] || '').trim();
     const ourDoctorVal = String(row[12] || '').trim();
@@ -5083,6 +5184,7 @@ function sendPastDataToKintoneAppB(ss) {
           lookupKey: rec.lookupKey,
           facilityName: rec._ledgerFacilityName,
           facilityDept: rec.facilityDept,
+          referralDept: rec.referralDept,
           facilityDoctor: rec.facilityDoctor,
           ourDept: rec.ourDept,
           ourDoctor: rec.ourDoctor,
@@ -5578,11 +5680,19 @@ function normalizeRawJsonRecord(rawItem) {
     '連携先診療科',
     '相手先診療科',
     '紹介元診療科',
-    '紹介先診療科',
     '診療科',
     'facilityDepartment',
     'facility_dept',
   ]);
+  const rawReferralDept = pick([
+    '紹介先診療科',
+    '紹介先診療科（宛先科）',
+    '宛先診療科',
+    '宛先科',
+    'referralDept',
+    'referral_dept',
+  ]);
+  const referralDept = normalizeReferralDeptOption(rawReferralDept, phase);
   const facilityDoctor = pick([
     '連携先医師名',
     '相手先医師名',
@@ -5626,6 +5736,7 @@ function normalizeRawJsonRecord(rawItem) {
     visitType,
     facilityName,
     facilityDept,
+    referralDept,
     facilityDoctor,
     ourDept,
     ourDoctor,
@@ -5714,6 +5825,24 @@ function applyInputColumnValidations(inputSheet, startCol, numCols) {
 
   // 17行目: ✅ FAX送信完了 チェックボックス
   inputSheet.getRange(rows.FAX_SENT, startCol, 1, numCols).insertCheckboxes();
+
+  // 20行目: 紹介先診療科（宛先科）プルダウン（7択）
+  const referralDeptRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
+        '脳神経内科外科',
+        '整形外科',
+        '内科',
+        '血管外科',
+        'リハビリテーション科',
+        '放射線科・検査',
+        '指定なし（担当医・救急等）',
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  inputSheet.getRange(rows.REFERRAL_DEPT, startCol, 1, numCols).setDataValidation(referralDeptRule);
 
   // 罫線・列幅の整備
   const dataBlock = inputSheet.getRange(
@@ -5897,9 +6026,9 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   const startCol = findNextAvailableColumn(inputSheet);
   const numCols = rawRecords.length;
 
-  // 4行目（ステータス行）＋ 5〜19行目（15行分）の列マトリクスを構築
+  // 4行目（ステータス行）＋ 5〜20行目（16行分）の列マトリクスを構築
   const statusRowValues = [];
-  const rowCount = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - SANTE_CONFIG.INPUT_LAYOUT.ROW_START + 1; // 15
+  const rowCount = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - SANTE_CONFIG.INPUT_LAYOUT.ROW_START + 1; // 16
   const columnMatrix = Array.from({ length: rowCount }, () => new Array(numCols).fill(''));
   const targetNotes = new Array(numCols).fill('');
   const facilityNotes = new Array(numCols).fill('');
@@ -5997,7 +6126,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     }
     statusRowValues.push(initialColStatus);
 
-    // 5行目〜19行目（index 0〜14）へのマッピング
+    // 5行目〜20行目（index 0〜15）へのマッピング
     columnMatrix[0][colIdx] = rec.visitDate;           // 5行目: 受診日
     columnMatrix[1][colIdx] = rec.patientId;           // 6行目: 患者ID
     columnMatrix[2][colIdx] = rec.patientName;         // 7行目: 患者氏名
@@ -6013,6 +6142,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     columnMatrix[12][colIdx] = false;                  // 17行目: ✅ FAX送信完了
     columnMatrix[13][colIdx] = targetRecordInfo;       // 18行目: 🎯 返書消込ターゲットID
     columnMatrix[14][colIdx] = rec.remarks;            // 19行目: 備考・連絡事項
+    columnMatrix[15][colIdx] = rec.referralDept;       // 20行目: 紹介先診療科（宛先科）
   });
 
   // 入力規則とチェックボックスを設定した上で値を一括書き込み
@@ -6101,7 +6231,7 @@ function readAllInputColumns(inputSheet) {
 
   const numCols = lastCol - startCol + 1;
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
-  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4行目〜19行目 (16行)
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4行目〜20行目 (17行)
 
   const values = inputSheet.getRange(statusRow, startCol, totalRows, numCols).getValues();
   const columns = [];
@@ -6140,6 +6270,7 @@ function readAllInputColumns(inputSheet) {
       faxSent: values[13][c] === true || String(values[13][c]).toUpperCase() === 'TRUE',
       targetRecordInfo: String(values[14][c] || '').trim(),
       remarks: String(values[15][c] || '').trim(),
+      referralDept: normalizeReferralDeptOption(values[16][c], normalizedPhase),
     });
   }
 
@@ -6356,6 +6487,10 @@ function executeBatchProcess() {
           colData.visitType = normalizedVisitType;
           inputSheet.getRange(rows.VISIT_TYPE, colData.colNumber).setValue(normalizedVisitType);
         }
+        const normalizedReferralDept = normalizeReferralDeptOption(
+          colData.referralDept,
+          colData.phase
+        );
 
         return {
           _colData: colData,
@@ -6369,6 +6504,7 @@ function executeBatchProcess() {
           lookupKey: resolved.lookupKey,
           facilityName: officialFacilityName,
           facilityDept: colData.facilityDept,
+          referralDept: normalizedReferralDept,
           facilityDoctor: colData.facilityDoctor,
           ourDept: normalizedOur.dept,
           ourDoctor: normalizedOur.doctor,

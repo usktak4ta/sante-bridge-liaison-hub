@@ -365,7 +365,14 @@ function applyLedgerSheetFormatting(sheet) {
     headerRange.setValues([headers]);
   }
 
-  // A1:R1 ヘッダー装飾（ディープティール #0F4C5C / 白太字 / 中央揃え）
+  // 既存の18列台帳に対しても、S1（19列目）が空欄なら「紹介先診療科」ヘッダーを非破壊補完する
+  const referralDeptCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REFERRAL_DEPT; // 19 (S列)
+  const s1Cell = sheet.getRange(1, referralDeptCol);
+  if (!String(s1Cell.getValue() || '').trim()) {
+    s1Cell.setValue(headers[SANTE_CONFIG.LEDGER_COLUMNS.INDEX.REFERRAL_DEPT]);
+  }
+
+  // A1:S1 ヘッダー装飾（ディープティール #0F4C5C / 白太字 / 中央揃え）
   headerRange
     .setBackground('#0F4C5C')
     .setFontColor('#FFFFFF')
@@ -376,10 +383,29 @@ function applyLedgerSheetFormatting(sheet) {
   sheet.setFrozenRows(1);
   sheet.setFrozenColumns(5);
 
-  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
+  // S列（紹介先診療科: 19列目）への7択プルダウン入力規則設定（既存 A〜R列のデータには一切触らない）
   const faxStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.FAX_STATUS; // 17 (Q列)
   const replyStatusCol = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM.REPLY_STATUS; // 14 (N列)
   const maxRows = Math.max(sheet.getMaxRows(), 500);
+  const referralDeptRange = sheet.getRange(2, referralDeptCol, maxRows - 1, 1);
+  const referralDeptValidation = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
+        '脳神経内科外科',
+        '整形外科',
+        '内科',
+        '血管外科',
+        'リハビリテーション科',
+        '放射線科・検査',
+        '指定なし（担当医・救急等）',
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  referralDeptRange.setDataValidation(referralDeptValidation);
+
+  // Q列（FAX送信状況: 17列目）へのプルダウン入力規則・条件付き書式設定
   const faxStatusRange = sheet.getRange(2, faxStatusCol, maxRows - 1, 1);
 
   const faxStatusValidation = SpreadsheetApp.newDataValidation()
@@ -1027,7 +1053,7 @@ function sortLedgerSheetByVisitDate(sheet) {
   const lastRow = sheet.getLastRow();
   if (lastRow < 3) return false;
 
-  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 18 (A〜R列)
+  const numCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length; // 19 (A〜S列)
   const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
   const dataRange = sheet.getRange(2, 1, lastRow - 1, numCols);
   const rows = dataRange.getValues();
@@ -1132,6 +1158,10 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         typeof mergeExtraNoteIntoRemarks === 'function'
           ? mergeExtraNoteIntoRemarks(rec.remarks, normalizedOur.extraNote)
           : String(rec.remarks || '').trim();
+      const normalizedReferralDept =
+        typeof normalizeReferralDeptOption === 'function'
+          ? normalizeReferralDeptOption(rec.referralDept, rec.phase)
+          : '';
 
       return [
         rec.kintoneRecordId,
@@ -1152,6 +1182,7 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         rec.firstReportUrl,
         rec.faxStatus,
         finalRemarks,
+        normalizedReferralDept,
       ];
     });
 

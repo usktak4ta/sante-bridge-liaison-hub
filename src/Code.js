@@ -312,11 +312,19 @@ function normalizeRawJsonRecord(rawItem) {
     '連携先診療科',
     '相手先診療科',
     '紹介元診療科',
-    '紹介先診療科',
     '診療科',
     'facilityDepartment',
     'facility_dept',
   ]);
+  const rawReferralDept = pick([
+    '紹介先診療科',
+    '紹介先診療科（宛先科）',
+    '宛先診療科',
+    '宛先科',
+    'referralDept',
+    'referral_dept',
+  ]);
+  const referralDept = normalizeReferralDeptOption(rawReferralDept, phase);
   const facilityDoctor = pick([
     '連携先医師名',
     '相手先医師名',
@@ -360,6 +368,7 @@ function normalizeRawJsonRecord(rawItem) {
     visitType,
     facilityName,
     facilityDept,
+    referralDept,
     facilityDoctor,
     ourDept,
     ourDoctor,
@@ -448,6 +457,24 @@ function applyInputColumnValidations(inputSheet, startCol, numCols) {
 
   // 17行目: ✅ FAX送信完了 チェックボックス
   inputSheet.getRange(rows.FAX_SENT, startCol, 1, numCols).insertCheckboxes();
+
+  // 20行目: 紹介先診療科（宛先科）プルダウン（7択）
+  const referralDeptRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(
+      SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
+        '脳神経内科外科',
+        '整形外科',
+        '内科',
+        '血管外科',
+        'リハビリテーション科',
+        '放射線科・検査',
+        '指定なし（担当医・救急等）',
+      ],
+      true
+    )
+    .setAllowInvalid(true)
+    .build();
+  inputSheet.getRange(rows.REFERRAL_DEPT, startCol, 1, numCols).setDataValidation(referralDeptRule);
 
   // 罫線・列幅の整備
   const dataBlock = inputSheet.getRange(
@@ -631,9 +658,9 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   const startCol = findNextAvailableColumn(inputSheet);
   const numCols = rawRecords.length;
 
-  // 4行目（ステータス行）＋ 5〜19行目（15行分）の列マトリクスを構築
+  // 4行目（ステータス行）＋ 5〜20行目（16行分）の列マトリクスを構築
   const statusRowValues = [];
-  const rowCount = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - SANTE_CONFIG.INPUT_LAYOUT.ROW_START + 1; // 15
+  const rowCount = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - SANTE_CONFIG.INPUT_LAYOUT.ROW_START + 1; // 16
   const columnMatrix = Array.from({ length: rowCount }, () => new Array(numCols).fill(''));
   const targetNotes = new Array(numCols).fill('');
   const facilityNotes = new Array(numCols).fill('');
@@ -731,7 +758,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     }
     statusRowValues.push(initialColStatus);
 
-    // 5行目〜19行目（index 0〜14）へのマッピング
+    // 5行目〜20行目（index 0〜15）へのマッピング
     columnMatrix[0][colIdx] = rec.visitDate;           // 5行目: 受診日
     columnMatrix[1][colIdx] = rec.patientId;           // 6行目: 患者ID
     columnMatrix[2][colIdx] = rec.patientName;         // 7行目: 患者氏名
@@ -747,6 +774,7 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     columnMatrix[12][colIdx] = false;                  // 17行目: ✅ FAX送信完了
     columnMatrix[13][colIdx] = targetRecordInfo;       // 18行目: 🎯 返書消込ターゲットID
     columnMatrix[14][colIdx] = rec.remarks;            // 19行目: 備考・連絡事項
+    columnMatrix[15][colIdx] = rec.referralDept;       // 20行目: 紹介先診療科（宛先科）
   });
 
   // 入力規則とチェックボックスを設定した上で値を一括書き込み
@@ -835,7 +863,7 @@ function readAllInputColumns(inputSheet) {
 
   const numCols = lastCol - startCol + 1;
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
-  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4行目〜19行目 (16行)
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4行目〜20行目 (17行)
 
   const values = inputSheet.getRange(statusRow, startCol, totalRows, numCols).getValues();
   const columns = [];
@@ -874,6 +902,7 @@ function readAllInputColumns(inputSheet) {
       faxSent: values[13][c] === true || String(values[13][c]).toUpperCase() === 'TRUE',
       targetRecordInfo: String(values[14][c] || '').trim(),
       remarks: String(values[15][c] || '').trim(),
+      referralDept: normalizeReferralDeptOption(values[16][c], normalizedPhase),
     });
   }
 
@@ -1090,6 +1119,10 @@ function executeBatchProcess() {
           colData.visitType = normalizedVisitType;
           inputSheet.getRange(rows.VISIT_TYPE, colData.colNumber).setValue(normalizedVisitType);
         }
+        const normalizedReferralDept = normalizeReferralDeptOption(
+          colData.referralDept,
+          colData.phase
+        );
 
         return {
           _colData: colData,
@@ -1103,6 +1136,7 @@ function executeBatchProcess() {
           lookupKey: resolved.lookupKey,
           facilityName: officialFacilityName,
           facilityDept: colData.facilityDept,
+          referralDept: normalizedReferralDept,
           facilityDoctor: colData.facilityDoctor,
           ourDept: normalizedOur.dept,
           ourDoctor: normalizedOur.doctor,
