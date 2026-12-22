@@ -6094,7 +6094,7 @@ function recordPass(category, description) {
     assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), '', '4行目の水平配置が空のまま補完されず忠実復元されること');
     assert.strictEqual(inputSheet.getRange(4, 3).getVerticalAlignment(), 'bottom', '4行目の元垂直配置(bottom)が左詰めでそのまま保たれること');
 
-    // 古い配列形式のフォールバック呼び出しでも4行目へ固定の太字・中央揃えが付かないこと
+    // 古い配列形式のフォールバック呼び出しでも4行目へ固定の太字・中央揃えが付かず、背景色は従来どおり設定されること
     const legacyValues = Array.from({ length: 17 }, () => ['']);
     const legacyNotes = Array.from({ length: 17 }, () => ['']);
     legacyValues[0][0] = '⏳ 未連携';
@@ -6105,6 +6105,16 @@ function recordPass(category, description) {
       2
     );
     assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー旧配列互換患者');
+    assert.strictEqual(
+      inputSheet.getRange(4, 3).getBackground(),
+      '#fff2cc',
+      '旧配列形式フォールバックで4行目の背景色が従来どおりステータス色(#fff2cc)に設定されること'
+    );
+    assert.strictEqual(
+      inputSheet.getRange(4, 3).getBackground(),
+      sandbox.getInputStatusCellBackground('⏳ 未連携'),
+      '旧配列形式フォールバックの4行目背景色が getInputStatusCellBackground と一致すること'
+    );
     assert.strictEqual(inputSheet.getRange(4, 3).getFontWeight(), '', '旧配列形式フォールバックでも4行目へ固定の太字(bold)が付かないこと');
     assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), '', '旧配列形式フォールバックでも4行目へ固定の中央揃え(center)が付かないこと');
 
