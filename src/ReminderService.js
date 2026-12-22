@@ -680,6 +680,9 @@ function sendUnrepliedReminders(baseDate, ss) {
  */
 function runScheduledUnrepliedReminder() {
   try {
+    if (typeof ensureDashboardMatchesCurrentFiscalYear === 'function') {
+      ensureDashboardMatchesCurrentFiscalYear(SpreadsheetApp.getActiveSpreadsheet());
+    }
     executeUnrepliedReminderNotification();
   } catch (err) {
     notifySlackError(
