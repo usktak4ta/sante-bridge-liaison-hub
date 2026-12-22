@@ -6094,6 +6094,20 @@ function recordPass(category, description) {
     assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), '', '4行目の水平配置が空のまま補完されず忠実復元されること');
     assert.strictEqual(inputSheet.getRange(4, 3).getVerticalAlignment(), 'bottom', '4行目の元垂直配置(bottom)が左詰めでそのまま保たれること');
 
+    // 古い配列形式のフォールバック呼び出しでも4行目へ固定の太字・中央揃えが付かないこと
+    const legacyValues = Array.from({ length: 17 }, () => ['']);
+    const legacyNotes = Array.from({ length: 17 }, () => ['']);
+    legacyValues[0][0] = '⏳ 未連携';
+    legacyValues[3][0] = 'ダミー旧配列互換患者';
+    sandbox.rewriteRemainingInputColumnsLeft(
+      inputSheet,
+      [{ values: legacyValues, notes: legacyNotes, syncStatus: '⏳ 未連携' }],
+      2
+    );
+    assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー旧配列互換患者');
+    assert.strictEqual(inputSheet.getRange(4, 3).getFontWeight(), '', '旧配列形式フォールバックでも4行目へ固定の太字(bold)が付かないこと');
+    assert.strictEqual(inputSheet.getRange(4, 3).getHorizontalAlignment(), '', '旧配列形式フォールバックでも4行目へ固定の中央揃え(center)が付かないこと');
+
     // ヘルパー①: 標準入力範囲（C〜L列: col 3〜12）の空き列がクリーンな手入力テンプレートになっていること
     const assertStandardZoneClean = (sheetObj, colIdx, contextLabel) => {
       for (let r = 4; r <= 20; r++) {

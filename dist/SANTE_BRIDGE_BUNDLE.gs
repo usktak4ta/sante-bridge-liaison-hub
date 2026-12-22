@@ -7360,10 +7360,6 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
           backgrounds[r][cIdx] = colObj.syncStatus
             ? getInputStatusCellBackground(colObj.syncStatus)
             : null;
-          if (colObj.syncStatus) {
-            fontWeights[r][cIdx] = 'bold';
-            horizontalAlignments[r][cIdx] = 'center';
-          }
         } else if (r === ourDoctorOffset && docWarn.isUnregistered) {
           backgrounds[r][cIdx] = UNREGISTERED_OUR_DOCTOR_WARNING_BG;
         }
