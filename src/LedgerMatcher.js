@@ -2113,15 +2113,17 @@ function setupUnrepliedDashboardSheet(ss, baseDate) {
     .setFontWeight('bold')
     .setHorizontalAlignment('center');
 
-  // IFERROR / IFNA による隠蔽を撤廃し、上段KPI($D$5)が0のときだけメッセージ表示。
+  // 外側の IFERROR / IFNA 隠蔽は撤廃し、上段KPI($D$5)が0のときだけメッセージ表示。
+  // 経過日数のみ ISERROR(d) で #REF! 等を透過させつつ、日付変換不能な文字列のときだけ "" にする内側ガードを適用。
   // LET で結合配列を1回だけ定義し、FILTER→HSTACK(優先度,区分,経過日数,表示11列)→SORT→CHOOSECOLS で安全に展開
   const unrepliedListFormula =
     `=IF($D$5=0,"🎉 現在、未返書はありません",LET(` +
     `all,${combinedAllRowsExpr},` +
     `f,FILTER(all,(INDEX(all,0,6)="${forwardStr}")*((INDEX(all,0,14)="${uncreatedStr}")+((INDEX(all,0,14)="")*(INDEX(all,0,15)="")))),` +
+    `d,INDEX(f,0,3),` +
     `prio,ARRAYFORMULA(IF(INDEX(f,0,7)="${inpatientStr}",2,1)),` +
     `cat,ARRAYFORMULA(IF(INDEX(f,0,7)="${inpatientStr}","🏥 入院","🚨 外来・検査")),` +
-    `days,ARRAYFORMULA(IF(INDEX(f,0,3)="","",INT(TODAY()-VALUE(INDEX(f,0,3))))),` +
+    `days,ARRAYFORMULA(IF(ISERROR(d),d,IF(d="","",IFERROR(INT(TODAY()-VALUE(d)),"")))),` +
     `tbl,HSTACK(prio,cat,days,CHOOSECOLS(f,3,7,4,5,9,11,12,13,18,1,19)),` +
     `CHOOSECOLS(SORT(tbl,1,TRUE,4,TRUE),2,3,4,5,6,7,8,9,10,11,12,13,14)))`;
   sheet.getRange(listDataStartRow, 1).setFormula(unrepliedListFormula);

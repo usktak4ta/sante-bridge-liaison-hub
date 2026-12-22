@@ -696,13 +696,6 @@ function runScheduledUnrepliedReminder() {
 }
 
 /**
- * 未返書定期リマインドのエイリアスエントリポイント
- */
-function runUnrepliedReminderBatch() {
-  return runScheduledUnrepliedReminder();
-}
-
-/**
  * メニュー「📢 未返書リストを今すぐ通知（LINE WORKS / Slack）」から呼び出される手動実行関数
  */
 function sendUnrepliedRemindersManual() {

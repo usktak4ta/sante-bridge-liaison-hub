@@ -1881,10 +1881,10 @@ function recordPass(category, description) {
   assert.strictEqual(inputSheet.getRange(4, 4).getValue(), '', '左詰め後に空いたD列(col 4)の4行目ステータスがクリアされること');
   assert.strictEqual(inputSheet.getRange(7, 4).getValue(), '', '左詰め後に空いたD列(col 4)の患者氏名がクリアされること');
   assert.strictEqual(inputSheet.getRange(5, 4).getNote(), '', '左詰め後に空いたD列(col 4)のセルNoteがクリアされること');
-  assert.strictEqual(inputSheet.getRange(15, 4).getValue(), '', '左詰め後に空いたD列(col 4)の15行目が完全白紙化されFALSEが残らないこと');
-  assert.strictEqual(inputSheet.getRange(17, 4).getValue(), '', '左詰め後に空いたD列(col 4)の17行目が完全白紙化されFALSEが残らないこと');
-  assert.strictEqual(inputSheet.getRange(15, 4).hasCheckbox(), false, '左詰め後に空いたD列(col 4)の15行目チェックボックスが消去されていること');
-  assert.strictEqual(inputSheet.getRange(17, 4).hasCheckbox(), false, '左詰め後に空いたD列(col 4)の17行目チェックボックスが消去されていること');
+  assert.strictEqual(inputSheet.getRange(15, 4).getValue(), false, '左詰め後に空いた標準範囲D列(col 4)の15行目チェックボックスが false であること');
+  assert.strictEqual(inputSheet.getRange(17, 4).getValue(), false, '左詰め後に空いた標準範囲D列(col 4)の17行目チェックボックスが false であること');
+  assert.strictEqual(inputSheet.getRange(15, 4).hasCheckbox(), true, '左詰め後に空いた標準範囲D列(col 4)の15行目に実チェックボックスが維持されていること');
+  assert.strictEqual(inputSheet.getRange(17, 4).hasCheckbox(), true, '左詰め後に空いた標準範囲D列(col 4)の17行目に実チェックボックスが維持されていること');
   const lastToast = state.activeSpreadsheet.toasts[state.activeSpreadsheet.toasts.length - 1];
   assert(
     lastToast &&
@@ -2358,14 +2358,14 @@ function recordPass(category, description) {
   );
   assert.strictEqual(inputSheetC.getRange(15, 4).getValue(), false, '左詰め後のD列15行目チェックボックスが false で保たれること');
 
-  // E列(col 5)〜I列(col 9)は完全白紙化され、FALSE残骸・チェックボックス・入力規則・罫線が残らないこと
+  // E列(col 5)〜I列(col 9)は標準入力範囲（C〜L列）内のため、値が空・実チェックボックスが false で維持されていること
   for (let col = 5; col <= 9; col++) {
     assert.strictEqual(inputSheetC.getRange(4, col).getValue(), '', `左詰め後に空いた列(col ${col})の4行目が空であること`);
     assert.strictEqual(inputSheetC.getRange(7, col).getValue(), '', `左詰め後に空いた列(col ${col})の7行目が空であること`);
-    assert.strictEqual(inputSheetC.getRange(15, col).getValue(), '', `左詰め後に空いた列(col ${col})の15行目が完全白紙でFALSEが残らないこと`);
-    assert.strictEqual(inputSheetC.getRange(17, col).getValue(), '', `左詰め後に空いた列(col ${col})の17行目が完全白紙でFALSEが残らないこと`);
-    assert.strictEqual(inputSheetC.getRange(15, col).hasCheckbox(), false, `左詰め後に空いた列(col ${col})の15行目チェックボックスが消去されていること`);
-    assert.strictEqual(inputSheetC.getRange(17, col).hasCheckbox(), false, `左詰め後に空いた列(col ${col})の17行目チェックボックスが消去されていること`);
+    assert.strictEqual(inputSheetC.getRange(15, col).getValue(), false, `左詰め後に空いた標準範囲列(col ${col})の15行目チェックボックスが false であること`);
+    assert.strictEqual(inputSheetC.getRange(17, col).getValue(), false, `左詰め後に空いた標準範囲列(col ${col})の17行目チェックボックスが false であること`);
+    assert.strictEqual(inputSheetC.getRange(15, col).hasCheckbox(), true, `左詰め後に空いた標準範囲列(col ${col})の15行目に実チェックボックスが維持されていること`);
+    assert.strictEqual(inputSheetC.getRange(17, col).hasCheckbox(), true, `左詰め後に空いた標準範囲列(col ${col})の17行目に実チェックボックスが維持されていること`);
   }
 
   recordPass(
@@ -2567,10 +2567,10 @@ function recordPass(category, description) {
     state.menuItems.some(
       (m) =>
         m.menu === '⚙️ 初期設定・メンテナンス' &&
-        m.label === '🗑️ 入力シートの手動フルリセット' &&
+        m.label === '🔄 入力シートの全リセット（未処理列も消去）' &&
         m.fnName === 'resetInputSheetAllColumns'
     ),
-    'onOpen の「⚙️ 初期設定・メンテナンス」に「🗑️ 入力シートの手動フルリセット」が格納されていること'
+    'onOpen の「⚙️ 初期設定・メンテナンス」に既存表示名「🔄 入力シートの全リセット（未処理列も消去）」が格納されていること'
   );
   assert(
     state.menuItems.some(
@@ -2767,31 +2767,31 @@ function recordPass(category, description) {
   assert.strictEqual(inputSheetT2.getRange('C2').getValue(), '{"dummy":"paste"}', 'NO選択時はC2が消えないこと');
   assert.strictEqual(inputSheetT2.getRange(7, 3).getValue(), '山田太郎', 'NO選択時はデータ列が消えないこと');
 
-  // (b) YES を選んだ場合: C2:C3 と全データ列（未処理列含む）が値・FALSE・背景色・罫線・入力規則・Noteまで完全白紙化され、kintone/台帳は呼ばれないこと
+  // (b) YES を選んだ場合: C2:C3 と全データ列（未処理列含む）の値・背景色・Noteが消え、標準範囲C〜L列は15/17行目実チェックボックスfalse・8行目6択を維持し、kintone/台帳は呼ばれないこと
   state.uiAlertResponse = 'YES';
   const resetYesRes = sandbox.resetInputSheetAllColumns(state.activeSpreadsheet);
   assert.strictEqual(resetYesRes.reset, true, 'YES選択時は reset: true が返ること');
   assert.strictEqual(resetYesRes.clearedColumnCount, 3, '3列すべて消去されること');
-  assert.strictEqual(resetYesRes.validatedColumnCount, 0, '手動フルリセット後は空列へ入力規則を残さないこと');
+  assert.strictEqual(resetYesRes.validatedColumnCount, 10, '標準範囲C〜L列（10列）の入力規則が維持されること');
   assert.strictEqual(inputSheetT2.getRange('C2').getValue(), '', 'C2がクリアされること');
   for (let col = 3; col <= 12; col++) {
     assert.strictEqual(inputSheetT2.getRange(4, col).getValue(), '', `col ${col} の4行目ステータスが空であること`);
     assert.strictEqual(inputSheetT2.getRange(4, col).getBackground(), '', `col ${col} の4行目背景色がクリアされていること`);
     assert.strictEqual(inputSheetT2.getRange(7, col).getValue(), '', `col ${col} の7行目患者氏名が空であること`);
     assert.strictEqual(inputSheetT2.getRange(10, col).getNote(), '', `col ${col} の10行目Noteがクリアされていること`);
-    assert.strictEqual(inputSheetT2.getRange(15, col).getValue(), '', `col ${col} の15行目が完全白紙化されFALSEが残らないこと`);
-    assert.strictEqual(inputSheetT2.getRange(17, col).getValue(), '', `col ${col} の17行目が完全白紙化されFALSEが残らないこと`);
-    assert.strictEqual(inputSheetT2.getRange(15, col).hasCheckbox(), false, `col ${col} の15行目チェックボックスが消去されていること`);
-    assert.strictEqual(inputSheetT2.getRange(17, col).hasCheckbox(), false, `col ${col} の17行目チェックボックスが消去されていること`);
-    assert.strictEqual(inputSheetT2.getRange(8, col).getDataValidation(), null, `col ${col} の8行目入力規則が完全白紙化されていること`);
-    assert.strictEqual(inputSheetT2.getRange(8, col).hasBorder(), false, `col ${col} の罫線が消去されていること`);
+    assert.strictEqual(inputSheetT2.getRange(15, col).getValue(), false, `col ${col} の15行目チェックボックスが false であること`);
+    assert.strictEqual(inputSheetT2.getRange(17, col).getValue(), false, `col ${col} の17行目チェックボックスが false であること`);
+    assert.strictEqual(inputSheetT2.getRange(15, col).hasCheckbox(), true, `col ${col} の15行目に実チェックボックスが維持されていること`);
+    assert.strictEqual(inputSheetT2.getRange(17, col).hasCheckbox(), true, `col ${col} の17行目に実チェックボックスが維持されていること`);
+    const vRule = inputSheetT2.getRange(8, col).getDataValidation();
+    assert(vRule && vRule.listValues.length === 6, `col ${col} の8行目プルダウンが6択に維持されていること`);
   }
   assert.strictEqual(state.httpRequests.length, 0, 'フルリセット時にkintone通信が一切発生しないこと');
   assert.strictEqual(ledgerSheetT2.getLastRow(), ledgerRowsBeforeT2, 'フルリセット時に年度別台帳が一切変更されないこと');
 
   recordPass(
     'タスク2 入力シートの手動フルリセット',
-    'resetInputSheetAllColumns で確認YES時にC2:C3・未処理列を含む全データ列を値/FALSE/背景色/罫線/入力規則/Noteまで完全白紙化し、NO時は保持されること'
+    'resetInputSheetAllColumns で確認YES時にC2:C3・未処理列を含む全データ列の値/背景色/Noteを消去し、標準範囲C〜L列は15・17行目実チェックボックスfalse＋プルダウンを維持し、NO時は保持されること'
   );
 
   // [タスク3] setupAllSheets で既存列の値・Note・チェック状態を消さずに8行目を6択へ更新する
@@ -3471,10 +3471,10 @@ function recordPass(category, description) {
     assert.strictEqual(inputSheet.getRange(4, 5).getValue(), '', 'クリアされたE列の4行目が空であること');
     assert.strictEqual(inputSheet.getRange(7, 5).getValue(), '', 'クリアされたE列の患者氏名が空であること');
     assert.strictEqual(inputSheet.getRange(18, 5).getNote(), '', 'クリアされたE列のNoteが消去されていること');
-    assert.strictEqual(inputSheet.getRange(15, 5).getValue(), '', 'クリアされたE列の15行目が完全白紙化されFALSEが残らないこと');
-    assert.strictEqual(inputSheet.getRange(17, 5).getValue(), '', 'クリアされたE列の17行目が完全白紙化されFALSEが残らないこと');
-    assert.strictEqual(inputSheet.getRange(15, 5).hasCheckbox(), false, 'クリアされたE列の15行目チェックボックスが消去されていること');
-    assert.strictEqual(inputSheet.getRange(17, 5).hasCheckbox(), false, 'クリアされたE列の17行目チェックボックスが消去されていること');
+    assert.strictEqual(inputSheet.getRange(15, 5).getValue(), false, 'クリアされた標準範囲E列の15行目チェックボックスが false であること');
+    assert.strictEqual(inputSheet.getRange(17, 5).getValue(), false, 'クリアされた標準範囲E列の17行目チェックボックスが false であること');
+    assert.strictEqual(inputSheet.getRange(15, 5).hasCheckbox(), true, 'クリアされた標準範囲E列の15行目に実チェックボックスが維持されていること');
+    assert.strictEqual(inputSheet.getRange(17, 5).hasCheckbox(), true, 'クリアされた標準範囲E列の17行目に実チェックボックスが維持されていること');
     assert.strictEqual(state.httpRequests.length, 0, '消込先なしクリア時にkintone通信が発生しないこと');
     assert.strictEqual(ledgerSheet.getLastRow(), ledgerRowsBefore, '消込先なしクリア時に台帳が変更されないこと');
 
@@ -4789,15 +4789,16 @@ function recordPass(category, description) {
     assert(
       unrepliedFormula.includes('FILTER') &&
         unrepliedFormula.includes('SORT') &&
-        unrepliedFormula.includes('IF($D$5=0,') &&
-        !unrepliedFormula.includes('IFERROR') &&
+        unrepliedFormula.startsWith('=IF($D$5=0,"🎉 現在、未返書はありません",LET(') &&
+        !unrepliedFormula.startsWith('=IFERROR(') &&
         !unrepliedFormula.includes('IFNA') &&
+        unrepliedFormula.includes('IF(ISERROR(d),d,IF(d="","",IFERROR(INT(TODAY()-VALUE(d)),"")))') &&
         unrepliedFormula.includes(ledgerSheetName) &&
         unrepliedFormula.includes('🚨 外来・検査') &&
         unrepliedFormula.includes('🏥 入院') &&
         unrepliedFormula.includes('TODAY()') &&
         unrepliedFormula.includes('🎉 現在、未返書はありません'),
-      `A${listDataRow}にIFERROR/IFNA不使用かつ外来・検査優先・受診日昇順のLET/FILTER/SORT動的数式と0件時メッセージが設定されていること`
+      `A${listDataRow}に外側IFERROR/IFNA不使用＋経過日数のみISERROR透過＆不正日付ガード付きLET/FILTER/SORT動的数式と0件時メッセージが設定されていること`
     );
 
     const unsentFaxFormula = dashSheet.getRange(listDataRow, 15).getFormula();
@@ -5482,15 +5483,15 @@ function recordPass(category, description) {
     );
     assert.strictEqual(inputSheet.getRange(20, 4).getValue(), '', '元のD列20行目が漏れなくクリアされること');
 
-    // 手動フルリセット（YES）で20行目も値・入力規則含め完全白紙化されること
+    // 手動フルリセット（YES）で20行目の値は消去され、標準範囲C列には7択プルダウンが再適用されること
     state.uiAlertResponse = 'YES';
     const resetRes = sandbox.resetInputSheetAllColumns(ss);
     assert.strictEqual(resetRes.reset, true);
     assert.strictEqual(inputSheet.getRange(20, 3).getValue(), '', '全リセットで20行目の値も消去されること');
-    assert.strictEqual(
-      inputSheet.getRange(20, 3).getDataValidation(),
-      null,
-      '全リセット後に20行目の入力規則も完全白紙化されること（次回JSON展開時に再付与）'
+    assert.deepStrictEqual(
+      Array.from(inputSheet.getRange(20, 3).getDataValidation().listValues),
+      Array.from(santeConfig14.KINTONE.REFERRAL_DEPT_OPTIONS),
+      '全リセット後に標準範囲C列の20行目へ7択プルダウンが維持されること'
     );
 
     // 既存18列台帳（S1空・A2:R2に既存データあり）への setupAllSheets 非破壊補完テスト
@@ -5600,7 +5601,14 @@ function recordPass(category, description) {
 
     const unrepliedSingle = dashSingle.getRange(23, 1).getFormula();
     const faxSingle = dashSingle.getRange(23, 15).getFormula();
-    assert(!unrepliedSingle.includes('IFERROR') && !unrepliedSingle.includes('IFNA'), '未返書一覧数式にIFERROR/IFNAが含まれないこと');
+    assert(
+      !unrepliedSingle.startsWith('=IFERROR(') &&
+        !unrepliedSingle.includes('IFNA') &&
+        (unrepliedSingle.match(/IFERROR\(/g) || []).length === 1 &&
+        unrepliedSingle.includes('d,INDEX(f,0,3)') &&
+        unrepliedSingle.includes('IF(ISERROR(d),d,IF(d="","",IFERROR(INT(TODAY()-VALUE(d)),"")))'),
+      '未返書一覧数式は外側IFERROR/IFNA不使用かつ経過日数のみISERROR透過＋不正日付変換失敗時の内側IFERROR("","")を持つこと'
+    );
     assert(!faxSingle.includes('IFERROR') && !faxSingle.includes('IFNA'), 'FAX未送信一覧数式にIFERROR/IFNAが含まれないこと');
     assert(unrepliedSingle.startsWith('=IF($D$5=0,"🎉 現在、未返書はありません",LET(all,'), '未返書一覧がIF($D$5=0,...,LET(...))形式であること');
     assert(faxSingle.startsWith('=IF($D$8=0,"✅ 未送信の第一報FAXはありません",LET(all,'), 'FAX未送信一覧がIF($D$8=0,...,LET(...))形式であること');
@@ -5651,9 +5659,11 @@ function recordPass(category, description) {
     assert(
       unrepliedTwo.includes(`LET(all,${expectedVstack},f,FILTER(all,`) &&
         unrepliedTwo.match(/FILTER\(/g).length === 1 &&
-        !unrepliedTwo.includes('IFERROR') &&
-        !unrepliedTwo.includes('IFNA'),
-      '未返書一覧がHSTACK(行数一致台帳名配列)→VSTACK先結合→LET＋1回FILTER/SORT構造でIFERROR/IFNAなしであること'
+        !unrepliedTwo.startsWith('=IFERROR(') &&
+        !unrepliedTwo.includes('IFNA') &&
+        (unrepliedTwo.match(/IFERROR\(/g) || []).length === 1 &&
+        unrepliedTwo.includes('IF(ISERROR(d),d,IF(d="","",IFERROR(INT(TODAY()-VALUE(d)),"")))'),
+      '2年度未返書一覧がHSTACK(行数一致台帳名配列)→VSTACK先結合→LET＋1回FILTER/SORT構造で、外側IFERROR/IFNAなし＋経過日数のみISERROR透過＆不正日付ガードを持つこと'
     );
     assert(
       faxTwo.includes(`LET(all,${expectedVstack},f,FILTER(all,INDEX(all,0,17)="未送信"),SORT(CHOOSECOLS(f,3,7,4,5,9,13,16,1,19),1,TRUE))`) &&
@@ -5722,12 +5732,12 @@ function recordPass(category, description) {
       'executeBatchProcess 経由でもダッシュボード年度ズレが自動修復されること'
     );
 
-    // 定期リマインドエイリアス runUnrepliedReminderBatch でも年度ズレが自動修復されること
+    // 定期リマインド runScheduledUnrepliedReminder でも年度ズレが自動修復されること
     dashAuto.getRange(9, 3).setValue('基準年度: 2023年度（2023年度_連携台帳のみ）');
-    sandbox.runUnrepliedReminderBatch();
+    sandbox.runScheduledUnrepliedReminder();
     assert(
       String(dashAuto.getRange(9, 3).getValue()).includes(`基準年度: ${sandbox.getFiscalYear()}年度`),
-      'runUnrepliedReminderBatch 経由でもダッシュボード年度ズレが自動修復されること'
+      'runScheduledUnrepliedReminder 経由でもダッシュボード年度ズレが自動修復されること'
     );
 
     // 施設マスター定期同期 runScheduledFacilityMasterSync でも年度ズレが自動修復されること
@@ -5769,8 +5779,8 @@ function recordPass(category, description) {
     assert.strictEqual(isolatedRes.reason, 'ERROR_ISOLATED', '例外発生時も呼び出し元へ送出せず安全隔離されること');
 
     recordPass(
-      'PR#15① 年度跨ぎダッシュボード・IFERROR/IFNA撤廃・4月1日自動作成・年度ズレ追従',
-      'IFERROR/IFNA完全撤去・IF(件数=0,...)化・単年度/2年度(HSTACK→VSTACK→LET+1回FILTER/SORT+COUNTIFS合算)・左右非衝突(A:M / N余白 / O:W)・当年度自動作成・年度ズレ自動再構築(try/catch隔離)がすべて正常動作すること'
+      'PR#15① 年度跨ぎダッシュボード・外側IFERROR/IFNA撤廃＋経過日数ガード・4月1日自動作成・年度ズレ追従',
+      '外側IFERROR/IFNA撤去・IF(件数=0,...)化・経過日数のみISERROR透過＆不正日付ガード・単年度/2年度(HSTACK→VSTACK→LET+1回FILTER/SORT+COUNTIFS合算)・左右非衝突(A:M / N余白 / O:W)・当年度自動作成・年度ズレ自動再構築(try/catch隔離)がすべて正常動作すること'
     );
   }
 
@@ -5901,75 +5911,129 @@ function recordPass(category, description) {
     assert.strictEqual(inputSheet.getRange(14, 3).getDataValidation().listValues.length, 13, '残存C列の14行目医師プルダウンが復元されること');
     assert.strictEqual(inputSheet.getRange(8, 3).hasBorder(), true, '残存C列の罫線が維持されること');
 
-    // 空いた右側列（D〜L列: col 4〜12）は全行（4〜20行目）が完全白紙であること
-    const assertColumnCompletelyBlank = (sheetObj, colIdx, contextLabel) => {
+    // ヘルパー①: 標準入力範囲（C〜L列: col 3〜12）の空き列がクリーンな手入力テンプレートになっていること
+    const assertStandardZoneClean = (sheetObj, colIdx, contextLabel) => {
       for (let r = 4; r <= 20; r++) {
         const cell = sheetObj.getRange(r, colIdx);
-        assert.strictEqual(cell.getValue(), '', `${contextLabel} col=${colIdx} row=${r} の値が空文字（FALSE残骸なし）であること`);
-        assert.strictEqual(cell.getNote(), '', `${contextLabel} col=${colIdx} row=${r} のメモが空であること`);
-        assert.strictEqual(cell.getBackground(), '', `${contextLabel} col=${colIdx} row=${r} の背景色が空であること`);
-        assert.strictEqual(cell.getDataValidation(), null, `${contextLabel} col=${colIdx} row=${r} の入力規則が空であること`);
-        assert.strictEqual(cell.hasCheckbox(), false, `${contextLabel} col=${colIdx} row=${r} のチェックボックスが消去されていること`);
-        assert.strictEqual(cell.hasBorder(), false, `${contextLabel} col=${colIdx} row=${r} の罫線が消去されていること`);
+        assert.strictEqual(cell.getNote(), '', `${contextLabel} 標準列 col=${colIdx} row=${r} のメモが空であること`);
+        assert.strictEqual(cell.getBackground(), '', `${contextLabel} 標準列 col=${colIdx} row=${r} の背景色が空であること`);
+        assert.strictEqual(cell.hasBorder(), true, `${contextLabel} 標準列 col=${colIdx} row=${r} の標準枠線が維持されていること`);
+        if (r === 15 || r === 17) {
+          assert.strictEqual(cell.getValue(), false, `${contextLabel} 標準列 col=${colIdx} row=${r} の実チェックボックス値が false であること`);
+          assert.strictEqual(cell.hasCheckbox(), true, `${contextLabel} 標準列 col=${colIdx} row=${r} に実チェックボックスが維持されていること`);
+          assert(
+            cell.getDataValidation() && cell.getDataValidation().criteriaType === 'CHECKBOX',
+            `${contextLabel} 標準列 col=${colIdx} row=${r} に CHECKBOX 検証が維持されていること`
+          );
+        } else {
+          assert.strictEqual(cell.getValue(), '', `${contextLabel} 標準列 col=${colIdx} row=${r} の値が空文字であること`);
+        }
+      }
+      assert.strictEqual(sheetObj.getRange(8, colIdx).getDataValidation().listValues.length, 6, `${contextLabel} 標準列 col=${colIdx} 8行目6択プルダウン維持`);
+      assert.strictEqual(sheetObj.getRange(9, colIdx).getDataValidation().listValues.length, 3, `${contextLabel} 標準列 col=${colIdx} 9行目3択プルダウン維持`);
+      assert.strictEqual(sheetObj.getRange(13, colIdx).getDataValidation().listValues.length, 5, `${contextLabel} 標準列 col=${colIdx} 13行目5択プルダウン維持`);
+      assert.strictEqual(sheetObj.getRange(14, colIdx).getDataValidation().listValues.length, 13, `${contextLabel} 標準列 col=${colIdx} 14行目13名プルダウン維持`);
+      assert.strictEqual(sheetObj.getRange(20, colIdx).getDataValidation().listValues.length, 7, `${contextLabel} 標準列 col=${colIdx} 20行目7択プルダウン維持`);
+    };
+
+    // ヘルパー②: 拡張列（M列以降: col 13〜）が値・FALSE・背景・罫線・入力規則・メモまで完全白紙であること
+    const assertExtendedZoneBlank = (sheetObj, colIdx, contextLabel) => {
+      for (let r = 4; r <= 20; r++) {
+        const cell = sheetObj.getRange(r, colIdx);
+        assert.strictEqual(cell.getValue(), '', `${contextLabel} 拡張列 col=${colIdx} row=${r} の値が空文字（FALSE残骸なし）であること`);
+        assert.strictEqual(cell.getNote(), '', `${contextLabel} 拡張列 col=${colIdx} row=${r} のメモが空であること`);
+        assert.strictEqual(cell.getBackground(), '', `${contextLabel} 拡張列 col=${colIdx} row=${r} の背景色が空であること`);
+        assert.strictEqual(cell.getDataValidation(), null, `${contextLabel} 拡張列 col=${colIdx} row=${r} の入力規則が空であること`);
+        assert.strictEqual(cell.hasCheckbox(), false, `${contextLabel} 拡張列 col=${colIdx} row=${r} のチェックボックスが消去されていること`);
+        assert.strictEqual(cell.hasBorder(), false, `${contextLabel} 拡張列 col=${colIdx} row=${r} の罫線が消去されていること`);
       }
     };
+
+    // 空いた標準列（D〜L列: col 4〜12）はクリーンな手入力テンプレート維持
     for (let col = 4; col <= 12; col++) {
-      assertColumnCompletelyBlank(inputSheet, col, '左詰め後の空き右側列');
+      assertStandardZoneClean(inputSheet, col, '左詰め後の空き標準列');
     }
 
-    // 残列0件時の完全白紙化（C列も完了扱いで全クリアした場合）
+    // 残列0件時の2ゾーン確認（M〜N列へ拡張展開してから全クリア）
     inputSheet.getRange(4, 3).setValue('✅ kintone反映済');
     inputSheet.getRange(17, 3).setValue(true);
-    const clearAllRes = sandbox.clearCompletedColumns();
-    assert.strictEqual(clearAllRes.clearedCount, 1);
-    assert.strictEqual(clearAllRes.remainingCount, 0);
+    sandbox.clearCompletedColumns();
+    // 12件展開して C〜N列（col 3〜14: うち M=13, N=14 が拡張列）まで使用した状態を作成
+    const bulk12 = Array.from({ length: 12 }, (_, i) => ({
+      受診日: '2026-10-31',
+      患者ID: `996${String(i + 1).padStart(2, '0')}`,
+      患者氏名: `ダミー拡張検証${i + 1}`,
+      連携フェーズ: '報告書・お手紙',
+      '受入・送出形態': '外来',
+      連携先施設名: 'ダミー完全一致病院',
+    }));
+    sandbox.expandJsonAndMatchLedger(JSON.stringify(bulk12), ssClear);
+    assert.strictEqual(inputSheet.getRange(15, 13).hasCheckbox(), true, '展開直後はM列(col 13)にもチェックボックスがあること');
+    assert.strictEqual(inputSheet.getRange(15, 14).hasCheckbox(), true, '展開直後はN列(col 14)にもチェックボックスがあること');
+
+    // 一括実行で12列すべて対象外完了クリア（残列0件）→ C〜L列はクリーンテンプレート、M〜N列は完全白紙
+    sandbox.executeBatchProcess();
     for (let col = 3; col <= 12; col++) {
-      assertColumnCompletelyBlank(inputSheet, col, '残列0件クリア後');
+      assertStandardZoneClean(inputSheet, col, '12列全クリア(残列0)後の標準列');
+    }
+    for (let col = 13; col <= 14; col++) {
+      assertExtendedZoneBlank(inputSheet, col, '12列全クリア(残列0)後の拡張列');
     }
 
-    // 手動フルリセット後の完全白紙化＆次回展開での正常再付与
-    sandbox.expandJsonAndMatchLedger(
-      JSON.stringify([
-        {
-          受診日: '2026-10-31',
-          患者ID: '99514',
-          患者氏名: 'ダミーリセット前患者',
-          連携フェーズ: '前方（紹介・受入）',
-          '受入・送出形態': '入院',
-          連携先施設名: 'ダミー完全一致病院',
-        },
-      ]),
-      ssClear
-    );
-    state.uiAlertResponse = 'YES';
-    const fullResetRes = sandbox.resetInputSheetAllColumns(ssClear);
-    assert.strictEqual(fullResetRes.reset, true);
-    assert.strictEqual(fullResetRes.validatedColumnCount, 0);
-    for (let col = 3; col <= 12; col++) {
-      assertColumnCompletelyBlank(inputSheet, col, '手動フルリセット後');
-    }
-
-    // 次回JSON展開で必要な1列(C列)のみチェックボックス・プルダウン・罫線が再付与されること
+    // 一部の行だけ入力がある列（備考19行目のみ／メモのみ）が左詰めで消えないこと（指摘③）
     sandbox.expandJsonAndMatchLedger(
       JSON.stringify([
         {
           受診日: '2026-11-01',
-          患者ID: '99515',
-          患者氏名: 'ダミー再展開患者',
-          連携フェーズ: '前方（紹介・受入）',
-          '受入・送出形態': '入院',
+          患者ID: '99701',
+          患者氏名: 'ダミー先頭クリア対象',
+          連携フェーズ: '報告書・お手紙',
+          '受入・送出形態': '外来',
           連携先施設名: 'ダミー完全一致病院',
         },
       ]),
       ssClear
     );
-    assert.strictEqual(inputSheet.getRange(15, 3).hasCheckbox(), true, '再展開後C列15行目にチェックボックスが付与されること');
-    assert.strictEqual(inputSheet.getRange(8, 3).getDataValidation().listValues.length, 6, '再展開後C列8行目に6択プルダウンが付与されること');
-    assertColumnCompletelyBlank(inputSheet, 4, '再展開後の未使用D列');
+    // D列(col 4)に主要5項目空・19行目(備考)のみ入力、E列(col 5)に主要5項目空・10行目Noteのみ入力
+    inputSheet.getRange(19, 4).setValue('ダミー途中入力の備考のみ');
+    inputSheet.getRange(10, 5).setNote('ダミー確認メモのみの列');
+    sandbox.executeBatchProcess(); // C列のみ自動クリア対象
+    assert.strictEqual(
+      inputSheet.getRange(19, 3).getValue(),
+      'ダミー途中入力の備考のみ',
+      '備考(19行目)のみ入力された列が消えずC列へ左詰め保護されること'
+    );
+    assert.strictEqual(
+      inputSheet.getRange(4, 3).getBackground(),
+      '',
+      '4行目ステータスが空の途中入力列に不要な警告背景色が塗られないこと'
+    );
+    assert.strictEqual(
+      inputSheet.getRange(10, 4).getNote(),
+      'ダミー確認メモのみの列',
+      'メモ(Note)のみ入力された列も消えずD列へ左詰め保護されること'
+    );
+    assertStandardZoneClean(inputSheet, 5, '途中入力保護左詰め後の空き標準E列');
+
+    // 手動フルリセット（14列使用状態からYES）→ C〜L列はプルダウン＋実チェックボックスfalse維持、M〜N列は完全白紙化
+    state.uiAlertResponse = 'YES';
+    sandbox.resetInputSheetAllColumns(ssClear);
+    sandbox.expandJsonAndMatchLedger(JSON.stringify(bulk12), ssClear);
+    state.uiAlertResponse = 'YES';
+    const fullResetRes = sandbox.resetInputSheetAllColumns(ssClear);
+    assert.strictEqual(fullResetRes.reset, true);
+    assert.strictEqual(fullResetRes.clearedColumnCount, 12);
+    assert.strictEqual(fullResetRes.validatedColumnCount, 10, '手動フルリセット後は標準C〜L列(10列)のみ入力規則が維持されること');
+    for (let col = 3; col <= 12; col++) {
+      assertStandardZoneClean(inputSheet, col, '手動フルリセット後の標準列');
+    }
+    for (let col = 13; col <= 14; col++) {
+      assertExtendedZoneBlank(inputSheet, col, '手動フルリセット後の拡張列');
+    }
 
     recordPass(
-      'PR#15③ 左詰め2D配列バッチ忠実復元＆空列/残列0/手動フルリセット完全白紙化',
-      '左詰め時に10/14/18行目の背景色・メモ・入力規則・チェックボックスが2D配列バッチで忠実に移設され、空いた右側列・残列0件時・手動フルリセット後の全列に値・FALSE・背景・罫線・入力規則・メモが一切残らないこと'
+      'PR#15③ 2D配列バッチ左詰め・一部入力列保護＆2ゾーンクリア/手動フルリセット（C〜L維持／M以降完全白紙）',
+      '左詰め時に10/14/18行目の背景色・メモ・入力規則・チェックボックスが2D配列バッチで移設され、備考のみ・メモのみの途中列も保護され、空いたC〜L列はプルダウン＋実チェックボックスfalse維持、M列以降は完全白紙化されること'
     );
   }
 
@@ -6092,9 +6156,16 @@ function recordPass(category, description) {
       state.activeSpreadsheet = ssHealth;
       sandbox.setupAllSheets();
 
-      // 秘匿値のセンチネル（出力に1文字でも混入したら即FAIL）
+      // 不要な別名関数 runUnrepliedReminderBatch が削除されていること
+      assert.strictEqual(
+        typeof sandbox.runUnrepliedReminderBatch,
+        'undefined',
+        '不要な別名関数 runUnrepliedReminderBatch が存在しないこと'
+      );
+
+      // 秘匿値のセンチネル（仮値パターンに該当しない実運用形式、出力に1文字でも混入したら即FAIL）
       const secretSentinels = {
-        KINTONE_DOMAIN: 'sentinel-domain-p15.cybozu.com',
+        KINTONE_DOMAIN: 'sentinel-sante99.cybozu.com',
         KINTONE_APP_ID: '195',
         KINTONE_MASTER_APP_ID: '175',
         KINTONE_API_TOKEN: 'SENTINEL_KINTONE_TOKEN_XYZ987',
@@ -6104,7 +6175,7 @@ function recordPass(category, description) {
         SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/TSENTINEL/BSENTINEL/SECRET999',
         LW_CLIENT_ID: 'SENTINEL_LW_CLIENT_333',
         LW_CLIENT_SECRET: 'SENTINEL_LW_SECRET_444',
-        LW_SERVICE_ACCOUNT: 'sentinel-sa-555@example.com',
+        LW_SERVICE_ACCOUNT: 'sentinel-sa-555@sante-clinic.local',
         LW_PRIVATE_KEY: 'SENTINEL_PRIVATE_KEY_PEM_666',
         LW_BOT_ID: '888777',
         LW_REMINDER_TARGET_ID: 'sentinel-room-777',
@@ -6117,39 +6188,86 @@ function recordPass(category, description) {
       ssHealth.getSheetByName(sandbox.getLedgerSheetName()).getRange(2, 4).setValue(phiId);
       ssHealth.getSheetByName(sandbox.getLedgerSheetName()).getRange(2, 5).setValue(phiName);
 
-      // (a) 未設定・未登録・年度不一致を含む異常系診断
-      state.props = { ...secretSentinels, KINTONE_API_TOKEN_MASTER: '', REPORT_OUTPUT_FOLDER_ID: '' };
+      // (a) 未設定・仮値（your-subdomain.cybozu.com / YOUR_... / dummy / xxx）・トリガー0件・年度不一致の異常系診断
+      state.props = {
+        ...secretSentinels,
+        KINTONE_DOMAIN: 'your-subdomain.cybozu.com',
+        KINTONE_API_TOKEN: 'YOUR_API_TOKEN_HERE',
+        KINTONE_API_TOKEN_MASTER: '',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-id',
+        LW_CLIENT_SECRET: 'xxxx',
+      };
       state.triggers = [];
       ssHealth.getSheetByName('📋 未返書・FAX未送信一覧').getRange(9, 3).setValue('基準年度: 2020年度（2020年度_連携台帳のみ）');
       state.uiAlerts = [];
       const unhealthy = sandbox.runSystemHealthCheck(ssHealth);
-      assert.strictEqual(unhealthy.ok, false, '未設定プロパティ・トリガー未登録・年度不一致がある場合は ok: false であること');
+      assert.strictEqual(unhealthy.ok, false, '未設定/仮値・トリガー未登録・年度不一致がある場合は ok: false であること');
       assert.strictEqual(
-        unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN_MASTER').status,
-        '未設定',
-        '未設定プロパティが「未設定」と診断されること'
+        unhealthy.properties.find((p) => p.key === 'KINTONE_DOMAIN').status,
+        '未設定（仮値）',
+        'テンプレート初期値 your-subdomain.cybozu.com が「未設定（仮値）」と判定されること'
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN').status,
+        '未設定（仮値）',
+        'YOUR_... 仮値が「未設定（仮値）」と判定されること'
+      );
+      assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'REPORT_OUTPUT_FOLDER_ID').status,
+        '未設定（仮値）',
+        'dummy 仮値が「未設定（仮値）」と判定されること'
+      );
+      assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'LW_CLIENT_SECRET').status,
+        '未設定（仮値）',
+        'xxxx 仮値が「未設定（仮値）」と判定されること'
+      );
+      assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN_MASTER').status,
+        '未設定',
+        '空プロパティが「未設定」と診断されること'
+      );
+      assert.strictEqual(
+        unhealthy.properties.find((p) => p.key === 'SLACK_WEBHOOK_URL').status,
         '設定済',
-        '設定済プロパティが「設定済」と診断されること'
+        '正規設定済プロパティが「設定済」と診断されること'
       );
       assert.strictEqual(unhealthy.triggers.facilityMasterSync.status, '未登録');
       assert.strictEqual(unhealthy.triggers.unrepliedReminder.status, '未登録');
+      assert.strictEqual(unhealthy.triggers.unrepliedReminder.count, 0);
       assert.strictEqual(unhealthy.sheets.dashboard.status, '不一致');
 
-      // (b) 全項目正常系診断（runUnrepliedReminderBatch トリガー名も認識）
+      // (b) 未返書リマインドトリガーが1件のみ（月・木2本不足）のとき警告判定されること
       state.props = { ...secretSentinels };
       state.triggers = [
         { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
-        { getHandlerFunction: () => 'runUnrepliedReminderBatch' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
       ];
       sandbox.setupUnrepliedDashboardSheet(ssHealth);
+      const partialTriggers = sandbox.runSystemHealthCheck(ssHealth);
+      assert.strictEqual(partialTriggers.ok, false, '未返書リマインドトリガーが1件のみ（月/木2本不足）の場合は ok: false であること');
+      assert.strictEqual(partialTriggers.triggers.unrepliedReminder.registered, false);
+      assert.strictEqual(partialTriggers.triggers.unrepliedReminder.count, 1);
+      assert.strictEqual(
+        partialTriggers.triggers.unrepliedReminder.status,
+        '要確認（1件のみ・月/木2本不足）',
+        '1件のみのとき不足・要確認と明示されること'
+      );
+
+      // (c) 全項目正常系診断（runScheduledUnrepliedReminder が月・木2件揃っている場合）
+      state.props = { ...secretSentinels };
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
       state.uiAlerts = [];
       const healthy = sandbox.runSystemHealthCheck(ssHealth);
-      assert.strictEqual(healthy.ok, true, '全プロパティ設定済・両トリガー登録済・全シート/年度一致時は ok: true であること');
-      assert.strictEqual(healthy.triggers.facilityMasterSync.status, '登録済');
-      assert.strictEqual(healthy.triggers.unrepliedReminder.status, '登録済');
+      assert.strictEqual(healthy.ok, true, '全プロパティ正規設定済・マスター1件＋リマインド2件登録済・全シート/年度一致時は ok: true であること');
+      assert.strictEqual(healthy.triggers.facilityMasterSync.status, '登録済（1件）');
+      assert.strictEqual(healthy.triggers.unrepliedReminder.registered, true);
+      assert.strictEqual(healthy.triggers.unrepliedReminder.count, 2);
+      assert.strictEqual(healthy.triggers.unrepliedReminder.status, '登録済（2件）');
       assert.strictEqual(healthy.sheets.input.status, '一致');
       assert.strictEqual(healthy.sheets.currentLedger.status, '一致');
       assert.strictEqual(healthy.sheets.facilityMaster.status, '一致');
@@ -6162,6 +6280,7 @@ function recordPass(category, description) {
       // 秘匿値・PHI非出力チェック（戻り値JSON・reportText・UIダイアログ全文を走査）
       const combinedOutput = [
         JSON.stringify(unhealthy),
+        JSON.stringify(partialTriggers),
         JSON.stringify(healthy),
         ...state.uiAlerts.map((a) => a.prompt),
       ].join('\n');
@@ -6172,10 +6291,12 @@ function recordPass(category, description) {
           `ヘルスチェック結果に秘匿値 (${k}) が1文字も含まれないこと`
         );
       });
+      assert(!combinedOutput.includes('your-subdomain.cybozu.com'), '仮値そのものも出力に含まれないこと');
+      assert(!combinedOutput.includes('YOUR_API_TOKEN_HERE'), '仮値トークンそのものも出力に含まれないこと');
       assert(!combinedOutput.includes(phiName), 'ヘルスチェック結果に患者氏名PHIが含まれないこと');
       assert(!combinedOutput.includes(phiId), 'ヘルスチェック結果に患者ID PHIが含まれないこと');
 
-      // (c) onOpen カスタムメニュー整理検証
+      // (d) onOpen カスタムメニュー整理検証（既存4件の表示名が main 89ec8a1 と完全一致すること）
       state.menuItems = [];
       state.subMenus = [];
       sandbox.onOpen();
@@ -6185,11 +6306,11 @@ function recordPass(category, description) {
       assert.deepStrictEqual(
         topItems.map((m) => ({ label: m.label, fnName: m.fnName })),
         [
-          { label: '🚀 一括実行（kintone登録・返書消込・第一報生成）', fnName: 'executeBatchProcess' },
+          { label: '🚀 一括実行（第一報生成・kintone連携・台帳反映）', fnName: 'executeBatchProcess' },
           { label: '🔍 全列の5重ロック再照合', fnName: 'reRunFiveLockMatchingForAllColumns' },
           { label: '🧹 送信完了・処理済列のクリア整理', fnName: 'clearCompletedColumns' },
         ],
-        'トップレベル日常操作メニューが指定3項目のみに整理されていること'
+        'トップレベル日常操作メニューが既存表示名維持の3項目へ整理されていること'
       );
       assert.deepStrictEqual(
         topSubMenus.map((s) => s.subMenu),
@@ -6207,9 +6328,9 @@ function recordPass(category, description) {
         ['↕️ 連携台帳を受診日昇順に並び替え', 'sortCurrentLedgerSheetManual'],
         ['🔄 施設マスターをkintoneから今すぐ同期', 'syncFacilityMasterFromKintoneManual'],
         ['⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', 'setupFacilityMasterSyncTrigger'],
-        ['⏰ 未返書リマインド定期実行設定', 'setupReminderScheduleTrigger'],
-        ['📢 未返書リマインド今すぐテスト送信', 'sendUnrepliedRemindersManual'],
-        ['🗑️ 入力シートの手動フルリセット', 'resetInputSheetAllColumns'],
+        ['⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', 'setupReminderScheduleTrigger'],
+        ['📢 未返書リストを今すぐ通知（LINE WORKS / Slack）', 'sendUnrepliedRemindersManual'],
+        ['🔄 入力シートの全リセット（未処理列も消去）', 'resetInputSheetAllColumns'],
         ['📄 第一報Googleドキュメント標準テンプレート生成', 'handleCreateDefaultTemplateMenu'],
         ['🔑 スクリプトプロパティ初期化', 'initScriptPropertiesTemplate'],
         ['🔔 Slack疎通テスト通知', 'testSlackWebhookConnection'],
@@ -6232,8 +6353,8 @@ function recordPass(category, description) {
       assert.strictEqual(migrationItems.length, 4, '過去データ移行系メニュー4項目すべてが維持されていること');
 
       recordPass(
-        'PR#15⑤ システム稼働ヘルスチェック（秘匿値・PHI非出力）＆カスタムメニュー整理',
-        'runSystemHealthCheck が秘匿値・PHIを一切含まずプロパティ/トリガー/シート・年度整合を正確に診断し、onOpen メニューがトップレベル4項目＋メンテナンスサブメニューへ漏れなく整理されていること'
+        'PR#15⑤ 厳密ヘルスチェック（仮値検知・2本トリガー・秘匿値/PHI非出力）＆既存表示名維持メニュー整理',
+        'runSystemHealthCheck が仮値（your-subdomain.cybozu.com等）を未設定（仮値）、リマインド1件のみを不足警告・2件を登録済と判定し秘匿値/PHIゼロ、runUnrepliedReminderBatch非存在、onOpenの既存4表示名がmainと完全一致すること'
       );
     } finally {
       state.props = savedProps;

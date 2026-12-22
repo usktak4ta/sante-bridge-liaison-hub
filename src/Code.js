@@ -26,10 +26,10 @@ function onOpen() {
     .addItem('↕️ 連携台帳を受診日昇順に並び替え', 'sortCurrentLedgerSheetManual')
     .addItem('🔄 施設マスターをkintoneから今すぐ同期', 'syncFacilityMasterFromKintoneManual')
     .addItem('⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', 'setupFacilityMasterSyncTrigger')
-    .addItem('⏰ 未返書リマインド定期実行設定', 'setupReminderScheduleTrigger')
-    .addItem('📢 未返書リマインド今すぐテスト送信', 'sendUnrepliedRemindersManual')
+    .addItem('⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', 'setupReminderScheduleTrigger')
+    .addItem('📢 未返書リストを今すぐ通知（LINE WORKS / Slack）', 'sendUnrepliedRemindersManual')
     .addSeparator()
-    .addItem('🗑️ 入力シートの手動フルリセット', 'resetInputSheetAllColumns')
+    .addItem('🔄 入力シートの全リセット（未処理列も消去）', 'resetInputSheetAllColumns')
     .addItem('📄 第一報Googleドキュメント標準テンプレート生成', 'handleCreateDefaultTemplateMenu')
     .addItem('🔑 スクリプトプロパティ初期化', 'initScriptPropertiesTemplate')
     .addItem('🔔 Slack疎通テスト通知', 'testSlackWebhookConnection')
@@ -37,7 +37,7 @@ function onOpen() {
     .addSubMenu(migrationSubMenu);
 
   ui.createMenu('🏥 SANTE-BRIDGE 連携メニュー')
-    .addItem('🚀 一括実行（kintone登録・返書消込・第一報生成）', 'executeBatchProcess')
+    .addItem('🚀 一括実行（第一報生成・kintone連携・台帳反映）', 'executeBatchProcess')
     .addItem('🔍 全列の5重ロック再照合', 'reRunFiveLockMatchingForAllColumns')
     .addItem('🧹 送信完了・処理済列のクリア整理', 'clearCompletedColumns')
     .addSeparator()
@@ -1473,7 +1473,7 @@ function reRunFiveLockMatchingForAllColumns() {
 
 /**
  * 入力シートの指定列範囲（4〜20行目）を値・メモ・入力規則（チェックボックス含む）・背景色・罫線・表示形式まで
- * 完全に白紙化する（空列への FALSE 書き戻しは一切行わない）
+ * 完全に白紙化する（空列への生テキスト FALSE 書き戻しは一切行わない）
  *
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @param {number} startCol 1-based 開始列
@@ -1500,6 +1500,110 @@ function clearInputColumnRangeCompletely(inputSheet, startCol, numCols) {
 }
 
 /**
+ * 標準入力範囲（C〜L列）内の空き列を、即座に手入力できるクリーンなテンプレート状態に整備する
+ * - 4〜14・16・18〜20行目の値・警告背景・メモは空
+ * - 8/9/13/14/20行目にプルダウン（setAllowInvalid(true)）、5/6行目に '@' 書式、標準罫線を適用
+ * - 15/17行目に実チェックボックス（insertCheckboxes()）を設定したうえで値 false をセット
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
+ * @param {number} startCol 1-based 開始列
+ * @param {number} numCols 列数
+ * @return {number} 実際に適用した列数
+ */
+function applyCleanStandardInputColumns(inputSheet, startCol, numCols) {
+  if (!inputSheet || numCols <= 0) return 0;
+  const maxCols =
+    typeof inputSheet.getMaxColumns === 'function'
+      ? inputSheet.getMaxColumns()
+      : startCol + numCols - 1;
+  const safeNumCols = Math.min(numCols, Math.max(0, maxCols - startCol + 1));
+  if (safeNumCols <= 0) return 0;
+
+  clearInputColumnRangeCompletely(inputSheet, startCol, safeNumCols);
+  applyInputColumnValidations(inputSheet, startCol, safeNumCols);
+
+  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+  const falseRow = [new Array(safeNumCols).fill(false)];
+  inputSheet.getRange(rows.NEED_FIRST_REPORT, startCol, 1, safeNumCols).setValues(falseRow);
+  inputSheet.getRange(rows.FAX_SENT, startCol, 1, safeNumCols).setValues(falseRow);
+  return safeNumCols;
+}
+
+/**
+ * 入力シートの C列以降（4〜20行目）を全行走査し、
+ * クリア対象列（excludedColNumbers）以外で、有効な入力値（15・17行目の未チェック false は除く）
+ * または非空のメモ（Note）が1つ以上ある列番号（1-based 昇順）を漏れなく抽出する。
+ * ※主要5項目が空でも備考（19行目）や担当医師（14行目）のみ入力された列を左詰めで誤消去しないための専用ヘルパー
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
+ * @param {Array<number>|Set<number>} excludedColNumbers クリア対象として除外する1-based列番号
+ * @param {number=} numColsToScan C列から走査する列数
+ * @return {Array<number>} 残存させる1-based列番号配列（昇順）
+ */
+function collectNonEmptyRemainingColumnIndices(inputSheet, excludedColNumbers, numColsToScan) {
+  if (!inputSheet) return [];
+  const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4〜20行目 (17行)
+  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+  const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
+  const faxSentOffset = rows.FAX_SENT - statusRow;
+
+  const excludedSet =
+    excludedColNumbers instanceof Set
+      ? excludedColNumbers
+      : new Set((excludedColNumbers || []).map((n) => Number(n)));
+
+  const lastCol = inputSheet.getLastColumn();
+  const maxCols =
+    typeof inputSheet.getMaxColumns === 'function'
+      ? inputSheet.getMaxColumns()
+      : Math.max(lastCol, startCol + DEFAULT_INPUT_VALIDATION_COLS - 1);
+  const existingCols = lastCol >= startCol ? lastCol - startCol + 1 : 0;
+  const requestedSpan = Math.max(
+    Number(numColsToScan) || 0,
+    existingCols,
+    DEFAULT_INPUT_VALIDATION_COLS
+  );
+  const safeSpan = Math.min(requestedSpan, Math.max(0, maxCols - startCol + 1));
+  if (safeSpan <= 0) return [];
+
+  const scanRange = inputSheet.getRange(statusRow, startCol, totalRows, safeSpan);
+  const allValues = scanRange.getValues();
+  const allNotes = scanRange.getNotes();
+
+  const keepCols = [];
+  for (let c = 0; c < safeSpan; c++) {
+    const colNum = startCol + c;
+    if (excludedSet.has(colNum)) continue;
+
+    let hasMeaningfulContent = false;
+    for (let r = 0; r < totalRows; r++) {
+      const note = String(allNotes[r][c] || '').trim();
+      if (note !== '') {
+        hasMeaningfulContent = true;
+        break;
+      }
+      const val = allValues[r][c];
+      if (r === needReportOffset || r === faxSentOffset) {
+        if (val === true || String(val).toUpperCase() === 'TRUE') {
+          hasMeaningfulContent = true;
+          break;
+        }
+      } else if (String(val !== undefined && val !== null ? val : '').trim() !== '') {
+        hasMeaningfulContent = true;
+        break;
+      }
+    }
+    if (hasMeaningfulContent) {
+      keepCols.push(colNum);
+    }
+  }
+
+  return keepCols;
+}
+
+/**
  * 入力シート上で残存させる列（keepColNumbers）について、
  * 4〜20行目の値・メモ・背景色・表示形式・データ検証を2D配列バッチ読み取りで一括スナップショット化する
  *
@@ -1508,6 +1612,7 @@ function clearInputColumnRangeCompletely(inputSheet, startCol, numCols) {
  * @param {number} numColsToScan C列から走査する列数
  * @return {{
  *   count: number,
+ *   sourceSpanCols: number,
  *   values: Array<Array<*>>,
  *   notes: Array<Array<string>>,
  *   backgrounds: Array<Array<string|null>>,
@@ -1521,9 +1626,10 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
   const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4〜20行目 (17行)
   const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
 
-  if (!keepColNumbers || keepColNumbers.length === 0 || numColsToScan <= 0) {
+  if (!keepColNumbers || keepColNumbers.length === 0) {
     return {
       count: 0,
+      sourceSpanCols: Math.max(0, Number(numColsToScan) || 0),
       values: [],
       notes: [],
       backgrounds: [],
@@ -1533,7 +1639,7 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
   }
 
   const maxKeepCol = Math.max(...keepColNumbers);
-  const spanCols = Math.max(numColsToScan, maxKeepCol - startCol + 1);
+  const spanCols = Math.max(Number(numColsToScan) || 0, maxKeepCol - startCol + 1);
   const fullRange = inputSheet.getRange(statusRow, startCol, totalRows, spanCols);
 
   const allValues = fullRange.getValues();
@@ -1584,7 +1690,11 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
       const rawBg = String(allBackgrounds[r][srcIdx] || '').trim();
       const hasCustomBg = Boolean(rawBg) && rawBg.toLowerCase() !== '#ffffff';
       if (r === 0) {
-        backgrounds[r][dstIdx] = hasCustomBg ? rawBg : getInputStatusCellBackground(syncStatus);
+        backgrounds[r][dstIdx] = hasCustomBg
+          ? rawBg
+          : syncStatus
+            ? getInputStatusCellBackground(syncStatus)
+            : null;
       } else if (r === ourDoctorOffset && !hasCustomBg && docWarn.isUnregistered) {
         backgrounds[r][dstIdx] = UNREGISTERED_OUR_DOCTOR_WARNING_BG;
       } else {
@@ -1604,6 +1714,7 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
 
   return {
     count: remCount,
+    sourceSpanCols: spanCols,
     values: values,
     notes: notes,
     backgrounds: backgrounds,
@@ -1616,7 +1727,9 @@ function buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numColsToSc
  * 残存する未処理列の2Dスナップショットを C列（startCol=3）から左詰めで一括バッチ再配置し、
  * 10行目（施設名警告）・14行目（担当医師警告）・18行目（ターゲット）を含む全行の
  * 値・メモ・背景色・表示形式・入力規則・チェックボックスを忠実に復元する共通ヘルパー。
- * 空いた右側列および残列0件時の全列は値・FALSE・背景・罫線・入力規則・メモまで完全白紙化する。
+ * 空いた列は2ゾーンで整備する：
+ * - 標準入力範囲（C〜L列）: プルダウン＋15・17行目の実チェックボックス(false)＋標準枠線を維持（他行値/警告背景/メモは空）
+ * - 拡張列（M列以降）: 値・FALSE・背景色・罫線・入力規則・メモまで完全白紙化
  *
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @param {Object|Array} snapshotOrLegacy buildRemainingColumns2DSnapshot の戻り値（または旧配列形式）
@@ -1658,7 +1771,9 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
         values[r][cIdx] = cellVal;
         notes[r][cIdx] = colObj.notes[r][0] || '';
         if (r === 0) {
-          backgrounds[r][cIdx] = getInputStatusCellBackground(colObj.syncStatus);
+          backgrounds[r][cIdx] = colObj.syncStatus
+            ? getInputStatusCellBackground(colObj.syncStatus)
+            : null;
         } else if (r === ourDoctorOffset && docWarn.isUnregistered) {
           backgrounds[r][cIdx] = UNREGISTERED_OUR_DOCTOR_WARNING_BG;
         }
@@ -1669,6 +1784,7 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
     });
     snapshot = {
       count: remCount,
+      sourceSpanCols: remCount,
       values: values,
       notes: notes,
       backgrounds: backgrounds,
@@ -1678,6 +1794,7 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
   } else {
     snapshot = snapshotOrLegacy || {
       count: 0,
+      sourceSpanCols: 0,
       values: [],
       notes: [],
       backgrounds: [],
@@ -1686,20 +1803,23 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
     };
   }
 
-  // C列以降のクリア対象範囲（setupAllSheetsで書式付与された予備列も含め）を完全白紙化
-  const colsToBlank = Math.max(numColsToClear || 0, DEFAULT_INPUT_VALIDATION_COLS);
+  // 1. まずクリア対象全域（C〜L列＋M列以降の使用済み拡張列すべて）を完全白紙化
+  const colsToBlank = Math.max(
+    numColsToClear || 0,
+    snapshot.sourceSpanCols || 0,
+    DEFAULT_INPUT_VALIDATION_COLS
+  );
   clearInputColumnRangeCompletely(inputSheet, startCol, colsToBlank);
 
+  // 2. 残存列を C列から2D配列バッチで忠実に復元
   const remCount = snapshot.count || 0;
   if (remCount > 0) {
-    // 残存列数分だけ標準プルダウン・チェックボックス・罫線・@書式を適用
     applyInputColumnValidations(inputSheet, startCol, remCount);
 
     const targetRange = inputSheet.getRange(statusRow, startCol, totalRows, remCount);
     const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
     const faxSentOffset = rows.FAX_SENT - statusRow;
 
-    // 既存データ検証（チェックボックス・プルダウン等）を標準ルールとマージして2Dバッチ復元
     const defaultValidations =
       typeof targetRange.getDataValidations === 'function'
         ? targetRange.getDataValidations()
@@ -1730,13 +1850,21 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
       .setHorizontalAlignment('center')
       .setFontWeight('bold');
   }
-  // ※空いた右側列・残列0件時の全列には FALSE・チェックボックス・プルダウン・罫線・背景・メモを一切残さない
+
+  // 3. 空いた列のうち標準入力範囲（C〜L列: col 3〜12）は即手入力できるクリーンテンプレートへ整える
+  //    ※拡張列（M列以降: col 13〜）は手順1の完全白紙化のまま維持（FALSE残骸・罫線・入力規則ゼロ）
+  const standardEndCol = startCol + DEFAULT_INPUT_VALIDATION_COLS - 1; // 12 (L列)
+  const emptyStdStartCol = startCol + remCount;
+  if (emptyStdStartCol <= standardEndCol) {
+    const emptyStdCount = standardEndCol - emptyStdStartCol + 1;
+    applyCleanStandardInputColumns(inputSheet, emptyStdStartCol, emptyStdCount);
+  }
 }
 
 /**
  * 一括実行（executeBatchProcess）で kintone 送信および年度別連携台帳への反映が成功した列（または登録対象外完了列）について、
- * 残存する未処理列を2D配列バッチ処理で C列開始へ左詰め復元し、
- * 空いた右側列（または残列0件時の全列）および C2:C3 貼付セルを完全白紙化する
+ * 一部の行だけ入力がある列も含めて残存列を2D配列バッチ処理で C列開始へ左詰め復元し、
+ * C〜L列の空き列はクリーンな入力テンプレート維持・M列以降の空き列は完全白紙化する
  *
  * @param {GoogleAppsScript.Spreadsheet.Sheet=} inputSheet
  * @param {Array<number>} syncedColNumbers 今回完了した1-based列番号配列
@@ -1761,14 +1889,11 @@ function clearSyncedInputColumnsAfterBatch(inputSheet, syncedColNumbers) {
   }
 
   const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
-  const syncedSet = new Set(uniqueCols);
-  const allColsBefore = readAllInputColumns(sheet);
-  const keepColNumbers = allColsBefore
-    .filter((colData) => !syncedSet.has(colData.colNumber))
-    .map((colData) => colData.colNumber);
-
   const maxCol = Math.max(sheet.getLastColumn(), ...uniqueCols);
   const numColsToClear = maxCol >= startCol ? maxCol - startCol + 1 : 0;
+
+  // 備考のみ・担当医師のみ・メモのみの列も誤消去しないよう4〜20行目全行走査で残存列を抽出
+  const keepColNumbers = collectNonEmptyRemainingColumnIndices(sheet, uniqueCols, numColsToClear);
   const snapshot = buildRemainingColumns2DSnapshot(sheet, keepColNumbers, numColsToClear);
   rewriteRemainingInputColumnsLeft(sheet, snapshot, numColsToClear);
 
@@ -1784,7 +1909,8 @@ function clearSyncedInputColumnsAfterBatch(inputSheet, syncedColNumbers) {
  * 【要件B-4: 送信完了列のクリア機能】
  * 17行目 `✅ FAX送信完了` がチェックされた列、または
  * 15行目 `📝 第一報作成` が FALSE かつ kintone反映が完了した列（および登録対象外列）を安全にクリアし、
- * 未完了の列を2D配列バッチ処理で左詰め（C列開始）に整理し、空いた右側列を完全白紙化する
+ * 未完了の列（一部行のみ入力・メモあり列を含む）を2D配列バッチ処理で左詰め整理する。
+ * 空いたC〜L列は入力テンプレート維持、M列以降は完全白紙化する。
  *
  * @return {{clearedCount: number, remainingCount: number}}
  */
@@ -1801,8 +1927,7 @@ function clearCompletedColumns() {
   }
 
   const columns = readAllInputColumns(inputSheet);
-  const keepColNumbers = [];
-  let clearedCount = 0;
+  const clearedColNumbers = [];
 
   columns.forEach((colData) => {
     const isSynced =
@@ -1815,13 +1940,11 @@ function clearCompletedColumns() {
       (!colData.needFirstReport && isSynced);
 
     if (canClear) {
-      clearedCount++;
-    } else {
-      keepColNumbers.push(colData.colNumber);
+      clearedColNumbers.push(colData.colNumber);
     }
   });
 
-  if (clearedCount === 0) {
+  if (clearedColNumbers.length === 0) {
     ss.toast(
       'クリア条件（kintone反映済 かつ FAX送信完了 または 第一報不要）を満たす列がありません。',
       'ℹ️ 列整理',
@@ -1831,17 +1954,22 @@ function clearCompletedColumns() {
   }
 
   const numExistingCols = lastCol - startCol + 1;
+  const keepColNumbers = collectNonEmptyRemainingColumnIndices(
+    inputSheet,
+    clearedColNumbers,
+    numExistingCols
+  );
   const snapshot = buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numExistingCols);
   rewriteRemainingInputColumnsLeft(inputSheet, snapshot, numExistingCols);
 
   ss.toast(
-    `完了済みの ${clearedCount}列 をクリアし、未完了 ${keepColNumbers.length}列 を左詰め整理しました。`,
+    `完了済みの ${clearedColNumbers.length}列 をクリアし、未完了 ${keepColNumbers.length}列 を左詰め整理しました。`,
     '🧹 列クリア完了',
     6
   );
 
   return {
-    clearedCount: clearedCount,
+    clearedCount: clearedColNumbers.length,
     remainingCount: keepColNumbers.length,
   };
 }
@@ -1849,7 +1977,7 @@ function clearCompletedColumns() {
 /**
  * メニュー『📌 消込先なしの返書列を処理済クリア』:
  * 4行目が「📌 消込先なし」で始まる列のみを対象に確認ダイアログを表示し、
- * YES の場合のみ2D配列バッチ処理で残りの未処理列を左詰め整理し、空いた列を完全白紙化する
+ * YES の場合のみ2D配列バッチ処理で残りの未処理列（一部行のみ入力・メモあり列を含む）を左詰め整理する
  * （kintone への POST/PUT・台帳追記は一切行わない）。
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
@@ -1870,26 +1998,30 @@ function clearUnmatchedNoForwardReplyColumns(ss) {
   }
 
   const columns = readAllInputColumns(inputSheet);
-  const targetCols = [];
-  const keepColNumbers = [];
+  const targetColNumbers = [];
 
   columns.forEach((colData) => {
     if (String(colData.syncStatus || '').trim().startsWith('📌 消込先なし')) {
-      targetCols.push(colData);
-    } else {
-      keepColNumbers.push(colData.colNumber);
+      targetColNumbers.push(colData.colNumber);
     }
   });
 
-  if (targetCols.length === 0) {
+  if (targetColNumbers.length === 0) {
     spreadsheet.toast('消込先なしの返書列（📌 消込先なし）はありません。', '📌 返書列クリア', 5);
     return { cleared: false, clearedCount: 0, remainingCount: columns.length };
   }
 
+  const numExistingCols = lastCol - startCol + 1;
+  const keepColNumbers = collectNonEmptyRemainingColumnIndices(
+    inputSheet,
+    targetColNumbers,
+    numExistingCols
+  );
+
   if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
     const ui = SpreadsheetApp.getUi();
     const promptText = [
-      `4行目が「📌 消込先なし」となっている返書列 ${targetCols.length}列 をシートからクリアしますか？`,
+      `4行目が「📌 消込先なし」となっている返書列 ${targetColNumbers.length}列 をシートからクリアしますか？`,
       `（残りの未処理列 ${keepColNumbers.length}列 はそのまま左詰め整理されます）`,
       '（※kintone への登録・更新および年度別連携台帳への追記は一切行いません）',
     ].join('\n');
@@ -1904,34 +2036,34 @@ function clearUnmatchedNoForwardReplyColumns(ss) {
     }
   }
 
-  const numExistingCols = lastCol - startCol + 1;
   const snapshot = buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numExistingCols);
   rewriteRemainingInputColumnsLeft(inputSheet, snapshot, numExistingCols);
 
   spreadsheet.toast(
-    `消込先なしの返書列 ${targetCols.length}列 をクリアし、残り ${keepColNumbers.length}列 を左詰め整理しました。`,
+    `消込先なしの返書列 ${targetColNumbers.length}列 をクリアし、残り ${keepColNumbers.length}列 を左詰め整理しました。`,
     '📌 クリア完了',
     6
   );
 
   return {
     cleared: true,
-    clearedCount: targetCols.length,
+    clearedCount: targetColNumbers.length,
     remainingCount: keepColNumbers.length,
   };
 }
 
 /**
- * 入力シートの標準入力規則適用列数（C列〜L列の10列、または使用済み最終列までの広い方）
+ * 入力シートの標準入力規則適用列数（C列〜L列の10列）
  */
 const DEFAULT_INPUT_VALIDATION_COLS = 10;
 
 /**
  * 【タスク2: 入力シートの手動フルリセット】
- * メニュー『🗑️ 入力シートの手動フルリセット』
+ * メニュー『🔄 入力シートの全リセット（未処理列も消去）』
  * 実行前に YES_NO 確認ダイアログ（残っているデータ列・未処理列の件数を表示）を出し、
- * YES のときのみ C2:C3 と C列以降の4〜20行目の値・FALSE・背景色・罫線・入力規則（チェックボックス含む）・Note を
- * 完全に白紙化する（チェックボックスやプルダウンは次回 JSON 展開時に必要な列数へ付与される）。
+ * YES のときのみ C2:C3 および全データ列を消去したうえで2ゾーン整理する：
+ * - 標準入力範囲（C〜L列）: プルダウン（8/9/13/14/20行目）＋実チェックボックス（15・17行目 false）＋標準枠線を維持
+ * - 拡張列（M列以降）: 値・FALSE・背景色・罫線・入力規則・Note を完全白紙化
  * （kintone および年度別連携台帳には一切触れない）
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
@@ -1960,39 +2092,23 @@ function resetInputSheetAllColumns(ss) {
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
   const rowEnd = SANTE_CONFIG.INPUT_LAYOUT.ROW_END;
   const totalRows = rowEnd - statusRow + 1; // 4〜20行目 (17行)
-  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
 
-  let totalDataColCount = 0;
+  const activeColNumbers = collectNonEmptyRemainingColumnIndices(inputSheet, [], existingCols);
+  const totalDataColCount = activeColNumbers.length;
   let unprocessedColCount = 0;
 
-  if (existingCols > 0) {
-    const matrix = inputSheet.getRange(statusRow, startCol, totalRows, existingCols).getValues();
-    const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
-    const faxSentOffset = rows.FAX_SENT - statusRow;
-
-    for (let c = 0; c < existingCols; c++) {
-      let hasAnyContent = false;
-      for (let r = 0; r < totalRows; r++) {
-        const val = matrix[r][c];
-        if (r === needReportOffset || r === faxSentOffset) {
-          if (val === true || String(val).toUpperCase() === 'TRUE') {
-            hasAnyContent = true;
-          }
-        } else if (String(val !== undefined && val !== null ? val : '').trim() !== '') {
-          hasAnyContent = true;
-        }
+  if (totalDataColCount > 0) {
+    const spanCols = Math.max(existingCols, Math.max(...activeColNumbers) - startCol + 1);
+    const statusRowVals = inputSheet.getRange(statusRow, startCol, 1, spanCols).getValues()[0];
+    activeColNumbers.forEach((colNum) => {
+      const st = String(statusRowVals[colNum - startCol] || '').trim();
+      const isDone =
+        st === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
+        st === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE;
+      if (!isDone) {
+        unprocessedColCount++;
       }
-      if (hasAnyContent) {
-        totalDataColCount++;
-        const st = String(matrix[0][c] || '').trim();
-        const isDone =
-          st === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
-          st === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE;
-        if (!isDone) {
-          unprocessedColCount++;
-        }
-      }
-    }
+    });
   }
 
   if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
@@ -2023,9 +2139,22 @@ function resetInputSheetAllColumns(ss) {
   pasteRange.clearContent();
   pasteRange.clearNote();
 
-  // 2. C列以降の4〜20行目について、値・FALSE・背景色・罫線・入力規則（チェックボックス含む）・Note を完全白紙化
-  const colsToReset = Math.max(existingCols, DEFAULT_INPUT_VALIDATION_COLS);
+  // 2. C列以降の全使用範囲（C〜L列＋M列以降の拡張列）をまず完全白紙化
+  const maxActiveCol = totalDataColCount > 0 ? Math.max(...activeColNumbers) : startCol - 1;
+  const colsToReset = Math.max(
+    existingCols,
+    maxActiveCol >= startCol ? maxActiveCol - startCol + 1 : 0,
+    DEFAULT_INPUT_VALIDATION_COLS
+  );
   clearInputColumnRangeCompletely(inputSheet, startCol, colsToReset);
+
+  // 3. 標準入力範囲（C〜L列の10列）のみ即手入力できるクリーンテンプレート（プルダウン＋実チェックボックスfalse）を再設定
+  //    ※拡張列（M列以降）は手順2の完全白紙化のまま維持
+  const validatedCols = applyCleanStandardInputColumns(
+    inputSheet,
+    startCol,
+    DEFAULT_INPUT_VALIDATION_COLS
+  );
 
   spreadsheet.toast(
     `入力シートを全リセットしました（消去データ列: ${totalDataColCount}列 / うち未処理列: ${unprocessedColCount}列）。`,
@@ -2037,7 +2166,7 @@ function resetInputSheetAllColumns(ss) {
     reset: true,
     clearedColumnCount: totalDataColCount,
     unprocessedColumnCount: unprocessedColCount,
-    validatedColumnCount: 0,
+    validatedColumnCount: validatedCols,
   };
 }
 
@@ -2216,10 +2345,32 @@ function runScheduledFacilityMasterSync() {
 }
 
 /**
+ * スクリプトプロパティの値がテンプレート初期値や仮値（プレースホルダ）かを判定する
+ * ※値自体は一切ログ・診断出力へ出さない
+ * @param {string} rawVal
+ * @return {boolean}
+ */
+function isPlaceholderSecretValue(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (!s) return false;
+  const lower = s.toLowerCase();
+  if (lower === 'your-subdomain.cybozu.com') return true;
+  if (/^your[_-]/i.test(s) || /\byour[_-]?[a-z0-9_-]*\b/i.test(s)) return true;
+  if (
+    /(?:^|[./:@_-])(example|dummy|placeholder|sample|changeme|todo)(?:$|[./:@_-])/i.test(lower)
+  ) {
+    return true;
+  }
+  if (/^x{3,}$/i.test(s) || /(?:^|[/._-])x{3,}(?:$|[/._-])/i.test(s)) return true;
+  if (/^<[^>]+>$/.test(s) || /^\{\{[^}]+\}\}$/.test(s)) return true;
+  return false;
+}
+
+/**
  * メニュー「⚙️ 初期設定・メンテナンス > 🩺 システム稼働ヘルスチェック」
  * 秘匿値（APIトークン・Webhook URL・ドメイン・フォルダID等）および患者PHIを一切出力せず、
- * 1. 必須スクリプトプロパティの設定有無
- * 2. 定期トリガー登録有無
+ * 1. 必須スクリプトプロパティの設定有無（仮値・プレースホルダ検知含む）
+ * 2. 定期トリガー登録有無（runScheduledFacilityMasterSync: 1件以上 / runScheduledUnrepliedReminder: 月・木の2件）
  * 3. 必須シートの存在・ヘッダー列数整合・ダッシュボード基準年度整合
  * を診断してダイアログ表示し、構造化診断結果オブジェクトを返却する。
  *
@@ -2228,10 +2379,10 @@ function runScheduledFacilityMasterSync() {
  * @return {{
  *   ok: boolean,
  *   fiscalYear: number,
- *   properties: Array<{key: string, configured: boolean, required: boolean, hasDefault: boolean, status: string}>,
+ *   properties: Array<{key: string, configured: boolean, isPlaceholder: boolean, required: boolean, hasDefault: boolean, status: string}>,
  *   triggers: {
- *     facilityMasterSync: {registered: boolean, status: string},
- *     unrepliedReminder: {registered: boolean, status: string}
+ *     facilityMasterSync: {registered: boolean, count: number, status: string},
+ *     unrepliedReminder: {registered: boolean, count: number, status: string}
  *   },
  *   sheets: {
  *     input: {name: string, exists: boolean, row5LabelMatched: boolean, row20LabelMatched: boolean, status: string},
@@ -2248,7 +2399,7 @@ function runSystemHealthCheck(ss, baseDate) {
   const refDate = baseDate || new Date();
   const currentFy = getFiscalYear(refDate);
 
-  // 1. スクリプトプロパティの設定有無のみを判定（値は絶対に読取出力しない）
+  // 1. スクリプトプロパティの設定有無・仮値チェックのみを判定（値は絶対に読取出力しない）
   const props = PropertiesService.getScriptProperties();
   const propKeysObj = SANTE_CONFIG.PROPERTY_KEYS;
   const defaultBackedKeys = new Set([
@@ -2257,19 +2408,29 @@ function runSystemHealthCheck(ss, baseDate) {
   ]);
   const properties = Object.keys(propKeysObj).map((k) => {
     const keyName = propKeysObj[k];
-    const isSet = Boolean(String(props.getProperty(keyName) || '').trim());
+    const rawVal = String(props.getProperty(keyName) || '').trim();
+    const isSet = rawVal !== '';
+    const isPlaceholder = isSet && isPlaceholderSecretValue(rawVal);
     const hasDefault = defaultBackedKeys.has(keyName);
-    const status = isSet ? '設定済' : hasDefault ? '未設定（既定値使用）' : '未設定';
+    let status;
+    if (!isSet) {
+      status = hasDefault ? '未設定（既定値使用）' : '未設定';
+    } else if (isPlaceholder) {
+      status = '未設定（仮値）';
+    } else {
+      status = '設定済';
+    }
     return {
       key: keyName,
-      configured: isSet,
+      configured: isSet && !isPlaceholder,
+      isPlaceholder: isPlaceholder,
       required: !hasDefault,
       hasDefault: hasDefault,
       status: status,
     };
   });
 
-  // 2. 定期トリガー登録有無
+  // 2. 定期トリガー登録有無（未返書リマインドは月曜・木曜の2本揃っているかまで検査）
   let triggerHandlers = [];
   try {
     if (typeof ScriptApp !== 'undefined' && ScriptApp.getProjectTriggers) {
@@ -2278,18 +2439,34 @@ function runSystemHealthCheck(ss, baseDate) {
   } catch (err) {
     triggerHandlers = [];
   }
-  const hasMasterSyncTrigger = triggerHandlers.includes(FACILITY_MASTER_SYNC_TRIGGER_HANDLER);
-  const hasReminderTrigger =
-    triggerHandlers.includes('runScheduledUnrepliedReminder') ||
-    triggerHandlers.includes('runUnrepliedReminderBatch');
+  const masterSyncCount = triggerHandlers.filter(
+    (h) => h === FACILITY_MASTER_SYNC_TRIGGER_HANDLER
+  ).length;
+  const reminderCount = triggerHandlers.filter(
+    (h) => h === 'runScheduledUnrepliedReminder'
+  ).length;
+
+  const hasMasterSyncTrigger = masterSyncCount >= 1;
+  const hasReminderTriggersComplete = reminderCount >= 2;
+  let reminderTriggerStatus;
+  if (reminderCount === 0) {
+    reminderTriggerStatus = '未登録';
+  } else if (reminderCount === 1) {
+    reminderTriggerStatus = '要確認（1件のみ・月/木2本不足）';
+  } else {
+    reminderTriggerStatus = `登録済（${reminderCount}件）`;
+  }
+
   const triggers = {
     facilityMasterSync: {
       registered: hasMasterSyncTrigger,
-      status: hasMasterSyncTrigger ? '登録済' : '未登録',
+      count: masterSyncCount,
+      status: hasMasterSyncTrigger ? `登録済（${masterSyncCount}件）` : '未登録',
     },
     unrepliedReminder: {
-      registered: hasReminderTrigger,
-      status: hasReminderTrigger ? '登録済' : '未登録',
+      registered: hasReminderTriggersComplete,
+      count: reminderCount,
+      status: reminderTriggerStatus,
     },
   };
 
@@ -2398,8 +2575,10 @@ function runSystemHealthCheck(ss, baseDate) {
     },
   };
 
-  const allRequiredPropsOk = properties.every((p) => !p.required || p.configured);
-  const allTriggersOk = hasMasterSyncTrigger && hasReminderTrigger;
+  const allRequiredPropsOk = properties.every((p) =>
+    p.required ? p.configured : !p.isPlaceholder
+  );
+  const allTriggersOk = hasMasterSyncTrigger && hasReminderTriggersComplete;
   const allSheetsOk =
     inputOk && currentLedgerHeaderMatched && masterHeaderMatched && dashboardFiscalMatched;
   const ok = allRequiredPropsOk && allTriggersOk && allSheetsOk;
@@ -2407,12 +2586,12 @@ function runSystemHealthCheck(ss, baseDate) {
   const lines = [
     `【総合判定】${ok ? '✅ 正常（全項目クリア）' : '⚠ 要確認項目あり'}（対象会計年度: ${currentFy}年度）`,
     '',
-    '■ 1. スクリプトプロパティ設定有無（秘匿値は非表示）',
+    '■ 1. スクリプトプロパティ設定有無（秘匿値は非表示・仮値検知あり）',
     ...properties.map((p) => `  ・${p.key}: ${p.status}`),
     '',
     '■ 2. 定期トリガー登録有無',
     `  ・施設マスター自動同期 (${FACILITY_MASTER_SYNC_TRIGGER_HANDLER}): ${triggers.facilityMasterSync.status}`,
-    `  ・未返書定期リマインド (runScheduledUnrepliedReminder / runUnrepliedReminderBatch): ${triggers.unrepliedReminder.status}`,
+    `  ・未返書定期リマインド (runScheduledUnrepliedReminder): ${triggers.unrepliedReminder.status}`,
     '',
     '■ 3. 必須シート・ヘッダー列数・ダッシュボード年度整合',
     `  ・${inputName}: ${sheets.input.exists ? '存在' : '未作成'} / 5・20行目ラベル ${sheets.input.status}`,
