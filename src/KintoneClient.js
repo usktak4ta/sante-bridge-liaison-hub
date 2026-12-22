@@ -484,26 +484,52 @@ function sendKintoneRequestWithAutoRecovery(
     } catch (networkErr) {
       notifySlackError(
         `${errorContextTitle} ネットワーク通信失敗`,
-        'kintone API通信中にネットワークエラーが発生しました',
+        'kintone API通信中にネットワークエラーが発生しました（送信結果未確認のため自動再送しません）',
         errorMeta,
         { includeStack: false }
       );
-      throw new Error(`${errorContextTitle} 通信中にネットワークエラーが発生しました`);
+      const uncertainErr = new Error(
+        `${errorContextTitle} 通信中にネットワークエラーが発生しました（送信結果未確認）`
+      );
+      uncertainErr.isUncertainResult = true;
+      uncertainErr.kintoneOperation = method;
+      throw uncertainErr;
     }
 
     const statusCode = response.getResponseCode();
     const responseText = response.getContentText();
 
     if (statusCode >= 200 && statusCode < 300) {
-      return JSON.parse(responseText);
+      try {
+        return JSON.parse(responseText);
+      } catch (_) {
+        notifySlackError(
+          `${errorContextTitle} レスポンス解析失敗 (HTTP ${statusCode})`,
+          `HTTP ${statusCode} 応答のJSON解析に失敗しました（送信結果未確認のため自動再送しません）`,
+          errorMeta,
+          { includeStack: false }
+        );
+        const parseErr = new Error(
+          `${errorContextTitle} レスポンス解析に失敗しました（送信結果未確認）`
+        );
+        parseErr.isUncertainResult = true;
+        parseErr.httpStatus = statusCode;
+        parseErr.kintoneOperation = method;
+        throw parseErr;
+      }
     }
 
-    // エラー発生時: 未定義フィールドによるエラーか判定し、該当フィールドを除外してリトライ
-    const newlyDetectedFields = extractMissingFieldCodesFromError(
-      responseText,
-      allCandidateCodes,
-      sharedExcludedFields
-    );
+    // 5xx系サーバーエラー／タイムアウト等は kintone 側で登録完了済みの可能性があるため自動再送しない
+    const isServerUncertain = statusCode >= 500;
+
+    // エラー発生時: 4xx系かつ未定義フィールドによるエラーのみ該当フィールドを除外してリトライ
+    const newlyDetectedFields = isServerUncertain
+      ? []
+      : extractMissingFieldCodesFromError(
+          responseText,
+          allCandidateCodes,
+          sharedExcludedFields
+        );
 
     if (newlyDetectedFields.length > 0 && attempt < maxRetries) {
       newlyDetectedFields.forEach((fc) => sharedExcludedFields.add(fc));
@@ -550,7 +576,14 @@ function sendKintoneRequestWithAutoRecovery(
       },
       { includeStack: false }
     );
-    throw new Error(`${errorContextTitle} APIエラー (HTTP ${statusCode}, code: ${errorCode})`);
+    const apiErr = new Error(`${errorContextTitle} APIエラー (HTTP ${statusCode}, code: ${errorCode})`);
+    apiErr.httpStatus = statusCode;
+    apiErr.errorCode = errorCode;
+    apiErr.kintoneOperation = method;
+    if (isServerUncertain) {
+      apiErr.isUncertainResult = true;
+    }
+    throw apiErr;
   }
 
   throw new Error(`${errorContextTitle}: Auto-Recoveryのリトライ上限(${maxRetries}回)を超過しました。`);
@@ -559,45 +592,92 @@ function sendKintoneRequestWithAutoRecovery(
 /**
  * 【要件B-2】kintone アプリB（ID: 195）へ複数レコードを一括POST（新規登録）する
  * 100件を超える場合も自動でチャンク分割して送信し、未定義フィールドがあれば自動除外リトライした上で
- * 発番された全レコードID配列を返す
+ * 発番された全レコードID配列を返す。
+ * options.shouldStartNextChunk によりチャンク境界（例: 270秒）での安全中断にも対応する。
  *
  * @param {Array<Object>} recordsData 登録対象のレコードオブジェクト配列
- * @param {{onChunkSuccess?: function(Array<Object>, Array<string>, number): void}=} options チャンク成功時コールバック
- * @return {{ids: Array<string>, revisions: Array<string>, excludedFields: Array<string>}}
+ * @param {{
+ *   onChunkSuccess?: function(Array<Object>, Array<string>, number): void,
+ *   shouldStartNextChunk?: function(number, number): boolean,
+ *   chunkSize?: number
+ * }=} options チャンク成功時コールバック・次チャンク開始可否判定
+ * @return {{
+ *   ids: Array<string>,
+ *   revisions: Array<string>,
+ *   excludedFields: Array<string>,
+ *   interrupted: boolean,
+ *   processedCount: number,
+ *   remainingCount: number
+ * }}
  */
 function postRecordsToKintoneBatch(recordsData, options) {
   if (!recordsData || recordsData.length === 0) {
-    return { ids: [], revisions: [], excludedFields: [] };
+    return {
+      ids: [],
+      revisions: [],
+      excludedFields: [],
+      interrupted: false,
+      processedCount: 0,
+      remainingCount: 0,
+    };
   }
 
   const ctx = getKintoneRequestContext();
-  const batchLimit = SANTE_CONFIG.KINTONE.BATCH_LIMIT;
+  const requestedChunkSize = options && Number(options.chunkSize);
+  const batchLimit =
+    requestedChunkSize > 0
+      ? Math.min(requestedChunkSize, SANTE_CONFIG.KINTONE.BATCH_LIMIT)
+      : SANTE_CONFIG.KINTONE.BATCH_LIMIT;
   const allIds = [];
   const allRevisions = [];
   const sharedExcludedFields = new Set();
   const onChunkSuccess =
     options && typeof options.onChunkSuccess === 'function' ? options.onChunkSuccess : null;
+  const shouldStartNextChunk =
+    options && typeof options.shouldStartNextChunk === 'function'
+      ? options.shouldStartNextChunk
+      : null;
+
+  let interrupted = false;
+  let processedCount = 0;
 
   for (let offset = 0; offset < recordsData.length; offset += batchLimit) {
+    if (shouldStartNextChunk && !shouldStartNextChunk(offset, allIds.length)) {
+      interrupted = true;
+      break;
+    }
+
     const chunk = recordsData.slice(offset, offset + batchLimit);
 
-    const parsed = sendKintoneRequestWithAutoRecovery(
-      'post',
-      ctx,
-      (excludedSet) => chunk.map((item) => buildKintonePostRecordPayload(item, excludedSet)),
-      sharedExcludedFields,
-      'kintone 一括POST',
-      {
-        appId: ctx.appId,
-        chunkSize: chunk.length,
+    let parsed;
+    try {
+      parsed = sendKintoneRequestWithAutoRecovery(
+        'post',
+        ctx,
+        (excludedSet) => chunk.map((item) => buildKintonePostRecordPayload(item, excludedSet)),
+        sharedExcludedFields,
+        'kintone 一括POST',
+        {
+          appId: ctx.appId,
+          chunkSize: chunk.length,
+        }
+      );
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.failedChunk = chunk;
+        err.failedOffset = offset;
+        err.processedCount = processedCount;
+        err.processedIds = allIds.slice();
       }
-    );
+      throw err;
+    }
 
     const chunkIds = Array.isArray(parsed.ids) ? parsed.ids.map((id) => String(id)) : [];
     chunkIds.forEach((id) => allIds.push(id));
     if (Array.isArray(parsed.revisions)) {
       parsed.revisions.forEach((rev) => allRevisions.push(String(rev)));
     }
+    processedCount += chunk.length;
     if (onChunkSuccess) {
       onChunkSuccess(chunk, chunkIds, offset);
     }
@@ -607,28 +687,59 @@ function postRecordsToKintoneBatch(recordsData, options) {
     ids: allIds,
     revisions: allRevisions,
     excludedFields: Array.from(sharedExcludedFields),
+    interrupted: interrupted,
+    processedCount: processedCount,
+    remainingCount: Math.max(0, recordsData.length - processedCount),
   };
 }
 
 /**
  * 【要件B-3】kintone アプリB（ID: 195）の既存レコードに対して「返書日」および「返書ステータス」を一括PUT更新する
- * アプリB側に「返書ステータス」フィールドが存在しない場合も Auto-Recovery により「返書日」のみで安全に更新を完遂する
+ * アプリB側に「返書ステータス」フィールドが存在しない場合も Auto-Recovery により「返書日」のみで安全に更新を完遂する。
+ * options.onChunkSuccess / options.shouldStartNextChunk によりチャンク単位での台帳同期・270秒境界中断にも対応する。
  *
  * @param {Array<{
  *   kintoneRecordId: string,
  *   replyDate: string,
  *   replyStatus?: string
  * }>} putTargets
- * @return {{updatedIds: Array<string>, excludedFields: Array<string>}}
+ * @param {{
+ *   onChunkSuccess?: function(Array<Object>, Array<string>, number): void,
+ *   shouldStartNextChunk?: function(number, number): boolean,
+ *   chunkSize?: number
+ * }=} options
+ * @return {{
+ *   updatedIds: Array<string>,
+ *   excludedFields: Array<string>,
+ *   interrupted: boolean,
+ *   processedCount: number,
+ *   remainingCount: number
+ * }}
  */
-function putReplyDatesToKintoneBatch(putTargets) {
+function putReplyDatesToKintoneBatch(putTargets, options) {
   if (!putTargets || putTargets.length === 0) {
-    return { updatedIds: [], excludedFields: [] };
+    return {
+      updatedIds: [],
+      excludedFields: [],
+      interrupted: false,
+      processedCount: 0,
+      remainingCount: 0,
+    };
   }
 
   const ctx = getKintoneRequestContext();
   const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
-  const batchLimit = SANTE_CONFIG.KINTONE.BATCH_LIMIT;
+  const requestedChunkSize = options && Number(options.chunkSize);
+  const batchLimit =
+    requestedChunkSize > 0
+      ? Math.min(requestedChunkSize, SANTE_CONFIG.KINTONE.BATCH_LIMIT)
+      : SANTE_CONFIG.KINTONE.BATCH_LIMIT;
+  const onChunkSuccess =
+    options && typeof options.onChunkSuccess === 'function' ? options.onChunkSuccess : null;
+  const shouldStartNextChunk =
+    options && typeof options.shouldStartNextChunk === 'function'
+      ? options.shouldStartNextChunk
+      : null;
 
   // 同一バッチ内で同じ kintoneRecordId が重複すると kintone PUT API がエラーになるため重複排除
   const dedupMap = new Map();
@@ -636,6 +747,7 @@ function putReplyDatesToKintoneBatch(putTargets) {
     const idStr = String(t.kintoneRecordId || '').trim();
     if (!idStr) return;
     dedupMap.set(idStr, {
+      ...t,
       kintoneRecordId: idStr,
       replyDate: formatDateYMD(t.replyDate) || formatDateYMD(new Date()),
       replyStatus: t.replyStatus || SANTE_CONFIG.REPLY_STATUS.COMPLETED,
@@ -644,50 +756,90 @@ function putReplyDatesToKintoneBatch(putTargets) {
 
   const uniqueTargets = Array.from(dedupMap.values());
   if (uniqueTargets.length === 0) {
-    return { updatedIds: [], excludedFields: [] };
+    return {
+      updatedIds: [],
+      excludedFields: [],
+      interrupted: false,
+      processedCount: 0,
+      remainingCount: 0,
+    };
   }
 
   const updatedIds = [];
   const sharedExcludedFields = new Set();
+  let interrupted = false;
+  let processedCount = 0;
 
   for (let offset = 0; offset < uniqueTargets.length; offset += batchLimit) {
+    if (shouldStartNextChunk && !shouldStartNextChunk(offset, updatedIds.length)) {
+      interrupted = true;
+      break;
+    }
+
     const chunk = uniqueTargets.slice(offset, offset + batchLimit);
 
-    const parsed = sendKintoneRequestWithAutoRecovery(
-      'put',
-      ctx,
-      (excludedSet) =>
-        chunk.map((target) => {
-          const recObj = {};
-          if (!excludedSet.has(fc.REPLY_DATE)) {
-            recObj[fc.REPLY_DATE] = { value: target.replyDate };
-          }
-          if (!excludedSet.has(fc.REPLY_STATUS)) {
-            recObj[fc.REPLY_STATUS] = { value: target.replyStatus };
-          }
-          return {
-            id: Number(target.kintoneRecordId) || target.kintoneRecordId,
-            record: recObj,
-          };
-        }),
-      sharedExcludedFields,
-      'kintone 一括PUT（返書消込）',
-      {
-        appId: ctx.appId,
-        targetIds: chunk.map((c) => c.kintoneRecordId).join(', '),
+    let parsed;
+    try {
+      parsed = sendKintoneRequestWithAutoRecovery(
+        'put',
+        ctx,
+        (excludedSet) =>
+          chunk.map((target) => {
+            const recObj = {};
+            if (!excludedSet.has(fc.REPLY_DATE)) {
+              recObj[fc.REPLY_DATE] = { value: target.replyDate };
+            }
+            if (!excludedSet.has(fc.REPLY_STATUS)) {
+              recObj[fc.REPLY_STATUS] = { value: target.replyStatus };
+            }
+            return {
+              id: Number(target.kintoneRecordId) || target.kintoneRecordId,
+              record: recObj,
+            };
+          }),
+        sharedExcludedFields,
+        'kintone 一括PUT（返書消込）',
+        {
+          appId: ctx.appId,
+          targetIds: chunk.map((c) => c.kintoneRecordId).join(', '),
+        }
+      );
+    } catch (err) {
+      if (err && typeof err === 'object') {
+        err.failedChunk = chunk;
+        err.failedOffset = offset;
+        err.processedCount = processedCount;
+        err.updatedIds = updatedIds.slice();
       }
-    );
+      throw err;
+    }
 
+    const chunkUpdatedIds = [];
     if (Array.isArray(parsed.records)) {
-      parsed.records.forEach((r) => updatedIds.push(String(r.id)));
+      parsed.records.forEach((r) => {
+        const idStr = String(r.id);
+        updatedIds.push(idStr);
+        chunkUpdatedIds.push(idStr);
+      });
     } else {
-      chunk.forEach((c) => updatedIds.push(c.kintoneRecordId));
+      chunk.forEach((c) => {
+        updatedIds.push(c.kintoneRecordId);
+        chunkUpdatedIds.push(c.kintoneRecordId);
+      });
+    }
+
+    processedCount += chunk.length;
+    if (onChunkSuccess) {
+      onChunkSuccess(chunk, chunkUpdatedIds, offset);
     }
   }
 
   return {
     updatedIds,
     excludedFields: Array.from(sharedExcludedFields),
+    interrupted: interrupted,
+    processedCount: processedCount,
+    remainingCount: Math.max(0, uniqueTargets.length - processedCount),
   };
 }
 

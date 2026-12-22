@@ -41,6 +41,10 @@ function onOpen() {
     .addItem('🔍 全列の5重ロック再照合', 'reRunFiveLockMatchingForAllColumns')
     .addItem('🧹 送信完了・処理済列のクリア整理', 'clearCompletedColumns')
     .addSeparator()
+    .addItem('📥 大量JSONを読み込む（月次チェック・100件超対応）', 'loadBulkJsonFromSheet')
+    .addItem('🧹 重複・既消込済・対象外を一括除外（漏れ分のみ残す）', 'excludeMonthlyNonMissingColumns')
+    .addItem('🔓 選択列の重複ガードを解除（登録許可）', 'unlockDuplicateGuardForSelectedColumns')
+    .addSeparator()
     .addSubMenu(maintenanceSubMenu)
     .addToUi();
 }
@@ -79,10 +83,11 @@ function onEdit(e) {
     expandJsonAndMatchLedger(rawInput, sheet.getParent());
     pasteRange.clearContent();
   } catch (err) {
-    Logger.log(`JSON展開エラー: ${err.message}`);
+    const safeMsg = err && err.message ? String(err.message) : 'JSON解析に失敗しました。';
+    Logger.log(`JSON展開エラー: ${safeMsg}`);
     notifySlackError(
       'C2セル JSON貼付・横展開エラー',
-      err,
+      safeMsg,
       {
         sheetName: SANTE_CONFIG.SHEETS.INPUT,
         pasteRange: SANTE_CONFIG.INPUT_LAYOUT.PASTE_RANGE,
@@ -90,52 +95,179 @@ function onEdit(e) {
       { includeStack: false }
     );
     SpreadsheetApp.getActiveSpreadsheet().toast(
-      `JSON解析エラー: ${err.message}`,
+      `JSON解析エラー: ${safeMsg}（件数が多い場合や複数出力の貼り付けには、「${SANTE_CONFIG.SHEETS.BULK_JSON_INPUT}」シートとメニュー「📥 大量JSONを読み込む（月次チェック・100件超対応）」をご利用ください）`,
       '🚨 SANTE-BRIDGE エラー',
-      10
+      12
     );
   }
 }
 
 /**
- * Gemini (Gem) が出力したJSON文字列を安全にパースし、患者データ配列として返す
- * Markdownのコードブロック (```json ... ```) や単一オブジェクト・ラッパーオブジェクトにも対応
+ * 連続した複数JSONテキスト（複数回の ```json [...] ``` / [...] / {...} の連結）から、
+ * 文字列 "..." とエスケープ \" を厳密に判別しながら、文字列外側の [ ] / { } の対応を数えて
+ * トップレベルのJSONブロックを1つずつ切り出す。
+ * ※正規表現で角括弧を分割しないため、備考内の「[ID要確認]」等では絶対に切断されない。
+ * ※エラーメッセージにはJSON中身や患者情報を一切含めない。
+ *
+ * @param {string} rawText
+ * @return {Array<{index: number, text: string}>}
+ */
+function extractJsonBlocksFromText(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) {
+    throw new Error('JSONテキストが空です。入力シートには展開していません。');
+  }
+
+  const blocks = [];
+  const bracketStack = [];
+  let inString = false;
+  let escaped = false;
+  let blockStart = -1;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (bracketStack.length === 0) {
+      // ブロック外: 空白とMarkdownコードフェンス ``` / ```json を読み飛ばす
+      if (/\s/.test(ch)) {
+        continue;
+      }
+      if (text.startsWith('```', i)) {
+        i += 2;
+        // 直後に "json"（大文字小文字不問）が続く場合のみフェンス言語タグとして読み飛ばす
+        if (text.slice(i + 1, i + 5).toLowerCase() === 'json') {
+          i += 4;
+        }
+        continue;
+      }
+      if (ch === '[' || ch === '{') {
+        blockStart = i;
+        bracketStack.push(ch);
+        continue;
+      }
+      if (ch === ']' || ch === '}') {
+        throw new Error(
+          `${blocks.length + 1}番目のJSONブロックを読み取れませんでした（余分な閉じ括弧があります）。入力シートには展開していません。`
+        );
+      }
+      continue;
+    }
+
+    // ブロック内: 文字列リテラル内側・エスケープ・括弧対応を文字単位で追跡
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '[' || ch === '{') {
+      bracketStack.push(ch);
+    } else if (ch === ']' || ch === '}') {
+      const expectedOpen = ch === ']' ? '[' : '{';
+      const top = bracketStack[bracketStack.length - 1];
+      if (top !== expectedOpen) {
+        throw new Error(
+          `${blocks.length + 1}番目のJSONブロックを読み取れませんでした（括弧の対応が不正です）。入力シートには展開していません。`
+        );
+      }
+      bracketStack.pop();
+      if (bracketStack.length === 0) {
+        blocks.push({
+          index: blocks.length + 1,
+          text: text.slice(blockStart, i + 1),
+        });
+        blockStart = -1;
+      }
+    }
+  }
+
+  if (inString || bracketStack.length > 0) {
+    throw new Error(
+      `${blocks.length + 1}番目のJSONブロックが途中で切れています（閉じ括弧または引用符が不足しています）。入力シートには展開していません。`
+    );
+  }
+
+  if (blocks.length === 0) {
+    throw new Error('有効なJSONブロックが見つかりませんでした。入力シートには展開していません。');
+  }
+
+  return blocks;
+}
+
+/**
+ * Gemini (Gem) が出力した単一または複数連結のJSON文字列を安全にパースし、1つの患者データ配列として返す。
+ * - 複数ブロックの連続貼付（```json [...] ``` や [...] の連結）に対応
+ * - 単一オブジェクトや records / patients / data / items / referrals ラッパー形式も従来どおり対応
+ * - 1ブロックでも解析不能な場合は何番目のブロックかを通知して例外送出（JSON中身・PHIは一切出力しない）
  *
  * @param {string} rawText
  * @return {Array<Object>}
  */
 function parseGeminiJsonInput(rawText) {
-  let cleaned = String(rawText || '').trim();
+  const blocks = extractJsonBlocksFromText(rawText);
+  const candidateKeys = ['records', 'patients', 'data', 'items', 'referrals'];
+  const allRecords = [];
 
-  // ```json ... ``` のコードフェンスを除去
-  cleaned = cleaned
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  let parsed;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch (parseErr) {
-    throw new Error(`有効なJSON形式ではありません (${parseErr.message})`);
-  }
-
-  if (Array.isArray(parsed)) {
-    return parsed;
-  }
-
-  if (parsed && typeof parsed === 'object') {
-    const candidateKeys = ['records', 'patients', 'data', 'items', 'referrals'];
-    for (let i = 0; i < candidateKeys.length; i++) {
-      const k = candidateKeys[i];
-      if (Array.isArray(parsed[k])) {
-        return parsed[k];
-      }
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx];
+    let parsed;
+    try {
+      parsed = JSON.parse(block.text);
+    } catch (_) {
+      throw new Error(
+        `${block.index}番目のJSONブロックを解析できませんでした（JSON構文エラー）。入力シートには展開していません。`
+      );
     }
-    return [parsed];
+
+    if (Array.isArray(parsed)) {
+      for (let j = 0; j < parsed.length; j++) {
+        if (!parsed[j] || typeof parsed[j] !== 'object' || Array.isArray(parsed[j])) {
+          throw new Error(
+            `${block.index}番目のJSONブロック内にオブジェクト以外の要素が含まれています。入力シートには展開していません。`
+          );
+        }
+        allRecords.push(parsed[j]);
+      }
+      continue;
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      let extractedFromWrapper = false;
+      for (let kIdx = 0; kIdx < candidateKeys.length; kIdx++) {
+        const k = candidateKeys[kIdx];
+        if (Array.isArray(parsed[k])) {
+          const arr = parsed[k];
+          for (let j = 0; j < arr.length; j++) {
+            if (!arr[j] || typeof arr[j] !== 'object' || Array.isArray(arr[j])) {
+              throw new Error(
+                `${block.index}番目のJSONブロック内にオブジェクト以外の要素が含まれています。入力シートには展開していません。`
+              );
+            }
+            allRecords.push(arr[j]);
+          }
+          extractedFromWrapper = true;
+          break;
+        }
+      }
+      if (!extractedFromWrapper) {
+        allRecords.push(parsed);
+      }
+      continue;
+    }
+
+    throw new Error(
+      `${block.index}番目のJSONブロックから患者レコードを抽出できませんでした。入力シートには展開していません。`
+    );
   }
 
-  throw new Error('JSONデータから患者レコードを抽出できませんでした。');
+  return allRecords;
 }
 
 /**
@@ -382,6 +514,7 @@ function normalizeRawJsonRecord(rawItem) {
 
 /**
  * 紹介・逆紹介入力シート上で次に書き込み可能な空き開始列番号（C列=3以降）を取得する
+ * （4〜20行目全行の値およびメモを走査し、一部行のみ入力された未処理列を上書きしない）
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @return {number} 1-based 列番号（3以上）
  */
@@ -392,21 +525,12 @@ function findNextAvailableColumn(inputSheet) {
     return startCol;
   }
 
-  const rowStart = SANTE_CONFIG.INPUT_LAYOUT.ROW_START; // 5
-  const rowCount = 10; // 5行目〜14行目（基本患者情報領域）で空き列を判定
-  const matrix = inputSheet
-    .getRange(rowStart, startCol, rowCount, lastCol - startCol + 1)
-    .getValues();
-
-  let rightmostUsedOffset = -1;
-  for (let colOffset = 0; colOffset <= lastCol - startCol; colOffset++) {
-    const hasData = matrix.some((row) => String(row[colOffset] || '').trim() !== '');
-    if (hasData) {
-      rightmostUsedOffset = colOffset;
-    }
+  const existingSpan = lastCol - startCol + 1;
+  const activeCols = collectNonEmptyRemainingColumnIndices(inputSheet, [], existingSpan);
+  if (activeCols.length === 0) {
+    return startCol;
   }
-
-  return startCol + rightmostUsedOffset + 1;
+  return Math.max(...activeCols) + 1;
 }
 
 /**
@@ -545,6 +669,230 @@ function formatPartialReplyCandidateNote(partialCandidates) {
   return lines.join('\n');
 }
 
+const PARTIAL_BLANK_REVIEW_MARKER = '[要確認:片方空欄]';
+const UNLOCK_HASH_NOTE_PREFIX = '[UNLOCK_HASH:';
+const TARGET_WARNING_BG = '#FFF2CC';
+
+/**
+ * 1-based列番号をスプレッドシートの列記号（例: 3→"C", 27→"AA"）へ変換する
+ * @param {number} colNum
+ * @return {string}
+ */
+function columnNumberToLetter(colNum) {
+  let n = Math.floor(Number(colNum) || 0);
+  if (n <= 0) return '';
+  let letters = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    letters = String.fromCharCode(65 + rem) + letters;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letters;
+}
+
+/**
+ * 純JS実装のSHA-256ダイジェスト（UTF-8対応・GAS V8／Node.js共通で動作）
+ * 重複ガード解除時の改変検知ハッシュ生成専用（患者情報を平文で残さないため）
+ * @param {string} str
+ * @return {string} 64文字の小文字16進ハッシュ
+ */
+function computeSha256Hex(str) {
+  const input = String(str !== undefined && str !== null ? str : '');
+  // UTF-8 バイト配列へ変換
+  const bytes = [];
+  for (let i = 0; i < input.length; i++) {
+    let code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < input.length) {
+      const next = input.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
+      }
+    }
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code < 0x10000) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (code >> 18),
+        0x80 | ((code >> 12) & 0x3f),
+        0x80 | ((code >> 6) & 0x3f),
+        0x80 | (code & 0x3f)
+      );
+    }
+  }
+
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const H = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ];
+
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) {
+    bytes.push(0);
+  }
+  const hiLen = Math.floor(bitLen / 0x100000000);
+  const loLen = bitLen >>> 0;
+  bytes.push(
+    (hiLen >>> 24) & 0xff, (hiLen >>> 16) & 0xff, (hiLen >>> 8) & 0xff, hiLen & 0xff,
+    (loLen >>> 24) & 0xff, (loLen >>> 16) & 0xff, (loLen >>> 8) & 0xff, loLen & 0xff
+  );
+
+  const rotr = (v, n) => (v >>> n) | (v << (32 - n));
+  const w = new Array(64);
+
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      const idx = offset + i * 4;
+      w[i] =
+        ((bytes[idx] << 24) |
+          (bytes[idx + 1] << 16) |
+          (bytes[idx + 2] << 8) |
+          bytes[idx + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+
+  return H.map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+/**
+ * 入力列の重複判定に関わる内容を不可逆ハッシュ化（24文字hex）する
+ * （重複ガード解除後に内容が編集されたかを判定するため。患者情報を平文で保持しない）
+ * @param {Object} colData
+ * @return {string}
+ */
+function computeColumnDuplicateFingerprint(colData) {
+  if (!colData) return '';
+  const phase = String(colData.phase || '').trim();
+  const payload = [
+    normalizeValidVisitDateYMD(colData.visitDate),
+    normalizePatientIdForIndex(colData.patientId),
+    normalizeCompactString(colData.patientName),
+    phase,
+    normalizeVisitTypeForPhase(colData.visitType, phase),
+    normalizeFacilityName(colData.facilityName),
+    normalizeFacilityDeptForCompare(colData.facilityDept),
+    splitAndNormalizeDoctors(colData.facilityDoctor).join(','),
+    normalizeOurDeptForCompare(colData.ourDept),
+    normalizeCompactString(colData.ourDoctor),
+    normalizeReferralDeptOption(colData.referralDept, phase),
+    normalizeCompactString(colData.remarks),
+  ].join('\u001f');
+  return computeSha256Hex(payload).slice(0, 24);
+}
+
+/**
+ * 4行目メモから重複ガード解除時のハッシュ値を抽出する
+ * @param {string} note
+ * @return {string}
+ */
+function extractUnlockHashFromNote(note) {
+  const m = String(note || '').match(/\[UNLOCK_HASH:([0-9a-f]{16,64})\]/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * 4行目メモに書き込む重複ガード解除メモを生成する（PHI非含有）
+ * @param {string} hash
+ * @return {string}
+ */
+function buildUnlockNote(hash) {
+  return `重複確認済（登録許可）: 内容を修正すると解除は自動的に無効化され、再度重複チェックが行われます。\n${UNLOCK_HASH_NOTE_PREFIX}${hash}]`;
+}
+
+/**
+ * 複数候補（5重ロック条件をすべて満たす未返書前方が2件以上）の18行目案内メモを生成する
+ * @param {Array<Object>} matchedCandidates
+ * @return {string}
+ */
+function formatMultipleReplyCandidateNote(matchedCandidates) {
+  if (!matchedCandidates || matchedCandidates.length === 0) {
+    return '5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。';
+  }
+  const lines = [
+    `⚠ 自動消込停止（未返書の前方候補が ${matchedCandidates.length}件 あります）:`,
+    '誤消込を防ぐため18行目へ自動入力していません。候補を確認し、対象となる「kintone#<ID> (<受診日>受診分)」を18行目へ手入力してください。',
+  ];
+  matchedCandidates.slice(0, 8).forEach((cand, idx) => {
+    const label = idx === 0 ? '候補1(優先)' : `候補${idx + 1}`;
+    lines.push(
+      `・${label}: ${cand.formattedTargetInfo} / 施設名:${cand.facilityName || '未設定'} / 医師名:${cand.facilityDoctor || '未設定'} [${cand.ledgerSheetName} 行#${cand.ledgerRowNumber}]`
+    );
+  });
+  if (matchedCandidates.length > 8) {
+    lines.push(`…ほか ${matchedCandidates.length - 8}件`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 既消込／返書不要の前方記録があるが厳格な自動除外条件を満たさない場合の18行目案内メモを生成する
+ * @param {Array<Object>} closedMatches
+ * @param {string} reviewReason
+ * @return {string}
+ */
+function formatClosedForwardReviewNote(closedMatches, reviewReason) {
+  const lines = [
+    '⚠ 既消込／返書不要の前方記録があるため要確認（月次一括除外の対象外）:',
+    `理由: ${reviewReason || '自動除外条件を満たしません'}`,
+  ];
+  (closedMatches || []).slice(0, 5).forEach((cand) => {
+    lines.push(
+      `・kintone#${cand.kintoneRecordId || '未発番'} / 前方受診日:${cand.visitDate || '不明'} / 返書ステータス:${cand.replyStatus || '不明'} / 返書日:${cand.replyDate || '空欄'} [${cand.ledgerSheetName} 行#${cand.ledgerRowNumber}]`
+    );
+  });
+  if ((closedMatches || []).length > 5) {
+    lines.push(`…ほか ${closedMatches.length - 5}件`);
+  }
+  return lines.join('\n');
+}
+
 /**
  * 入力シート4行目ステータス文言に応じた背景色を返す
  * @param {string} syncStatus
@@ -553,16 +901,222 @@ function formatPartialReplyCandidateNote(partialCandidates) {
 function getInputStatusCellBackground(syncStatus) {
   const st = String(syncStatus || '').trim();
   const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
-  if (st === S.SYNCED || st === S.EXCLUDED_DONE) {
+  if (
+    st === S.SYNCED ||
+    st === S.EXCLUDED_DONE ||
+    st.startsWith(S.ALREADY_REPLIED_PREFIX)
+  ) {
     return '#d9ead3';
   }
-  if (st.startsWith(S.DUPLICATE_PREFIX)) {
+  if (st === S.DUPLICATE_UNLOCKED) {
+    return '#cfe2f3';
+  }
+  if (
+    st.startsWith(S.DUPLICATE_PREFIX) ||
+    st.startsWith(S.BATCH_DUPLICATE_PREFIX) ||
+    st.startsWith(S.TARGET_ID_CONFLICT_PREFIX) ||
+    st === S.TRANSMISSION_UNCERTAIN
+  ) {
     return '#f4cccc';
   }
   if (st === S.EXCLUDED_PENDING || st.startsWith('📌 消込先なし')) {
     return '#e8eaed';
   }
   return '#fff2cc';
+}
+
+/**
+ * 重複ガード解除（🔓）の対象にできるステータスかを判定する
+ * （重複検出・同日別科・バッチ内重複・バッチ内同日別科のみ許可。⚠ 同一消込先ID重複は絶対に許可しない）
+ * @param {string} syncStatus
+ * @return {boolean}
+ */
+function isUnlockableDuplicateStatus(syncStatus) {
+  const st = String(syncStatus || '').trim();
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  if (st.startsWith(S.TARGET_ID_CONFLICT_PREFIX)) {
+    return false;
+  }
+  return (
+    st.startsWith(S.DUPLICATE_PREFIX) ||
+    st.startsWith(S.SAME_DAY_OTHER_DEPT_PREFIX) ||
+    st.startsWith(S.BATCH_DUPLICATE_PREFIX) ||
+    st.startsWith(S.BATCH_OTHER_DEPT_PREFIX)
+  );
+}
+
+/**
+ * 大量JSON貼付シート（📥 大量JSON貼付）を取得または初期作成・フォーマット整備する
+ * ※HtmlService ダイアログを使わず、A列複数セルへの分割貼付とB3チェックボックスで完結させる
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {GoogleAppsScript.Spreadsheet.Sheet}
+ */
+function getOrCreateBulkJsonInputSheet(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const sheetName = SANTE_CONFIG.SHEETS.BULK_JSON_INPUT;
+  let sheet = spreadsheet.getSheetByName(sheetName);
+  const isNew = !sheet;
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(sheetName);
+  }
+
+  ensureSheetMinColumns(sheet, 2);
+
+  sheet
+    .getRange(1, 1, 1, 2)
+    .setValues([['📥 大量JSON貼付（月次漏れチェック・100〜300件対応）', '']])
+    .setBackground('#1f4e78')
+    .setFontColor('#ffffff')
+    .setFontWeight('bold');
+
+  sheet
+    .getRange(2, 1, 1, 2)
+    .setValues([
+      [
+        '⚠ 患者情報（PHI）保護注意: このシートには患者情報が含まれます。スプレッドシートの共有範囲を広げないでください（展開成功後のみ貼付欄を自動消去します）。',
+        '',
+      ],
+    ])
+    .setBackground('#fff2cc')
+    .setFontWeight('bold');
+
+  sheet
+    .getRange(3, 1)
+    .setValue('既存入力列の右側に追加展開する（OFF時は既存未処理列があると上書きせず停止）')
+    .setFontWeight('bold');
+
+  const appendCell = sheet.getRange(
+    SANTE_CONFIG.BULK_JSON_LAYOUT.APPEND_MODE_ROW,
+    SANTE_CONFIG.BULK_JSON_LAYOUT.APPEND_MODE_COL
+  );
+  appendCell.insertCheckboxes();
+  const curAppendVal = appendCell.getValue();
+  if (isNew || (curAppendVal !== true && curAppendVal !== false)) {
+    appendCell.setValue(true);
+  }
+
+  sheet
+    .getRange(4, 1)
+    .setValue(
+      '使い方: A6セル以降（1セル上限を超える場合はA6, A7, A8...へ分割可）にJSONを貼り付け、メニュー「🏥 SANTE-BRIDGE 連携メニュー ＞ 📥 大量JSONを読み込む（月次チェック・100件超対応）」を実行してください。'
+    )
+    .setFontColor('#444444');
+
+  sheet
+    .getRange(5, 1, 1, 2)
+    .setValues([['📋 JSON貼付エリア（A6以降に分割貼付可・上から順に連結して読み込みます）', '']])
+    .setBackground('#d9e1f2')
+    .setFontWeight('bold');
+
+  sheet.setColumnWidth(1, 680);
+  sheet.setColumnWidth(2, 90);
+  sheet.setFrozenRows(5);
+
+  return sheet;
+}
+
+/**
+ * メニュー「🏥 SANTE-BRIDGE 連携メニュー ＞ 📥 大量JSONを読み込む（月次チェック・100件超対応）」:
+ * `📥 大量JSON貼付` シートの A6 以降に分割貼付されたテキストを上から順に連結して読み込み、
+ * B3 チェックボックスの設定に従って `紹介・逆紹介入力` シートへ横展開・照合する。
+ * 展開成功時のみ A6 以降の貼付内容を消去し、失敗時は再実行できるよう貼付内容を保持する。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @return {{
+ *   loaded: boolean,
+ *   expandedCount: number,
+ *   matchedCount: number,
+ *   startCol: number,
+ *   appendMode: boolean,
+ *   clearedPasteArea: boolean,
+ *   reason?: string
+ * }}
+ */
+function loadBulkJsonFromSheet(ss) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const bulkSheet = getOrCreateBulkJsonInputSheet(spreadsheet);
+  const layout = SANTE_CONFIG.BULK_JSON_LAYOUT;
+
+  const appendVal = bulkSheet
+    .getRange(layout.APPEND_MODE_ROW, layout.APPEND_MODE_COL)
+    .getValue();
+  const appendMode = appendVal === true || String(appendVal).toUpperCase() === 'TRUE';
+
+  const lastRow = bulkSheet.getLastRow();
+  if (lastRow < layout.PASTE_START_ROW) {
+    spreadsheet.toast(
+      `「${SANTE_CONFIG.SHEETS.BULK_JSON_INPUT}」シートのA${layout.PASTE_START_ROW}セル以降にJSONを貼り付けてから実行してください。`,
+      'ℹ️ 大量JSON読込',
+      6
+    );
+    return {
+      loaded: false,
+      expandedCount: 0,
+      matchedCount: 0,
+      startCol: SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL,
+      appendMode: appendMode,
+      clearedPasteArea: false,
+      reason: 'empty',
+    };
+  }
+
+  const numRows = lastRow - layout.PASTE_START_ROW + 1;
+  const pasteRange = bulkSheet.getRange(layout.PASTE_START_ROW, layout.PASTE_COL, numRows, 1);
+  const rawCells = pasteRange.getValues();
+  const nonEmptyParts = [];
+  for (let i = 0; i < rawCells.length; i++) {
+    const cellText = String(
+      rawCells[i][0] !== undefined && rawCells[i][0] !== null ? rawCells[i][0] : ''
+    ).trim();
+    if (cellText !== '') {
+      nonEmptyParts.push(cellText);
+    }
+  }
+
+  if (nonEmptyParts.length === 0) {
+    spreadsheet.toast(
+      `「${SANTE_CONFIG.SHEETS.BULK_JSON_INPUT}」シートのA${layout.PASTE_START_ROW}セル以降にJSONを貼り付けてから実行してください。`,
+      'ℹ️ 大量JSON読込',
+      6
+    );
+    return {
+      loaded: false,
+      expandedCount: 0,
+      matchedCount: 0,
+      startCol: SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL,
+      appendMode: appendMode,
+      clearedPasteArea: false,
+      reason: 'empty',
+    };
+  }
+
+  const combinedText = nonEmptyParts.join('\n');
+
+  try {
+    const expandRes = expandJsonAndMatchLedger(combinedText, spreadsheet, {
+      appendMode: appendMode,
+    });
+    // 展開が正常に完了したあとだけ貼付内容をクリアする
+    pasteRange.clearContent();
+    return {
+      loaded: true,
+      expandedCount: expandRes.expandedCount,
+      matchedCount: expandRes.matchedCount,
+      startCol: expandRes.startCol,
+      appendMode: appendMode,
+      clearedPasteArea: true,
+    };
+  } catch (err) {
+    const safeMsg = err && err.message ? String(err.message) : '大量JSONの読み込みに失敗しました。';
+    Logger.log(`大量JSON読込エラー: ${safeMsg}`);
+    spreadsheet.toast(
+      `大量JSON読込を中止しました（貼付内容は保持されています）: ${safeMsg}`,
+      '🚨 大量JSON読込エラー',
+      10
+    );
+    throw err;
+  }
 }
 
 /**
@@ -655,64 +1209,540 @@ function applyOurDoctorValidationToCell(doctorCell, rawOurDept, rawOurDoctor) {
 }
 
 /**
+ * 入力シート左側にある新規登録候補列群（leftCols）に対して、バッチ内重複・バッチ内同日別科を判定する
+ * @param {Object} colData
+ * @param {Array<Object>} leftCols
+ * @param {Object} ledgerCache
+ * @return {{
+ *   found: boolean,
+ *   duplicateKind: 'none'|'exact_duplicate'|'duplicate_partial_blank'|'same_day_other_dept',
+ *   conflictColNumber: number,
+ *   differingFields: Array<string>,
+ *   oneSideBlankFields: Array<string>
+ * }}
+ */
+function findLeftBatchDuplicate(colData, leftCols, ledgerCache) {
+  const empty = {
+    found: false,
+    duplicateKind: 'none',
+    conflictColNumber: 0,
+    differingFields: [],
+    oneSideBlankFields: [],
+  };
+  if (!colData || !leftCols || leftCols.length === 0) return empty;
+
+  const inputVisitDate = normalizeValidVisitDateYMD(colData.visitDate);
+  const inputPhase = String(colData.phase || '').trim();
+  if (!inputVisitDate || !inputPhase) return empty;
+
+  const resolvedInput = ledgerCache.resolveFacilityCached(colData.facilityName);
+  const inputCoreFacility = normalizeFacilityName(
+    resolvedInput.matchType === 'partial'
+      ? colData.facilityName
+      : resolvedInput.officialName || colData.facilityName
+  );
+  if (!inputCoreFacility) return empty;
+
+  let exactHit = null;
+  let partialBlankHit = null;
+  let otherDeptHit = null;
+
+  for (let i = 0; i < leftCols.length; i++) {
+    const left = leftCols[i];
+    if (!left || left.colNumber >= colData.colNumber) continue;
+    if (left.visitDate !== inputVisitDate) continue;
+    if (left.phase !== inputPhase) continue;
+    if (
+      !isLock1PatientMatched(
+        colData.patientId,
+        colData.patientName,
+        left.patientId,
+        left.patientName
+      )
+    ) {
+      continue;
+    }
+
+    const leftResolved = ledgerCache.resolveFacilityCached(left.facilityName);
+    const leftCoreFacility = normalizeFacilityName(
+      leftResolved.matchType === 'partial'
+        ? left.facilityName
+        : leftResolved.officialName || left.facilityName
+    );
+    if (!leftCoreFacility || leftCoreFacility !== inputCoreFacility) continue;
+
+    const detail = compareDuplicateDetailFields(colData, left, inputPhase);
+    const hit = {
+      found: true,
+      duplicateKind: detail.kind,
+      conflictColNumber: left.colNumber,
+      differingFields: detail.differingFields,
+      oneSideBlankFields: detail.oneSideBlankFields,
+    };
+
+    if (detail.kind === 'exact_duplicate') {
+      exactHit = hit;
+      break;
+    } else if (detail.kind === 'duplicate_partial_blank' && !partialBlankHit) {
+      partialBlankHit = hit;
+    } else if (detail.kind === 'same_day_other_dept' && !otherDeptHit) {
+      otherDeptHit = hit;
+    }
+  }
+
+  return exactHit || partialBlankHit || otherDeptHit || empty;
+}
+
+/**
+ * 同一入力シート（同一読み込みバッチ含む）内に、返書に対応する未登録の前方紹介列があるかを検索する
+ * @param {Object} replyCol
+ * @param {Array<Object>} allCols
+ * @param {Object} ledgerCache
+ * @return {number} 一致した前方紹介列の1-based列番号（見つからない場合は 0）
+ */
+function findSameBatchUnregisteredForward(replyCol, allCols, ledgerCache) {
+  if (!replyCol || !allCols || allCols.length === 0) return 0;
+
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  const resolvedReplyFac = ledgerCache.resolveFacilityCached(replyCol.facilityName);
+  const replyFacObj = {
+    lookupKey: resolvedReplyFac.lookupKey || '',
+    officialName:
+      resolvedReplyFac.matchType === 'partial'
+        ? replyCol.facilityName
+        : resolvedReplyFac.officialName || replyCol.facilityName,
+  };
+  const replyCore = normalizeFacilityName(replyFacObj.officialName);
+  const replyKey = normalizeCompactString(replyFacObj.lookupKey);
+
+  for (let i = 0; i < allCols.length; i++) {
+    const cand = allCols[i];
+    if (!cand || cand.colNumber === replyCol.colNumber) continue;
+    if (cand.phase !== SANTE_CONFIG.PHASES.FORWARD) continue;
+    const st = String(cand.syncStatus || '').trim();
+    if (st === S.SYNCED || st === S.EXCLUDED_DONE) continue;
+
+    if (
+      !isLock1PatientMatched(
+        replyCol.patientId,
+        replyCol.patientName,
+        cand.patientId,
+        cand.patientName
+      )
+    ) {
+      continue;
+    }
+
+    const candResolved = ledgerCache.resolveFacilityCached(cand.facilityName);
+    const candCore = normalizeFacilityName(
+      candResolved.matchType === 'partial'
+        ? cand.facilityName
+        : candResolved.officialName || cand.facilityName
+    );
+    const candKey = normalizeCompactString(candResolved.lookupKey || '');
+    const lock2 =
+      (replyKey && candKey && replyKey === candKey) ||
+      (replyCore && candCore && replyCore === candCore);
+    if (!lock2) continue;
+
+    if (!isLock3DoctorMatched(replyCol.facilityDoctor, cand.facilityDoctor)) {
+      continue;
+    }
+
+    return cand.colNumber;
+  }
+
+  return 0;
+}
+
+/**
+ * 入力列配列に対して、施設マスター名寄せ・未登録担当医師警告・重複ガード（台帳＋バッチ内＋同日別科＋片方空欄）・
+ * 解除ハッシュ検証・5重ロック照合（複数候補停止・既消込済厳格判定・同一バッチ内前方検出・同一消込先ID競合）を
+ * メモリ上で一括評価する共通エンジン（expand / rerun 両用）
+ *
+ * @param {Array<Object>} allCols 既存の左側列＋評価対象列の昇順配列
+ * @param {number} startEvalIdx 評価開始インデックス（expand時は既存列数、rerun時は0）
+ * @param {Array<Object>} facilityMasterList
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
+ * @param {Object} ledgerCache
+ * @param {{mode: 'expand'|'rerun'}} options
+ * @return {{matchedCount: number}}
+ */
+function evaluateColumnsMatchingAndGuards(
+  allCols,
+  startEvalIdx,
+  facilityMasterList,
+  ss,
+  ledgerCache,
+  options
+) {
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  const isFreshExpand = Boolean(options && options.mode === 'expand');
+  const leftNewRegisterCols = [];
+  const seenTargetRecordIdToCol = new Map();
+  let matchedCount = 0;
+
+  // 既存左側列（0 .. startEvalIdx - 1）から重複比較対象と使用中ターゲットIDを事前登録
+  for (let i = 0; i < startEvalIdx; i++) {
+    const left = allCols[i];
+    if (!left) continue;
+    const st = String(left.syncStatus || '').trim();
+    if (
+      (left.phase === SANTE_CONFIG.PHASES.FORWARD || left.phase === SANTE_CONFIG.PHASES.BACKWARD) &&
+      left.visitDate &&
+      st !== S.EXCLUDED_DONE &&
+      st !== S.TRANSMISSION_UNCERTAIN
+    ) {
+      leftNewRegisterCols.push(left);
+    }
+    const isAlreadyReplied =
+      st === S.SYNCED || String(left.row18Note || '').includes('[消込完了]');
+    if (
+      !isAlreadyReplied &&
+      (left.phase === SANTE_CONFIG.PHASES.REPLY || left.phase === SANTE_CONFIG.PHASES.BACKWARD) &&
+      left.targetRecordInfo
+    ) {
+      const parsed = parseTargetRecordInfo(left.targetRecordInfo);
+      if (parsed && parsed.kintoneRecordId && !seenTargetRecordIdToCol.has(parsed.kintoneRecordId)) {
+        seenTargetRecordIdToCol.set(parsed.kintoneRecordId, left.colNumber);
+      }
+    }
+  }
+
+  for (let i = startEvalIdx; i < allCols.length; i++) {
+    const col = allCols[i];
+    if (!col) continue;
+
+    // 1. 施設マスター名寄せ（SYNCED列でも10行目修正後の警告解除が効くよう全列で実行）
+    const resolvedFacility = ledgerCache.resolveFacilityCached(col.facilityName);
+    const officialFacilityName =
+      resolvedFacility.matchType === 'partial'
+        ? col.facilityName
+        : resolvedFacility.officialName || col.facilityName;
+    if (resolvedFacility.matchType === 'partial') {
+      const candidateNames = resolvedFacility.candidates.map((c) => c.officialName).join('／');
+      col.row10Note = `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`;
+    } else if (resolvedFacility.matchType === 'none') {
+      col.row10Note = FACILITY_UNMATCHED_NOTE;
+    } else {
+      col.row10Note = '';
+      if (officialFacilityName) {
+        col.facilityName = officialFacilityName;
+      }
+    }
+
+    // 2. 担当医師未登録事前警告（14行目）
+    const doctorCheck = evaluateOurDoctorInputWarning(col.ourDept, col.ourDoctor);
+    if (doctorCheck.isUnregistered) {
+      col.row14Note = doctorCheck.warningNote;
+      col.row14Bg = UNREGISTERED_OUR_DOCTOR_WARNING_BG;
+    } else {
+      col.row14Note = '';
+      col.row14Bg = null;
+    }
+
+    const prevStatus = String(col.syncStatus || '').trim();
+    const isAlreadyFinalized =
+      prevStatus === S.SYNCED ||
+      prevStatus === S.EXCLUDED_DONE ||
+      prevStatus === S.TRANSMISSION_UNCERTAIN;
+
+    if (isAlreadyFinalized) {
+      continue;
+    }
+
+    // 270秒中断後など POST済・消込待ち の後方列は POST状態を壊さずターゲットID競合だけ記録
+    if (prevStatus === S.POSTED_AWAITING_REPLY_PUT) {
+      if (col.targetRecordInfo) {
+        const parsedAwaiting = parseTargetRecordInfo(col.targetRecordInfo);
+        if (parsedAwaiting && parsedAwaiting.kintoneRecordId) {
+          if (!seenTargetRecordIdToCol.has(parsedAwaiting.kintoneRecordId)) {
+            seenTargetRecordIdToCol.set(parsedAwaiting.kintoneRecordId, col.colNumber);
+          }
+        }
+      }
+      continue;
+    }
+
+    // 3. フェーズ未確定・登録対象外3分類・受診日未確定の判定
+    if (!col.phase) {
+      col.syncStatus = S.PHASE_UNRESOLVED;
+      col.row4Note = '';
+      col.row18Bg = null;
+      continue;
+    }
+    if (isExcludedNoRegisterPhase(col.phase)) {
+      col.syncStatus = S.EXCLUDED_PENDING;
+      col.row4Note = '';
+      col.row18Bg = null;
+      continue;
+    }
+    if (!col.visitDate) {
+      col.syncStatus = S.VISIT_DATE_UNRESOLVED;
+      col.row4Note = '';
+      col.row18Bg = null;
+      if (col.phase === SANTE_CONFIG.PHASES.REPLY || col.phase === SANTE_CONFIG.PHASES.BACKWARD) {
+        col.targetRecordInfo = '';
+        col.row18Note = '受診日が空のため照合できません';
+      }
+      continue;
+    }
+
+    // 4. 重複ガード解除（🔓）の改変検知ハッシュ検証
+    let hasValidUnlock = false;
+    if (prevStatus === S.DUPLICATE_UNLOCKED) {
+      const storedHash = extractUnlockHashFromNote(col.row4Note);
+      const currentHash = computeColumnDuplicateFingerprint(col);
+      if (storedHash && storedHash === currentHash) {
+        hasValidUnlock = true;
+      } else {
+        // 解除後に内容が修正されたため解除を無効化し、再チェックへ進む
+        col.row4Note = '';
+      }
+    }
+
+    let computedStatus = hasValidUnlock
+      ? S.DUPLICATE_UNLOCKED
+      : prevStatus === S.DOC_READY && col.reportDocUrl
+        ? S.DOC_READY
+        : S.PENDING;
+    let computedRow4Note = hasValidUnlock ? col.row4Note : '';
+    let isDuplicateBlocked = false;
+
+    // 5. 新規登録対象（前方・後方）の重複／同日別科／バッチ内重複チェック
+    const isNewRegisterPhase =
+      col.phase === SANTE_CONFIG.PHASES.FORWARD || col.phase === SANTE_CONFIG.PHASES.BACKWARD;
+    if (isNewRegisterPhase) {
+      if (!hasValidUnlock) {
+        const ledgerDup = findDuplicateLedgerRecord(
+          {
+            visitDate: col.visitDate,
+            patientId: col.patientId,
+            patientName: col.patientName,
+            phase: col.phase,
+            facilityName: col.facilityName,
+            facilityDept: col.facilityDept,
+            facilityDoctor: col.facilityDoctor,
+            ourDept: col.ourDept,
+            referralDept: col.referralDept,
+          },
+          facilityMasterList,
+          ss,
+          ledgerCache
+        );
+
+        if (ledgerDup.isDuplicate) {
+          isDuplicateBlocked = true;
+          const dupId = ledgerDup.kintoneRecordId || 'ID不明';
+          if (ledgerDup.duplicateKind === 'same_day_other_dept') {
+            computedStatus = `${S.SAME_DAY_OTHER_DEPT_PREFIX}（kintone#${dupId}）`;
+            computedRow4Note = `既存 kintone#${dupId} と基本キーは一致しましたが、異なる項目（${ledgerDup.differingFields.join('・')}）があるため同日別科候補として停止しました（月次一括除外の対象外）。`;
+          } else {
+            computedStatus = `${S.DUPLICATE_PREFIX}（既存: kintone#${dupId}）`;
+            if (ledgerDup.duplicateKind === 'duplicate_partial_blank') {
+              computedRow4Note = `${PARTIAL_BLANK_REVIEW_MARKER} 既存 kintone#${dupId} と基本キーは一致しましたが、比較項目（${ledgerDup.oneSideBlankFields.join('・')}）の片方が空欄のため月次一括除外の対象外です。内容を確認してください。`;
+            } else {
+              computedRow4Note = '';
+            }
+          }
+        } else {
+          const batchDup = findLeftBatchDuplicate(col, leftNewRegisterCols, ledgerCache);
+          if (batchDup.found) {
+            isDuplicateBlocked = true;
+            const conflictLetter = columnNumberToLetter(batchDup.conflictColNumber);
+            if (batchDup.duplicateKind === 'same_day_other_dept') {
+              computedStatus = `${S.BATCH_OTHER_DEPT_PREFIX}（${conflictLetter}列）`;
+              computedRow4Note = `${conflictLetter}列と基本キーは一致しましたが、異なる項目（${batchDup.differingFields.join('・')}）があるため同日別科候補として停止しました（月次一括除外の対象外）。`;
+            } else {
+              computedStatus = `${S.BATCH_DUPLICATE_PREFIX}（${conflictLetter}列と重複）`;
+              if (batchDup.duplicateKind === 'duplicate_partial_blank') {
+                computedRow4Note = `${PARTIAL_BLANK_REVIEW_MARKER} ${conflictLetter}列と基本キーは一致しましたが、比較項目（${batchDup.oneSideBlankFields.join('・')}）の片方が空欄のため月次一括除外の対象外です。内容を確認してください。`;
+              } else {
+                computedRow4Note = '';
+              }
+            }
+          }
+        }
+      }
+      leftNewRegisterCols.push(col);
+    }
+
+    // 6. 返書・後方の5重ロック照合（複数候補停止・既消込済厳格判定・同一バッチ前方検出・同一消込先ID競合）
+    const isReplyOrBackward =
+      col.phase === SANTE_CONFIG.PHASES.REPLY || col.phase === SANTE_CONFIG.PHASES.BACKWARD;
+    const isAlreadyRepliedByNote = String(col.row18Note || '').includes('[消込完了]');
+
+    if (isReplyOrBackward && !isAlreadyRepliedByNote && !isDuplicateBlocked) {
+      const existingParsedTarget = !isFreshExpand ? parseTargetRecordInfo(col.targetRecordInfo) : null;
+      const matchResult = findFiveLockTarget(
+        {
+          visitDate: col.visitDate,
+          patientId: col.patientId,
+          patientName: col.patientName,
+          phase: col.phase,
+          facilityName: col.facilityName,
+          facilityDoctor: col.facilityDoctor,
+          lookupKey: resolvedFacility.lookupKey,
+        },
+        facilityMasterList,
+        ss,
+        ledgerCache
+      );
+
+      if (matchResult.matched) {
+        col.targetRecordInfo = matchResult.formattedTargetInfo;
+        col.row18Bg = null;
+        col.row18Note = `${isFreshExpand ? '5重ロック照合一致' : '5重ロック再照合一致'}: ${matchResult.ledgerSheetName} 行#${matchResult.ledgerRowNumber}`;
+        matchedCount++;
+      } else if (matchResult.unmatchedReason === 'multiple_candidates') {
+        if (!isFreshExpand && existingParsedTarget && existingParsedTarget.kintoneRecordId) {
+          // 人が候補確認のうえ18行目へ手動指定済みの場合はその指定を保持
+          col.row18Bg = null;
+          col.row18Note = `手動指定された消込先ID: kintone#${existingParsedTarget.kintoneRecordId}（複数候補から手動選択済）`;
+        } else {
+          // 複数候補時は優先1件を18行目へ自動入力せず空欄＋薄黄色＋メモ表示で停止
+          col.targetRecordInfo = '';
+          col.row18Bg = TARGET_WARNING_BG;
+          col.row18Note = formatMultipleReplyCandidateNote(matchResult.matchedCandidates);
+          computedStatus = S.REPLY_CANDIDATE_REVIEW;
+          computedRow4Note = '';
+        }
+      } else if (matchResult.unmatchedReason === 'candidate_mismatch') {
+        col.targetRecordInfo = '';
+        col.row18Note = formatPartialReplyCandidateNote(matchResult.partialCandidates);
+        if (col.phase === SANTE_CONFIG.PHASES.REPLY) {
+          col.row18Bg = TARGET_WARNING_BG;
+          computedStatus = S.REPLY_CANDIDATE_REVIEW;
+        } else {
+          col.row18Bg = null;
+        }
+      } else if (col.phase === SANTE_CONFIG.PHASES.REPLY) {
+        col.targetRecordInfo = '';
+        // 同一読み込み内に未登録の対応前方紹介がある場合は最優先で区別表示（既消込誤除外も防止）
+        const sameBatchFwdCol = findSameBatchUnregisteredForward(col, allCols, ledgerCache);
+        if (sameBatchFwdCol > 0) {
+          const fwdLetter = columnNumberToLetter(sameBatchFwdCol);
+          computedStatus = S.REPLY_NO_FORWARD;
+          col.row18Bg = TARGET_WARNING_BG;
+          col.row18Note = `⚠ 同一読込内（${fwdLetter}列）に対応する未登録の前方紹介があります。先に前方紹介を「🚀 一括実行」で登録したあと、「🔍 全列の5重ロック再照合」を実行して消し込んでください。\n${REPLY_NO_FORWARD_NOTE}`;
+        } else {
+          // 当年度・前年度の台帳から「作成・送付完了」または「返書不要（医師判断）」の前方記録を検索
+          const closedRes = findClosedForwardLedgerRecords(
+            {
+              visitDate: col.visitDate,
+              patientId: col.patientId,
+              patientName: col.patientName,
+              phase: col.phase,
+              facilityName: col.facilityName,
+              facilityDoctor: col.facilityDoctor,
+              lookupKey: resolvedFacility.lookupKey,
+            },
+            facilityMasterList,
+            ss,
+            ledgerCache
+          );
+
+          if (closedRes.canAutoExclude && closedRes.matchedRecord) {
+            const m = closedRes.matchedRecord;
+            computedStatus = `${S.ALREADY_REPLIED_PREFIX}（既存: kintone#${m.kintoneRecordId || 'ID不明'} / 返書日:${m.replyDate}）`;
+            col.row18Bg = null;
+            col.row18Note = `既消込済（月次一括除外対象）: ${m.ledgerSheetName} 行#${m.ledgerRowNumber} / kintone#${m.kintoneRecordId} / 返書ステータス:${m.replyStatus} / 返書日:${m.replyDate}`;
+          } else if (closedRes.hasClosedMatches) {
+            computedStatus = S.ALREADY_REPLIED_REVIEW;
+            col.row18Bg = TARGET_WARNING_BG;
+            col.row18Note = formatClosedForwardReviewNote(
+              closedRes.closedMatches,
+              closedRes.reviewReason
+            );
+          } else {
+            computedStatus = S.REPLY_NO_FORWARD;
+            col.row18Bg = null;
+            col.row18Note = REPLY_NO_FORWARD_NOTE;
+          }
+        }
+      } else {
+        // 後方（逆紹介）で未返書前方が見つからないのは通常ケースのため未連携のまま
+        col.targetRecordInfo = '';
+        col.row18Bg = null;
+        col.row18Note = '5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。';
+      }
+
+      // 7. 同一消込先ID重複チェック（返書・後方共通。🔓でも絶対にバイパスさせない）
+      const finalTarget = parseTargetRecordInfo(col.targetRecordInfo);
+      if (finalTarget && finalTarget.kintoneRecordId) {
+        const targetId = finalTarget.kintoneRecordId;
+        if (seenTargetRecordIdToCol.has(targetId)) {
+          const firstColNum = seenTargetRecordIdToCol.get(targetId);
+          const firstLetter = columnNumberToLetter(firstColNum);
+          computedStatus = `${S.TARGET_ID_CONFLICT_PREFIX}（${firstLetter}列と競合）`;
+          computedRow4Note = `${firstLetter}列と同じ消込先（kintone#${targetId}）を指しています。競合を解消するまで自動消込を停止します（🔓重複ガード解除では通せません）。`;
+          col.row18Bg = TARGET_WARNING_BG;
+          col.row18Note = `⚠ ${firstLetter}列と同じ消込先（kintone#${targetId}）を指しています。後の返書日で上書きされるのを防ぐため自動消込を停止しました（🔓重複ガード解除では通せません）。`;
+          if (matchResult.matched) {
+            matchedCount = Math.max(0, matchedCount - 1);
+          }
+        } else {
+          seenTargetRecordIdToCol.set(targetId, col.colNumber);
+        }
+      }
+    }
+
+    col.syncStatus = computedStatus;
+    col.row4Note = computedRow4Note;
+  }
+
+  return { matchedCount: matchedCount };
+}
+
+/**
  * 【要件A】JSON文字列をパースしてC列以降に横展開し、
- * 施設マスター名寄せ＆年度別台帳との5重ロック自動照合を一括実行する
+ * 施設マスター名寄せ・重複ガード（台帳＋バッチ内＋同日別科）・5重ロック自動照合（複数候補停止・既消込済判定・競合検知）を
+ * 2次元配列バッチ処理＋台帳キャッシュで高速に一括実行する
  *
  * @param {string} rawJsonText
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {{appendMode?: boolean}=} options appendMode===false時は既存未処理列があれば上書きせず停止
  * @return {{expandedCount: number, matchedCount: number, startCol: number}}
  */
-function expandJsonAndMatchLedger(rawJsonText, ss) {
+function expandJsonAndMatchLedger(rawJsonText, ss, options) {
   const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
   const inputSheet = spreadsheet.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
   if (!inputSheet) {
     throw new Error(`シート「${SANTE_CONFIG.SHEETS.INPUT}」が存在しません。初期設定を実行してください。`);
   }
 
+  // 全ブロックを先に厳密解析（1ブロックでも失敗すれば入力シートへ1セルも書き込まず停止）
   const rawRecords = parseGeminiJsonInput(rawJsonText);
   if (rawRecords.length === 0) {
     return { expandedCount: 0, matchedCount: 0, startCol: 3 };
   }
 
-  const facilityMasterList = loadFacilityMasterList(spreadsheet);
-  const startCol = findNextAvailableColumn(inputSheet);
+  const dataStartCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const lastCol = inputSheet.getLastColumn();
+  const existingSpan = lastCol >= dataStartCol ? lastCol - dataStartCol + 1 : 0;
+  const activeExistingCols = collectNonEmptyRemainingColumnIndices(inputSheet, [], existingSpan);
+
+  if (options && options.appendMode === false && activeExistingCols.length > 0) {
+    throw new Error(
+      `入力シートに未処理のデータ列（${activeExistingCols.length}列）が残っているため上書き展開を中止しました。右側に追加展開する場合は「${SANTE_CONFIG.SHEETS.BULK_JSON_INPUT}」シートのB3チェックボックスをONにして再実行してください。`
+    );
+  }
+
+  const startCol = activeExistingCols.length > 0 ? Math.max(...activeExistingCols) + 1 : dataStartCol;
   const numCols = rawRecords.length;
 
-  // 4行目（ステータス行）＋ 5〜20行目（16行分）の列マトリクスを構築
-  const statusRowValues = [];
-  const rowCount = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - SANTE_CONFIG.INPUT_LAYOUT.ROW_START + 1; // 16
-  const columnMatrix = Array.from({ length: rowCount }, () => new Array(numCols).fill(''));
-  const targetNotes = new Array(numCols).fill('');
-  const facilityNotes = new Array(numCols).fill('');
-  const ourDoctorNotes = new Array(numCols).fill('');
-  const ourDoctorWarningFlags = new Array(numCols).fill(false);
+  // 書き込み前にシート列数を確保（不足時は insertColumnsAfter で拡張）
+  ensureSheetMinColumns(inputSheet, startCol + numCols - 1);
 
-  let matchedCount = 0;
+  const facilityMasterList = loadFacilityMasterList(spreadsheet);
+  const ledgerCache = createLedgerLookupCache(spreadsheet, facilityMasterList);
 
-  rawRecords.forEach((rawItem, colIdx) => {
+  // 既存の左側列（バッチ内重複・同一消込先ID競合・同一読込内前方検出用）
+  const existingCols = readAllInputColumns(inputSheet);
+
+  // 新規展開列オブジェクト群を構築
+  const newCols = rawRecords.map((rawItem, idx) => {
     const rec = normalizeRawJsonRecord(rawItem);
-
-    // 14行目（担当医師）が未登録（OUR_DOCTOR_OPTIONS外）の場合は展開時点で事前警告を付与
-    const doctorCheck = evaluateOurDoctorInputWarning(rec.ourDept, rec.ourDoctor);
-    if (doctorCheck.isUnregistered) {
-      ourDoctorNotes[colIdx] = doctorCheck.warningNote;
-      ourDoctorWarningFlags[colIdx] = true;
-    }
-
-    // 施設マスターによる名寄せ（正式名称・更新用キー・FAX番号の取得）
-    const resolvedFacility = resolveFacility(rec.facilityName, facilityMasterList);
-    const officialFacilityName =
-      resolvedFacility.matchType === 'partial'
-        ? rec.facilityName
-        : resolvedFacility.officialName || rec.facilityName;
-    if (resolvedFacility.matchType === 'partial') {
-      const candidateNames = resolvedFacility.candidates.map((c) => c.officialName).join('／');
-      facilityNotes[colIdx] = `施設名が部分一致のみ: 候補 ${candidateNames}。マスター別名に登録するか正式名称を入力してください`;
-    } else if (resolvedFacility.matchType === 'none') {
-      facilityNotes[colIdx] = FACILITY_UNMATCHED_NOTE;
-    }
-
-    // 15行目: 前方 かつ 入院 かつ 受診日が確定している場合は初期値 TRUE、外来・未確定等は FALSE（手動チェック可）
     const defaultNeedReport =
       rec.phase === SANTE_CONFIG.PHASES.FORWARD &&
       Boolean(rec.visitDate) &&
@@ -720,125 +1750,100 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
     const needFirstReport =
       rec.needFirstReport !== null ? rec.needFirstReport : defaultNeedReport;
 
-    // 18行目: 連携フェーズが「返書」または「後方」の場合、5重ロック自動照合を実行（受診日が空なら照合スキップ）
-    let targetRecordInfo = '';
-    let matchResult = null;
-    const isReplyOrBackward =
-      rec.phase === SANTE_CONFIG.PHASES.REPLY || rec.phase === SANTE_CONFIG.PHASES.BACKWARD;
-
-    if (isReplyOrBackward) {
-      if (!rec.visitDate) {
-        targetRecordInfo = '';
-        targetNotes[colIdx] = '受診日が空のため照合できません';
-      } else {
-        matchResult = findFiveLockTarget(
-          {
-            visitDate: rec.visitDate,
-            patientId: rec.patientId,
-            patientName: rec.patientName,
-            phase: rec.phase,
-            facilityName: officialFacilityName,
-            facilityDoctor: rec.facilityDoctor,
-            lookupKey: resolvedFacility.lookupKey,
-          },
-          facilityMasterList,
-          spreadsheet
-        );
-
-        if (matchResult.matched) {
-          targetRecordInfo = matchResult.formattedTargetInfo;
-          matchedCount++;
-          targetNotes[colIdx] = `5重ロック照合一致: ${matchResult.ledgerSheetName} 行#${matchResult.ledgerRowNumber}`;
-        } else if (matchResult.unmatchedReason === 'candidate_mismatch') {
-          targetRecordInfo = '';
-          targetNotes[colIdx] = formatPartialReplyCandidateNote(matchResult.partialCandidates);
-        } else if (rec.phase === SANTE_CONFIG.PHASES.REPLY) {
-          targetRecordInfo = '';
-          targetNotes[colIdx] = REPLY_NO_FORWARD_NOTE;
-        } else {
-          targetRecordInfo = '';
-          targetNotes[colIdx] = '5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。';
-        }
-      }
-    }
-
-    let initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING;
-    if (!rec.phase) {
-      initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED;
-    } else if (isExcludedNoRegisterPhase(rec.phase)) {
-      initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_PENDING;
-    } else if (!rec.visitDate) {
-      initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED;
-    } else if (rec.phase === SANTE_CONFIG.PHASES.REPLY && matchResult && !matchResult.matched) {
-      if (matchResult.unmatchedReason === 'candidate_mismatch') {
-        initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_CANDIDATE_REVIEW;
-      } else {
-        initialColStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_NO_FORWARD;
-      }
-    }
-    statusRowValues.push(initialColStatus);
-
-    // 5行目〜20行目（index 0〜15）へのマッピング
-    columnMatrix[0][colIdx] = rec.visitDate;           // 5行目: 受診日
-    columnMatrix[1][colIdx] = rec.patientId;           // 6行目: 患者ID
-    columnMatrix[2][colIdx] = rec.patientName;         // 7行目: 患者氏名
-    columnMatrix[3][colIdx] = rec.phase;               // 8行目: 連携フェーズ
-    columnMatrix[4][colIdx] = rec.visitType;           // 9行目: 受入・送出形態
-    columnMatrix[5][colIdx] = officialFacilityName;    // 10行目: 連携先施設名（名寄せ後正式名称）
-    columnMatrix[6][colIdx] = rec.facilityDept;        // 11行目: 連携先診療科
-    columnMatrix[7][colIdx] = rec.facilityDoctor;      // 12行目: 連携先医師名
-    columnMatrix[8][colIdx] = rec.ourDept;             // 13行目: 当院担当診療科
-    columnMatrix[9][colIdx] = rec.ourDoctor;           // 14行目: 担当医師
-    columnMatrix[10][colIdx] = needFirstReport;        // 15行目: 📝 第一報作成
-    columnMatrix[11][colIdx] = '';                     // 16行目: 🔗 報告書ドキュメント
-    columnMatrix[12][colIdx] = false;                  // 17行目: ✅ FAX送信完了
-    columnMatrix[13][colIdx] = targetRecordInfo;       // 18行目: 🎯 返書消込ターゲットID
-    columnMatrix[14][colIdx] = rec.remarks;            // 19行目: 備考・連絡事項
-    columnMatrix[15][colIdx] = rec.referralDept;       // 20行目: 紹介先診療科（宛先科）
+    return {
+      colNumber: startCol + idx,
+      syncStatus: SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING,
+      visitDate: rec.visitDate,
+      patientId: rec.patientId,
+      patientName: rec.patientName,
+      phase: rec.phase,
+      visitType: rec.visitType,
+      facilityName: rec.facilityName,
+      facilityDept: rec.facilityDept,
+      facilityDoctor: rec.facilityDoctor,
+      ourDept: rec.ourDept,
+      ourDoctor: rec.ourDoctor,
+      needFirstReport: needFirstReport,
+      reportDocUrl: '',
+      faxSent: false,
+      targetRecordInfo: '',
+      remarks: rec.remarks,
+      referralDept: rec.referralDept,
+      row4Note: '',
+      row5Note: '',
+      row10Note: '',
+      row14Note: '',
+      row14Bg: null,
+      row18Note: '',
+      row18Bg: null,
+    };
   });
 
-  // 入力規則とチェックボックスを設定した上で値を一括書き込み
+  const allCols = existingCols.concat(newCols);
+  const evalRes = evaluateColumnsMatchingAndGuards(
+    allCols,
+    existingCols.length,
+    facilityMasterList,
+    spreadsheet,
+    ledgerCache,
+    { mode: 'expand' }
+  );
+
+  // 入力規則とチェックボックスを1範囲バッチで設定
   applyInputColumnValidations(inputSheet, startCol, numCols);
 
-  const statusRowRange = inputSheet.getRange(
-    SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW,
-    startCol,
-    1,
-    numCols
-  );
-  statusRowRange
-    .setValues([statusRowValues])
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4〜20行目 (17行)
+  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+  const values2D = Array.from({ length: totalRows }, () => new Array(numCols).fill(''));
+  const notes2D = Array.from({ length: totalRows }, () => new Array(numCols).fill(''));
+  const backgrounds2D = Array.from({ length: totalRows }, () => new Array(numCols).fill(null));
+
+  const facilityOffset = rows.FACILITY_NAME - statusRow;
+  const ourDoctorOffset = rows.OUR_DOCTOR - statusRow;
+  const targetOffset = rows.TARGET_RECORD_INFO - statusRow;
+
+  for (let cIdx = 0; cIdx < numCols; cIdx++) {
+    const col = newCols[cIdx];
+    values2D[0][cIdx] = col.syncStatus;
+    values2D[1][cIdx] = col.visitDate;
+    values2D[2][cIdx] = col.patientId;
+    values2D[3][cIdx] = col.patientName;
+    values2D[4][cIdx] = col.phase;
+    values2D[5][cIdx] = col.visitType;
+    values2D[6][cIdx] = col.facilityName;
+    values2D[7][cIdx] = col.facilityDept;
+    values2D[8][cIdx] = col.facilityDoctor;
+    values2D[9][cIdx] = col.ourDept;
+    values2D[10][cIdx] = col.ourDoctor;
+    values2D[11][cIdx] = col.needFirstReport;
+    values2D[12][cIdx] = col.reportDocUrl;
+    values2D[13][cIdx] = col.faxSent;
+    values2D[14][cIdx] = col.targetRecordInfo;
+    values2D[15][cIdx] = col.remarks;
+    values2D[16][cIdx] = col.referralDept;
+
+    notes2D[0][cIdx] = col.row4Note || '';
+    notes2D[facilityOffset][cIdx] = col.row10Note || '';
+    notes2D[ourDoctorOffset][cIdx] = col.row14Note || '';
+    notes2D[targetOffset][cIdx] = col.row18Note || '';
+
+    backgrounds2D[0][cIdx] = getInputStatusCellBackground(col.syncStatus);
+    backgrounds2D[ourDoctorOffset][cIdx] = col.row14Bg || null;
+    backgrounds2D[targetOffset][cIdx] = col.row18Bg || null;
+  }
+
+  // 4〜20行目の値・メモ・背景色を2次元配列で一括書き込み（1列ずつのループを行わない）
+  const fullRange = inputSheet.getRange(statusRow, startCol, totalRows, numCols);
+  fullRange.setValues(values2D);
+  fullRange.setNotes(notes2D);
+  if (typeof fullRange.setBackgrounds === 'function') {
+    fullRange.setBackgrounds(backgrounds2D);
+  }
+  inputSheet
+    .getRange(statusRow, startCol, 1, numCols)
     .setHorizontalAlignment('center')
     .setFontWeight('bold');
-  for (let cIdx = 0; cIdx < numCols; cIdx++) {
-    inputSheet
-      .getRange(SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW, startCol + cIdx)
-      .setBackground(getInputStatusCellBackground(statusRowValues[cIdx]));
-  }
-
-  inputSheet
-    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROW_START, startCol, rowCount, numCols)
-    .setValues(columnMatrix);
-
-  // 10行目に部分一致・未一致の警告メモを付与（一致時は空文字でクリア）
-  inputSheet
-    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.FACILITY_NAME, startCol, 1, numCols)
-    .setNotes([facilityNotes]);
-
-  // 14行目（担当医師）に未登録医師の警告メモ・薄黄色背景色を付与（正規医師・空欄時はクリア）
-  inputSheet
-    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol, 1, numCols)
-    .setNotes([ourDoctorNotes]);
-  for (let cIdx = 0; cIdx < numCols; cIdx++) {
-    inputSheet
-      .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.OUR_DOCTOR, startCol + cIdx)
-      .setBackground(ourDoctorWarningFlags[cIdx] ? UNREGISTERED_OUR_DOCTOR_WARNING_BG : null);
-  }
-
-  // 18行目に照合結果の補足メモを付与
-  inputSheet
-    .getRange(SANTE_CONFIG.INPUT_LAYOUT.ROWS.TARGET_RECORD_INFO, startCol, 1, numCols)
-    .setNotes([targetNotes]);
 
   // ダッシュボードが存在する場合、年度切替や前年度台帳有無のズレがあれば自動再構築（例外隔離）
   if (typeof ensureDashboardMatchesCurrentFiscalYear === 'function') {
@@ -846,20 +1851,20 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
   }
 
   spreadsheet.toast(
-    `${numCols}件の患者データを横展開しました（5重ロック自動照合ヒット: ${matchedCount}件）`,
+    `${numCols}件の患者データを横展開しました（5重ロック自動照合ヒット: ${evalRes.matchedCount}件）`,
     '✅ SANTE-BRIDGE 展開完了',
     6
   );
 
   return {
     expandedCount: numCols,
-    matchedCount: matchedCount,
+    matchedCount: evalRes.matchedCount,
     startCol: startCol,
   };
 }
 
 /**
- * 紹介・逆紹介入力シートのC列以降の全有効列データを読み取る
+ * 紹介・逆紹介入力シートのC列以降の全有効列データを2次元配列で一括読み取りする
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @return {Array<{
  *   colNumber: number,
@@ -878,7 +1883,13 @@ function expandJsonAndMatchLedger(rawJsonText, ss) {
  *   reportDocUrl: string,
  *   faxSent: boolean,
  *   targetRecordInfo: string,
- *   remarks: string
+ *   remarks: string,
+ *   referralDept: string,
+ *   row4Note: string,
+ *   row5Note: string,
+ *   row10Note: string,
+ *   row14Note: string,
+ *   row18Note: string
  * }>}
  */
 function readAllInputColumns(inputSheet) {
@@ -889,9 +1900,20 @@ function readAllInputColumns(inputSheet) {
   const numCols = lastCol - startCol + 1;
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
   const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4行目〜20行目 (17行)
+  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
 
-  const values = inputSheet.getRange(statusRow, startCol, totalRows, numCols).getValues();
+  const fullRange = inputSheet.getRange(statusRow, startCol, totalRows, numCols);
+  const values = fullRange.getValues();
+  const notes =
+    typeof fullRange.getNotes === 'function'
+      ? fullRange.getNotes()
+      : Array.from({ length: totalRows }, () => new Array(numCols).fill(''));
   const columns = [];
+
+  const visitDateOffset = rows.VISIT_DATE - statusRow;
+  const facilityOffset = rows.FACILITY_NAME - statusRow;
+  const ourDoctorOffset = rows.OUR_DOCTOR - statusRow;
+  const targetOffset = rows.TARGET_RECORD_INFO - statusRow;
 
   for (let c = 0; c < numCols; c++) {
     const rawVisitDateCell = String(
@@ -928,6 +1950,11 @@ function readAllInputColumns(inputSheet) {
       targetRecordInfo: String(values[14][c] || '').trim(),
       remarks: String(values[15][c] || '').trim(),
       referralDept: normalizeReferralDeptOption(values[16][c], normalizedPhase),
+      row4Note: String(notes[0][c] || ''),
+      row5Note: String(notes[visitDateOffset][c] || ''),
+      row10Note: String(notes[facilityOffset][c] || ''),
+      row14Note: String(notes[ourDoctorOffset][c] || ''),
+      row18Note: String(notes[targetOffset][c] || ''),
     });
   }
 
@@ -935,20 +1962,39 @@ function readAllInputColumns(inputSheet) {
 }
 
 /**
- * 【要件B: 実行ボタンによる一括処理】
- * 1. 第一報（受診・入院報告書）Googleドキュメント生成
- * 2. kintone（アプリB / ID: 195）への一括POST（新規登録）と年度別台帳追記
- * 3. kintone（アプリB）への一括PUT（返書日消込）と年度別台帳更新
+ * 【要件B: 実行ボタンによる一括処理（270秒安全境界中断・チャンク単位チェックポイント・重複/競合/未確認ガード付き）】
+ * 1. 第一報（受診・入院報告書）Googleドキュメント生成（生成済みURL保持で再開時の二重作成を防止）
+ * 2. kintone（アプリB / ID: 195）への100件チャンク単位POST（onChunkSuccessで台帳追記・入力列反映済記録を完了）
+ * 3. kintone（アプリB）への100件チャンク単位PUT（返書日消込）と年度別台帳更新
  *
+ * @param {{
+ *   ss?: GoogleAppsScript.Spreadsheet.Spreadsheet,
+ *   nowFn?: function(): number,
+ *   timeBudgetMs?: number,
+ *   chunkSize?: number
+ * }=} options テスト・制御用オプション（メニュー呼び出し時は省略）
  * @return {{
  *   docsGenerated: number,
  *   kintonePosted: number,
  *   kintonePutUpdated: number,
  *   ledgerUpdated: number,
- *   autoClearedCount?: number
+ *   autoClearedCount?: number,
+ *   interrupted: boolean,
+ *   interruptedPhase: string,
+ *   processedCount: number,
+ *   remainingCount: number
  * }}
  */
-function executeBatchProcess() {
+function executeBatchProcess(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
+  const timeBudgetMs =
+    Number(opts.timeBudgetMs) > 0
+      ? Number(opts.timeBudgetMs)
+      : SANTE_CONFIG.BATCH_LIMITS.TIME_BUDGET_MS;
+  const startTimeMs = nowFn();
+  const isTimeExceeded = () => nowFn() - startTimeMs >= timeBudgetMs;
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     SpreadsheetApp.getActiveSpreadsheet().toast(
@@ -956,10 +2002,19 @@ function executeBatchProcess() {
       '⏳ 処理中',
       5
     );
-    return { docsGenerated: 0, kintonePosted: 0, kintonePutUpdated: 0, ledgerUpdated: 0 };
+    return {
+      docsGenerated: 0,
+      kintonePosted: 0,
+      kintonePutUpdated: 0,
+      ledgerUpdated: 0,
+      interrupted: false,
+      interruptedPhase: '',
+      processedCount: 0,
+      remainingCount: 0,
+    };
   }
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = opts.ss || SpreadsheetApp.getActiveSpreadsheet();
   const inputSheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
   if (!inputSheet) {
     lock.releaseLock();
@@ -968,32 +2023,119 @@ function executeBatchProcess() {
 
   const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
   const facilityMasterList = loadFacilityMasterList(ss);
+  const ledgerCache = createLedgerLookupCache(ss, facilityMasterList);
   const columns = readAllInputColumns(inputSheet);
 
   if (columns.length === 0) {
     lock.releaseLock();
     ss.toast('処理対象となる患者データ列がありません。', 'ℹ️ SANTE-BRIDGE', 5);
-    return { docsGenerated: 0, kintonePosted: 0, kintonePutUpdated: 0, ledgerUpdated: 0 };
+    return {
+      docsGenerated: 0,
+      kintonePosted: 0,
+      kintonePutUpdated: 0,
+      ledgerUpdated: 0,
+      interrupted: false,
+      interruptedPhase: '',
+      processedCount: 0,
+      remainingCount: 0,
+    };
   }
 
   let docsGenerated = 0;
   let kintonePosted = 0;
   let kintonePutUpdated = 0;
   let ledgerUpdated = 0;
+  let interrupted = false;
+  let interruptedPhase = '';
   const syncedColNumbersSet = new Set();
+
+  const flushSafe = () => {
+    if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.flush === 'function') {
+      SpreadsheetApp.flush();
+    }
+  };
 
   try {
     // =========================================================================
-    // Step 0: 未分類（空）保留・登録対象外3分類・受診日未確定保留・重複登録ガードの振り分け
+    // Step 0: 未分類・登録対象外3分類・受診日未確定・未確認送信失敗・重複／同日別科／バッチ内重複・
+    //         解除ハッシュ検証・複数候補停止・同一消込先ID競合の振り分け
     // =========================================================================
+    const leftNewRegisterCols = [];
+    const seenTargetRecordIdToCol = new Map();
+
+    const setStatusCell = (colNum, statusText, noteText) => {
+      const cell = inputSheet.getRange(statusRow, colNum);
+      cell.setValue(statusText).setBackground(getInputStatusCellBackground(statusText));
+      if (noteText !== undefined) {
+        if (noteText) {
+          cell.setNote(noteText);
+        } else {
+          cell.clearNote();
+        }
+      }
+    };
+
     columns.forEach((colData) => {
+      const prevStatus = String(colData.syncStatus || '').trim();
+
+      // 既に送信結果未確認（通信エラー等）になっている列は自動再送しない
+      if (prevStatus === S.TRANSMISSION_UNCERTAIN) {
+        colData._isUncertainBlocked = true;
+        return;
+      }
+
+      // 既に反映完了済み列（前回270秒中断時の処理済み列を含む）は再POST・再PUTしない
+      if (prevStatus === S.SYNCED || prevStatus === S.EXCLUDED_DONE) {
+        colData._alreadySynced = true;
+        return;
+      }
+
+      // 前回中断で POST済・返書消込待ち の後方列は POST スキップ、PUT対象としてターゲットIDを保持
+      if (prevStatus === S.POSTED_AWAITING_REPLY_PUT) {
+        colData._alreadyPosted = true;
+        const parsedAwait = parseTargetRecordInfo(colData.targetRecordInfo);
+        if (parsedAwait && parsedAwait.kintoneRecordId) {
+          if (seenTargetRecordIdToCol.has(parsedAwait.kintoneRecordId)) {
+            const firstLetter = columnNumberToLetter(
+              seenTargetRecordIdToCol.get(parsedAwait.kintoneRecordId)
+            );
+            const conflictStatus = `${S.TARGET_ID_CONFLICT_PREFIX}（${firstLetter}列と競合）`;
+            setStatusCell(
+              colData.colNumber,
+              conflictStatus,
+              `${firstLetter}列と同じ消込先（kintone#${parsedAwait.kintoneRecordId}）を指しています（🔓重複ガード解除では通せません）。`
+            );
+            colData.syncStatus = conflictStatus;
+            colData._isConflictBlocked = true;
+          } else {
+            seenTargetRecordIdToCol.set(parsedAwait.kintoneRecordId, colData.colNumber);
+          }
+        }
+        return;
+      }
+
+      // 既消込済は一括実行でPOST/PUT/自動クリアしない。
+      // 既消込要確認・消込先なしも18行目が空欄の間はスキップして保持する（人が18行目へIDを手動指定した場合は消込へ進める）
+      const parsedManualTarget = parseTargetRecordInfo(colData.targetRecordInfo);
+      if (prevStatus.startsWith(S.ALREADY_REPLIED_PREFIX)) {
+        colData._skipBatchRegister = true;
+        return;
+      }
+      if (prevStatus === S.ALREADY_REPLIED_REVIEW || prevStatus.startsWith('📌 消込先なし')) {
+        if (!parsedManualTarget || !parsedManualTarget.kintoneRecordId) {
+          colData._skipBatchRegister = true;
+          return;
+        }
+        setStatusCell(colData.colNumber, S.PENDING, '');
+        inputSheet.getRange(rows.TARGET_RECORD_INFO, colData.colNumber).setBackground(null);
+        colData.syncStatus = S.PENDING;
+      }
+
       if (!colData.phase) {
-        inputSheet
-          .getRange(statusRow, colData.colNumber)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED)
-          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED));
-        colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED;
+        setStatusCell(colData.colNumber, S.PHASE_UNRESOLVED, '');
+        colData.syncStatus = S.PHASE_UNRESOLVED;
         return;
       }
 
@@ -1003,108 +2145,260 @@ function executeBatchProcess() {
             .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
             .setNote('登録対象外のため返書消込は行いません');
         }
-        inputSheet
-          .getRange(statusRow, colData.colNumber)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE)
-          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE));
-        colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE;
+        setStatusCell(colData.colNumber, S.EXCLUDED_DONE, '');
+        colData.syncStatus = S.EXCLUDED_DONE;
         syncedColNumbersSet.add(colData.colNumber);
         return;
       }
 
       if (!colData.visitDate) {
-        inputSheet
-          .getRange(statusRow, colData.colNumber)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED)
-          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED));
-        colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED;
+        setStatusCell(colData.colNumber, S.VISIT_DATE_UNRESOLVED, '');
+        colData.syncStatus = S.VISIT_DATE_UNRESOLVED;
         return;
       }
 
-      // 連携フェーズ・受診日・対象外区分・重複状態が修正されて再実行された場合は保留ステータスを未連携へ戻す
-      if (
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_PENDING ||
-        colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX)
-      ) {
-        inputSheet
-          .getRange(statusRow, colData.colNumber)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING)
-          .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING));
-        colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING;
+      // 複数候補停止（⚠ 候補あり）のまま18行目が空欄の列は、返書・後方とも自動登録/消込を止めて保持する
+      if (prevStatus === S.REPLY_CANDIDATE_REVIEW) {
+        if (!parsedManualTarget || !parsedManualTarget.kintoneRecordId) {
+          colData._isConflictBlocked = true;
+          return;
+        }
+        // 人が18行目へIDを指定済みの場合は未連携へ戻して続行（この後の競合・重複チェックも通す）
+        setStatusCell(colData.colNumber, S.PENDING, '');
+        inputSheet.getRange(rows.TARGET_RECORD_INFO, colData.colNumber).setBackground(null);
+        colData.syncStatus = S.PENDING;
       }
 
-      // 重複登録ガード: 新規登録対象（前方・後方）の未連携列について、既存台帳（当年度＋前年度）との重複をチェック
+      // 解除（🔓）の改変検知ハッシュ検証
+      let hasValidUnlock = false;
+      if (prevStatus === S.DUPLICATE_UNLOCKED) {
+        const storedHash = extractUnlockHashFromNote(colData.row4Note);
+        const currentHash = computeColumnDuplicateFingerprint(colData);
+        if (storedHash && storedHash === currentHash) {
+          hasValidUnlock = true;
+          colData._hasValidUnlock = true;
+        } else {
+          // 解除後に内容が修正されたため解除を無効化して再チェックする
+          setStatusCell(colData.colNumber, S.PENDING, '');
+          colData.syncStatus = S.PENDING;
+          colData.row4Note = '';
+        }
+      }
+
+      // 同一消込先ID競合で止まっていた列について、対象kintoneIDが既に台帳で消込完了／返書不要になっていれば
+      // 後の日付で上書きされないよう自動PUTを停止し「⚠ 既消込要確認」として保持する
+      const curStatus = String(colData.syncStatus || '').trim();
+      if (
+        curStatus.startsWith(S.TARGET_ID_CONFLICT_PREFIX) &&
+        parsedManualTarget &&
+        parsedManualTarget.kintoneRecordId &&
+        typeof ledgerCache.findByKintoneRecordId === 'function'
+      ) {
+        const targetLedgerRec = ledgerCache.findByKintoneRecordId(
+          parsedManualTarget.kintoneRecordId,
+          colData.visitDate
+        );
+        if (
+          targetLedgerRec &&
+          (targetLedgerRec.replyStatus === SANTE_CONFIG.REPLY_STATUS.COMPLETED ||
+            targetLedgerRec.replyStatus === SANTE_CONFIG.REPLY_STATUS.NOT_REQUIRED)
+        ) {
+          const warnNote = `⚠ 消込先 kintone#${targetLedgerRec.kintoneRecordId} は既に「${targetLedgerRec.replyStatus}」（返書日:${targetLedgerRec.replyDate || '空欄'}）となっているため、上書き防止のため自動消込を停止しました。別の消込先IDを指定するか不要列として処理してください。`;
+          setStatusCell(colData.colNumber, S.ALREADY_REPLIED_REVIEW, warnNote);
+          inputSheet
+            .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
+            .setBackground(TARGET_WARNING_BG)
+            .setNote(warnNote);
+          colData.syncStatus = S.ALREADY_REPLIED_REVIEW;
+          colData._isConflictBlocked = true;
+          return;
+        }
+      }
+
+      // 修正されて再実行された保留系・重複系・競合系ステータスを一旦未連携へ戻して再評価する
+      if (
+        curStatus === S.PHASE_UNRESOLVED ||
+        curStatus === S.VISIT_DATE_UNRESOLVED ||
+        curStatus === S.EXCLUDED_PENDING ||
+        curStatus.startsWith(S.DUPLICATE_PREFIX) ||
+        curStatus.startsWith(S.SAME_DAY_OTHER_DEPT_PREFIX) ||
+        curStatus.startsWith(S.BATCH_DUPLICATE_PREFIX) ||
+        curStatus.startsWith(S.BATCH_OTHER_DEPT_PREFIX) ||
+        curStatus.startsWith(S.TARGET_ID_CONFLICT_PREFIX)
+      ) {
+        setStatusCell(colData.colNumber, S.PENDING, '');
+        colData.syncStatus = S.PENDING;
+        colData.row4Note = '';
+      }
+
+      // 同一消込先ID競合チェック（返書・後方共通。🔓重複確認済であっても絶対にバイパスしない）
+      const isReplyOrBackward =
+        colData.phase === SANTE_CONFIG.PHASES.REPLY ||
+        colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
+      const isAlreadyRepliedByNote = String(colData.row18Note || '').includes('[消込完了]');
+      if (
+        isReplyOrBackward &&
+        !isAlreadyRepliedByNote &&
+        parsedManualTarget &&
+        parsedManualTarget.kintoneRecordId
+      ) {
+        const tid = parsedManualTarget.kintoneRecordId;
+        if (seenTargetRecordIdToCol.has(tid)) {
+          const firstLetter = columnNumberToLetter(seenTargetRecordIdToCol.get(tid));
+          const conflictStatus = `${S.TARGET_ID_CONFLICT_PREFIX}（${firstLetter}列と競合）`;
+          setStatusCell(
+            colData.colNumber,
+            conflictStatus,
+            `${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。競合を解消するまで自動消込を停止します（🔓重複ガード解除では通せません）。`
+          );
+          inputSheet
+            .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
+            .setBackground(TARGET_WARNING_BG)
+            .setNote(
+              `⚠ ${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。後の返書日で上書きされるのを防ぐため自動消込を停止しました（🔓重複ガード解除では通せません）。`
+            );
+          colData.syncStatus = conflictStatus;
+          colData._isConflictBlocked = true;
+          return;
+        }
+        seenTargetRecordIdToCol.set(tid, colData.colNumber);
+      }
+
+      // 重複・同日別科・バッチ内重複ガード（新規登録対象の前方・後方）
       const isNewRegisterPhase =
         colData.phase === SANTE_CONFIG.PHASES.FORWARD ||
         colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
-      if (
-        isNewRegisterPhase &&
-        colData.syncStatus !== SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED
-      ) {
-        const dup = findDuplicateLedgerRecord(
-          {
-            visitDate: colData.visitDate,
-            patientId: colData.patientId,
-            patientName: colData.patientName,
-            phase: colData.phase,
-            facilityName: colData.facilityName,
-          },
-          facilityMasterList,
-          ss
-        );
-        if (dup.isDuplicate) {
-          const dupStatus = `${SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX}（既存: kintone#${dup.kintoneRecordId || 'ID不明'}）`;
-          inputSheet
-            .getRange(statusRow, colData.colNumber)
-            .setValue(dupStatus)
-            .setBackground(getInputStatusCellBackground(dupStatus));
-          colData.syncStatus = dupStatus;
-          colData._isDuplicateBlocked = true;
+
+      if (isNewRegisterPhase && !colData._alreadyPosted) {
+        if (!hasValidUnlock) {
+          const dup = findDuplicateLedgerRecord(
+            {
+              visitDate: colData.visitDate,
+              patientId: colData.patientId,
+              patientName: colData.patientName,
+              phase: colData.phase,
+              facilityName: colData.facilityName,
+              facilityDept: colData.facilityDept,
+              facilityDoctor: colData.facilityDoctor,
+              ourDept: colData.ourDept,
+              referralDept: colData.referralDept,
+            },
+            facilityMasterList,
+            ss,
+            ledgerCache
+          );
+
+          if (dup.isDuplicate) {
+            const dupId = dup.kintoneRecordId || 'ID不明';
+            let dupStatus;
+            let dupNote = '';
+            if (dup.duplicateKind === 'same_day_other_dept') {
+              dupStatus = `${S.SAME_DAY_OTHER_DEPT_PREFIX}（kintone#${dupId}）`;
+              dupNote = `既存 kintone#${dupId} と基本キーは一致しましたが、異なる項目（${dup.differingFields.join('・')}）があるため同日別科候補として停止しました（月次一括除外の対象外）。`;
+            } else {
+              dupStatus = `${S.DUPLICATE_PREFIX}（既存: kintone#${dupId}）`;
+              if (dup.duplicateKind === 'duplicate_partial_blank') {
+                dupNote = `${PARTIAL_BLANK_REVIEW_MARKER} 既存 kintone#${dupId} と基本キーは一致しましたが、比較項目（${dup.oneSideBlankFields.join('・')}）の片方が空欄のため月次一括除外の対象外です。内容を確認してください。`;
+              }
+            }
+            setStatusCell(colData.colNumber, dupStatus, dupNote);
+            colData.syncStatus = dupStatus;
+            colData._isDuplicateBlocked = true;
+          } else {
+            const batchDup = findLeftBatchDuplicate(colData, leftNewRegisterCols, ledgerCache);
+            if (batchDup.found) {
+              const conflictLetter = columnNumberToLetter(batchDup.conflictColNumber);
+              let dupStatus;
+              let dupNote = '';
+              if (batchDup.duplicateKind === 'same_day_other_dept') {
+                dupStatus = `${S.BATCH_OTHER_DEPT_PREFIX}（${conflictLetter}列）`;
+                dupNote = `${conflictLetter}列と基本キーは一致しましたが、異なる項目（${batchDup.differingFields.join('・')}）があるため同日別科候補として停止しました（月次一括除外の対象外）。`;
+              } else {
+                dupStatus = `${S.BATCH_DUPLICATE_PREFIX}（${conflictLetter}列と重複）`;
+                if (batchDup.duplicateKind === 'duplicate_partial_blank') {
+                  dupNote = `${PARTIAL_BLANK_REVIEW_MARKER} ${conflictLetter}列と基本キーは一致しましたが、比較項目（${batchDup.oneSideBlankFields.join('・')}）の片方が空欄のため月次一括除外の対象外です。内容を確認してください。`;
+                }
+              }
+              setStatusCell(colData.colNumber, dupStatus, dupNote);
+              colData.syncStatus = dupStatus;
+              colData._isDuplicateBlocked = true;
+            }
+          }
         }
+        leftNewRegisterCols.push(colData);
       }
     });
 
     // =========================================================================
     // Step 1: 第一報（受診・入院報告書）Googleドキュメント生成
-    // （15行目 `📝 第一報作成` が TRUE かつ 16行目が空欄の列。未分類・登録対象外・受診日未確定・重複ブロック列は除外）
+    // （15行目 TRUE かつ 16行目が空欄の列。270秒超過時はドキュメント生成前に安全中断し、
+    //  作成済みURLは都度16行目へ記録するため再開時に同じドキュメントを作り直さない）
     // =========================================================================
-    columns.forEach((colData) => {
+    const docCandidateCols = columns.filter(
+      (colData) =>
+        Boolean(colData.phase) &&
+        !isExcludedNoRegisterPhase(colData.phase) &&
+        Boolean(colData.visitDate) &&
+        !colData._isDuplicateBlocked &&
+        !colData._isConflictBlocked &&
+        !colData._isUncertainBlocked &&
+        !colData._skipBatchRegister &&
+        !colData._alreadySynced &&
+        colData.needFirstReport &&
+        !colData.reportDocUrl
+    );
+
+    for (let dIdx = 0; dIdx < docCandidateCols.length; dIdx++) {
+      if (isTimeExceeded()) {
+        interrupted = true;
+        interruptedPhase = 'first_report';
+        break;
+      }
+      const colData = docCandidateCols[dIdx];
+      const docResult = generateFirstReportDoc(colData, facilityMasterList);
+      colData.reportDocUrl = docResult.docUrl;
+
+      inputSheet.getRange(rows.REPORT_DOC_URL, colData.colNumber).setValue(docResult.docUrl);
       if (
-        !colData.phase ||
-        isExcludedNoRegisterPhase(colData.phase) ||
-        !colData.visitDate ||
-        colData._isDuplicateBlocked
+        colData.syncStatus !== S.SYNCED &&
+        colData.syncStatus !== S.DUPLICATE_UNLOCKED &&
+        colData.syncStatus !== S.POSTED_AWAITING_REPLY_PUT
       ) {
-        return;
+        inputSheet
+          .getRange(statusRow, colData.colNumber)
+          .setValue(S.DOC_READY)
+          .setBackground(getInputStatusCellBackground(S.DOC_READY));
+        colData.syncStatus = S.DOC_READY;
       }
-      if (colData.needFirstReport && !colData.reportDocUrl) {
-        const docResult = generateFirstReportDoc(colData, facilityMasterList);
-        colData.reportDocUrl = docResult.docUrl;
-
-        inputSheet.getRange(rows.REPORT_DOC_URL, colData.colNumber).setValue(docResult.docUrl);
-        if (colData.syncStatus !== SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED) {
-          inputSheet
-            .getRange(statusRow, colData.colNumber)
-            .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.DOC_READY);
-        }
-        docsGenerated++;
-      }
-    });
+      docsGenerated++;
+      flushSafe();
+    }
 
     // =========================================================================
-    // Step 2: kintone（アプリB / ID: 195）への一括POST（新規登録）と台帳追記
-    // （連携フェーズが「前方」または「後方」かつ受診日が確定している未連携列のみ。「返書」および登録対象外3分類・未分類・受診日未確定・重複列はPOSTしない）
+    // Step 2: kintone（アプリB / ID: 195）への100件チャンク単位POSTと台帳追記・入力列記録
+    // （チャンク成功のたびに onChunkSuccess で台帳追記＋入力列記録を完結させ、
+    //  270秒超過時は次チャンク開始前に安全中断する）
     // =========================================================================
     const postCandidateCols = columns.filter((colData) => {
       if (
         colData._isDuplicateBlocked ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.EXCLUDED_DONE ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.PHASE_UNRESOLVED ||
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.VISIT_DATE_UNRESOLVED ||
-        colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX) ||
+        colData._isConflictBlocked ||
+        colData._isUncertainBlocked ||
+        colData._skipBatchRegister ||
+        colData._alreadySynced ||
+        colData._alreadyPosted ||
+        colData.syncStatus === S.SYNCED ||
+        colData.syncStatus === S.EXCLUDED_DONE ||
+        colData.syncStatus === S.POSTED_AWAITING_REPLY_PUT ||
+        colData.syncStatus === S.PHASE_UNRESOLVED ||
+        colData.syncStatus === S.VISIT_DATE_UNRESOLVED ||
+        colData.syncStatus === S.REPLY_CANDIDATE_REVIEW ||
+        colData.syncStatus === S.TRANSMISSION_UNCERTAIN ||
+        colData.syncStatus.startsWith(S.DUPLICATE_PREFIX) ||
+        colData.syncStatus.startsWith(S.SAME_DAY_OTHER_DEPT_PREFIX) ||
+        colData.syncStatus.startsWith(S.BATCH_DUPLICATE_PREFIX) ||
+        colData.syncStatus.startsWith(S.BATCH_OTHER_DEPT_PREFIX) ||
+        colData.syncStatus.startsWith(S.TARGET_ID_CONFLICT_PREFIX) ||
         !colData.visitDate
       ) {
         return false;
@@ -1115,11 +2409,10 @@ function executeBatchProcess() {
       );
     });
 
-    if (postCandidateCols.length > 0) {
+    if (!interrupted && postCandidateCols.length > 0) {
       const nowStr = formatDateTimeNow();
       const postRecordsPayload = postCandidateCols.map((colData) => {
-        const resolved = resolveFacility(colData.facilityName, facilityMasterList);
-        // 施設マスター名寄せ結果で入力シート10行目も最新化（partial / none の警告付与、exact / core でクリア）
+        const resolved = ledgerCache.resolveFacilityCached(colData.facilityName);
         const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
         const officialFacilityName = applyFacilityResolutionToCell(facilityCell, colData, resolved);
 
@@ -1149,6 +2442,17 @@ function executeBatchProcess() {
           colData.phase
         );
 
+        const parsedBackwardTarget =
+          colData.phase === SANTE_CONFIG.PHASES.BACKWARD
+            ? parseTargetRecordInfo(colData.targetRecordInfo)
+            : null;
+        const hasPendingReplyPut = Boolean(
+          parsedBackwardTarget &&
+            parsedBackwardTarget.kintoneRecordId &&
+            !String(colData.row18Note || '').includes('[消込完了]')
+        );
+        colData._hasPendingReplyPut = hasPendingReplyPut;
+
         return {
           _colData: colData,
           _matchType: resolved.matchType,
@@ -1173,45 +2477,75 @@ function executeBatchProcess() {
         };
       });
 
-      // kintone `/k/v1/records.json` (POST) 一括登録
-      const postResponse = postRecordsToKintoneBatch(postRecordsPayload);
-      const issuedIds = postResponse.ids;
+      // 100件チャンクごとに「kintone POST → 台帳追記 → 入力列へ反映済み記録」を完結させる
+      const postResponse = postRecordsToKintoneBatch(postRecordsPayload, {
+        chunkSize: opts.chunkSize,
+        shouldStartNextChunk: () => !isTimeExceeded(),
+        onChunkSuccess: (chunk, chunkIds) => {
+          const chunkLedgerRows = chunk.map((item, idx) => ({
+            ...item,
+            kintoneRecordId: chunkIds[idx] || '',
+          }));
+          appendRecordsToLedger(chunkLedgerRows, ss);
 
-      // 発番された kintoneレコードID を付与して年度別台帳の最下行へ一括追記
-      const ledgerRowsToAppend = postRecordsPayload.map((item, idx) => ({
-        ...item,
-        kintoneRecordId: issuedIds[idx] || '',
-      }));
+          chunk.forEach((item, idx) => {
+            const colData = item._colData;
+            const colNum = colData.colNumber;
+            const recId = chunkIds[idx] || '';
 
-      appendRecordsToLedger(ledgerRowsToAppend, ss);
-      kintonePosted = ledgerRowsToAppend.length;
+            const visitNote = `kintone登録済: レコードID #${recId} (${nowStr})`;
+            inputSheet.getRange(rows.VISIT_DATE, colNum).setNote(visitNote);
+            colData.row5Note = visitNote;
+            colData._alreadyPosted = true;
 
-      // 入力シートのステータスを「✅ kintone反映済」に更新（部分一致保留以外の列は自動クリア対象に追加）
-      postRecordsPayload.forEach((item, idx) => {
-        const colNum = item._colData.colNumber;
-        const recId = issuedIds[idx] || '';
-        inputSheet
-          .getRange(statusRow, colNum)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED)
-          .setBackground('#d9ead3');
-        inputSheet
-          .getRange(rows.VISIT_DATE, colNum)
-          .setNote(`kintone登録済: レコードID #${recId} (${nowStr})`);
-        item._colData.syncStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED;
-        if (item._matchType !== 'partial') {
-          syncedColNumbersSet.add(colNum);
-        }
+            if (colData._hasPendingReplyPut) {
+              // 消込先がある後方（逆紹介）列は、返書消込PUT完了まで完了扱い・自動クリア対象にしない
+              const awaitStatus = S.POSTED_AWAITING_REPLY_PUT;
+              inputSheet
+                .getRange(statusRow, colNum)
+                .setValue(awaitStatus)
+                .setBackground(getInputStatusCellBackground(awaitStatus))
+                .clearNote();
+              colData.syncStatus = awaitStatus;
+            } else {
+              inputSheet
+                .getRange(statusRow, colNum)
+                .setValue(S.SYNCED)
+                .setBackground('#d9ead3')
+                .clearNote();
+              colData.syncStatus = S.SYNCED;
+              if (item._matchType !== 'partial') {
+                syncedColNumbersSet.add(colNum);
+              }
+            }
+          });
+
+          kintonePosted += chunk.length;
+          flushSafe();
+        },
       });
+
+      if (postResponse.interrupted) {
+        interrupted = true;
+        interruptedPhase = 'post';
+      }
     }
 
     // =========================================================================
-    // Step 3: kintone（アプリB）への一括PUT（返書日消込）と年度別台帳更新
-    // （連携フェーズが「返書」または「後方」で、18行目に `kintone#<レコードID>` が入っている列）
-    // ※ 登録対象外3分類・未分類・重複ブロック列は18行目にIDがあってもPUTしない
+    // Step 3: kintone（アプリB）への100件チャンク単位PUT（返書日消込）と年度別台帳更新
+    // （チャンクごとに kintone PUT と台帳更新・入力列記録を完結させ、270秒超過時は安全中断）
     // =========================================================================
     const putCandidateItems = [];
     columns.forEach((colData) => {
-      if (colData._isDuplicateBlocked) return;
+      if (
+        colData._isDuplicateBlocked ||
+        colData._isConflictBlocked ||
+        colData._isUncertainBlocked ||
+        colData._skipBatchRegister ||
+        colData._alreadySynced
+      ) {
+        return;
+      }
       if (
         colData.phase !== SANTE_CONFIG.PHASES.REPLY &&
         colData.phase !== SANTE_CONFIG.PHASES.BACKWARD
@@ -1221,8 +2555,8 @@ function executeBatchProcess() {
       if (!colData.visitDate) return;
 
       // 返書列についても10行目の施設名警告メモ（partial / none / 一致時クリア）を最新化
-      if (colData.phase === SANTE_CONFIG.PHASES.REPLY) {
-        const replyResolved = resolveFacility(colData.facilityName, facilityMasterList);
+      if (!interrupted && colData.phase === SANTE_CONFIG.PHASES.REPLY) {
+        const replyResolved = ledgerCache.resolveFacilityCached(colData.facilityName);
         applyFacilityResolutionToCell(
           inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber),
           colData,
@@ -1232,7 +2566,6 @@ function executeBatchProcess() {
 
       if (!colData.targetRecordInfo) return;
 
-      // 既に返書消込が完了している純粋返書列は二重PUTしない
       const targetCellNote = inputSheet
         .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
         .getNote();
@@ -1243,53 +2576,107 @@ function executeBatchProcess() {
       const parsedTarget = parseTargetRecordInfo(colData.targetRecordInfo);
       if (!parsedTarget || !parsedTarget.kintoneRecordId) return;
 
-      const replyDate = colData.visitDate;
       putCandidateItems.push({
         colData: colData,
         kintoneRecordId: parsedTarget.kintoneRecordId,
         ledgerRowNumber: parsedTarget.ledgerRowNumber,
         fiscalYear: parsedTarget.fiscalYear,
-        replyDate: replyDate,
+        replyDate: colData.visitDate,
       });
     });
 
-    if (putCandidateItems.length > 0) {
-      // kintone `/k/v1/records.json` (PUT) で返書日・返書ステータスを一括更新
+    if (!interrupted && putCandidateItems.length > 0) {
+      const nowStr = formatDateTimeNow();
       const putResult = putReplyDatesToKintoneBatch(
         putCandidateItems.map((item) => ({
-          kintoneRecordId: item.kintoneRecordId,
-          replyDate: item.replyDate,
+          ...item,
           replyStatus: SANTE_CONFIG.REPLY_STATUS.COMPLETED,
-        }))
-      );
-      kintonePutUpdated = putResult.updatedIds.length;
+        })),
+        {
+          chunkSize: opts.chunkSize,
+          shouldStartNextChunk: () => !isTimeExceeded(),
+          onChunkSuccess: (chunk) => {
+            ledgerUpdated += updateLedgerReplyRecords(chunk, ss);
 
-      // 年度別台帳タブの該当行の返書ステータスを "作成・送付完了"、返書日を今回の日付に更新
-      ledgerUpdated = updateLedgerReplyRecords(putCandidateItems, ss);
+            chunk.forEach((item) => {
+              const colNum = item.colData.colNumber;
+              const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colNum);
+              const prevNote = targetCell.getNote();
+              targetCell
+                .setNote(
+                  `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`
+                )
+                .setBackground(null);
 
-      // 入力シート18行目のメモと4行目ステータスを更新
-      const nowStr = formatDateTimeNow();
-      putCandidateItems.forEach((item) => {
-        const colNum = item.colData.colNumber;
-        const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colNum);
-        const prevNote = targetCell.getNote();
-        targetCell.setNote(
-          `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`
-        );
+              inputSheet
+                .getRange(statusRow, colNum)
+                .setValue(S.SYNCED)
+                .setBackground('#d9ead3')
+                .clearNote();
+              item.colData.syncStatus = S.SYNCED;
 
-        inputSheet
-          .getRange(statusRow, colNum)
-          .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED)
-          .setBackground('#d9ead3');
+              const resolvedFacility = ledgerCache.resolveFacilityCached(item.colData.facilityName);
+              if (resolvedFacility.matchType !== 'partial') {
+                syncedColNumbersSet.add(colNum);
+              }
+            });
 
-        const resolvedFacility = resolveFacility(item.colData.facilityName, facilityMasterList);
-        if (resolvedFacility.matchType !== 'partial') {
-          syncedColNumbersSet.add(colNum);
+            kintonePutUpdated += chunk.length;
+            flushSafe();
+          },
         }
-      });
+      );
+
+      if (putResult.interrupted) {
+        interrupted = true;
+        interruptedPhase = 'put';
+      }
     }
 
-    // Step 4: 今回の一括実行で完了した列（同期成功列および登録対象外列）と C2:C3 を自動クリアし、未処理列を左詰め整理
+    // 270秒超過による安全中断時は、完了列の自動クリアを行わず処理済／残り件数を通知して終了する
+    if (interrupted) {
+      const remainingPostCount = Math.max(0, postCandidateCols.length - kintonePosted);
+      const remainingPutCount = Math.max(0, putCandidateItems.length - kintonePutUpdated);
+      const remainingDocCount =
+        interruptedPhase === 'first_report'
+          ? Math.max(0, docCandidateCols.length - docsGenerated)
+          : 0;
+      const processedCount = kintonePosted + kintonePutUpdated;
+      const remainingCount = remainingPostCount + remainingPutCount + remainingDocCount;
+
+      const pauseMsg = `実行時間上限（270秒）に近づいたため安全な区切りで中断しました（今回処理済: ${processedCount}件〔第一報:${docsGenerated}件 / POST:${kintonePosted}件 / PUT:${kintonePutUpdated}件〕 / 残り: ${remainingCount}件）。もう一度「🚀 一括実行」を実行すると、反映済みの列をスキップして続きから再開します。`;
+      Logger.log(`[270秒安全中断] phase=${interruptedPhase} processed=${processedCount} remaining=${remainingCount}`);
+      ss.toast(pauseMsg, '⏸ SANTE-BRIDGE 安全中断（再開可）', 10);
+      notifySlackMilestone('地域連携バッチ処理 安全中断（270秒境界）', pauseMsg, {
+        中断フェーズ: interruptedPhase,
+        今回処理済: `${processedCount}件`,
+        残り件数: `${remainingCount}件`,
+      });
+
+      return {
+        docsGenerated,
+        kintonePosted,
+        kintonePutUpdated,
+        ledgerUpdated,
+        autoClearedCount: 0,
+        interrupted: true,
+        interruptedPhase: interruptedPhase,
+        processedCount: processedCount,
+        remainingCount: remainingCount,
+      };
+    }
+
+    // 再開実行で前回までに反映完了していた列（部分一致・競合以外）も一括クリア対象へ含める
+    columns.forEach((colData) => {
+      if (colData._alreadySynced && colData.syncStatus === S.SYNCED) {
+        const resolved = ledgerCache.resolveFacilityCached(colData.facilityName);
+        if (resolved.matchType !== 'partial') {
+          syncedColNumbersSet.add(colData.colNumber);
+        }
+      }
+    });
+
+    // Step 4: 完了した列と C2:C3 を自動クリアし、未処理列を左詰め整理
     let autoClearedCount = 0;
     if (syncedColNumbersSet.size > 0) {
       const clearRes = clearSyncedInputColumnsAfterBatch(
@@ -1304,7 +2691,7 @@ function executeBatchProcess() {
       ensureDashboardMatchesCurrentFiscalYear(ss);
     }
 
-    // 完了通知（トースト ＆ Slack通知）
+    // 完了通知（トースト ＆ Slack通知。患者情報は含めない）
     const summaryMsg = `第一報生成: ${docsGenerated}件 / kintone新規POST: ${kintonePosted}件 / 返書消込PUT: ${kintonePutUpdated}件 (台帳消込: ${ledgerUpdated}件)。生成した第一報URLや登録内容は年度別連携台帳タブに記録され、入力シートの完了列をクリアしました（${autoClearedCount}列）。`;
     ss.toast(summaryMsg, '🎉 SANTE-BRIDGE 一括処理完了', 8);
 
@@ -1323,8 +2710,46 @@ function executeBatchProcess() {
       kintonePutUpdated,
       ledgerUpdated,
       autoClearedCount,
+      interrupted: false,
+      interruptedPhase: '',
+      processedCount: kintonePosted + kintonePutUpdated,
+      remainingCount: 0,
     };
   } catch (err) {
+    // 送信結果が未確認のまま失敗したチャンク（通信エラー・5xx等）は自動再送せず、入力列へ要確認表示を残す
+    if (err && err.isUncertainResult && Array.isArray(err.failedChunk)) {
+      const uncertainNote =
+        '通信エラー等によりkintoneへの送信結果が未確認です。二重登録防止のため自動再送していません。再実行の前に kintone（App 195）と年度別連携台帳で登録／更新有無を確認してください。';
+      err.failedChunk.forEach((item) => {
+        const colData = item && (item._colData || item.colData);
+        if (!colData || !colData.colNumber) return;
+        inputSheet
+          .getRange(statusRow, colData.colNumber)
+          .setValue(S.TRANSMISSION_UNCERTAIN)
+          .setBackground(getInputStatusCellBackground(S.TRANSMISSION_UNCERTAIN))
+          .setNote(uncertainNote);
+        colData.syncStatus = S.TRANSMISSION_UNCERTAIN;
+      });
+      flushSafe();
+
+      const uncertainMsg = `kintone送信結果が未確認のチャンク（${err.failedChunk.length}件）が発生したため停止しました。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`;
+      Logger.log(`[送信結果未確認停止] operation=${err.kintoneOperation || 'unknown'} chunkSize=${err.failedChunk.length}`);
+      notifySlackError(
+        '一括処理 (executeBatchProcess) 送信結果未確認による停止',
+        uncertainMsg,
+        {
+          totalColumns: String(columns.length),
+          failedChunkSize: String(err.failedChunk.length),
+          kintonePosted: String(kintonePosted),
+          kintonePutUpdated: String(kintonePutUpdated),
+          ledgerUpdated: String(ledgerUpdated),
+        },
+        { includeStack: false }
+      );
+      ss.toast(uncertainMsg, '🚨 送信結果未確認（要確認）', 12);
+      throw err;
+    }
+
     notifySlackError(
       '一括処理 (executeBatchProcess) 異常終了',
       err,
@@ -1352,17 +2777,25 @@ function executeFirstReportGenerationOnly() {
   const inputSheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
   if (!inputSheet) return;
 
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
   const facilityMasterList = loadFacilityMasterList(ss);
   const columns = readAllInputColumns(inputSheet);
   const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
   let count = 0;
 
   columns.forEach((colData) => {
+    const st = String(colData.syncStatus || '').trim();
     if (
       !colData.phase ||
       isExcludedNoRegisterPhase(colData.phase) ||
       !colData.visitDate ||
-      colData.syncStatus.startsWith(SANTE_CONFIG.COLUMN_SYNC_STATUS.DUPLICATE_PREFIX)
+      st.startsWith(S.DUPLICATE_PREFIX) ||
+      st.startsWith(S.SAME_DAY_OTHER_DEPT_PREFIX) ||
+      st.startsWith(S.BATCH_DUPLICATE_PREFIX) ||
+      st.startsWith(S.BATCH_OTHER_DEPT_PREFIX) ||
+      st.startsWith(S.TARGET_ID_CONFLICT_PREFIX) ||
+      st === S.TRANSMISSION_UNCERTAIN ||
+      st === S.REPLY_CANDIDATE_REVIEW
     ) {
       return;
     }
@@ -1377,98 +2810,461 @@ function executeFirstReportGenerationOnly() {
 }
 
 /**
- * メニュー用補助関数: 現在入力シートに展開されている全列に対して5重ロック照合を再実行する
+ * メニュー用補助関数: 現在入力シートに展開されている全列に対して、
+ * 施設名寄せ・担当医師警告・重複ガード（台帳＋バッチ内＋同日別科＋解除ハッシュ検証）・
+ * 5重ロック照合（複数候補停止・既消込済厳格判定・同一読込内前方検出・同一消込先ID競合）を
+ * 2次元配列バッチ処理＋台帳キャッシュで一括再実行する
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @return {{matchedCount: number, totalColumns: number}}
  */
-function reRunFiveLockMatchingForAllColumns() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+function reRunFiveLockMatchingForAllColumns(ssArg) {
+  const ss = ssArg || SpreadsheetApp.getActiveSpreadsheet();
   const inputSheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
-  if (!inputSheet) return;
+  if (!inputSheet) return { matchedCount: 0, totalColumns: 0 };
+
+  const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const lastCol = inputSheet.getLastColumn();
+  if (lastCol < startCol) {
+    ss.toast('再照合対象の列がありません。', '🔍 5重ロック再照合', 4);
+    return { matchedCount: 0, totalColumns: 0 };
+  }
 
   const facilityMasterList = loadFacilityMasterList(ss);
+  const ledgerCache = createLedgerLookupCache(ss, facilityMasterList);
   const columns = readAllInputColumns(inputSheet);
-  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+  if (columns.length === 0) {
+    ss.toast('再照合対象の列がありません。', '🔍 5重ロック再照合', 4);
+    return { matchedCount: 0, totalColumns: 0 };
+  }
+
+  const numSpanCols = lastCol - startCol + 1;
   const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
-  let matchedCount = 0;
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4〜20行目 (17行)
+  const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
+
+  const fullRange = inputSheet.getRange(statusRow, startCol, totalRows, numSpanCols);
+  const values2D = fullRange.getValues();
+  const notes2D = fullRange.getNotes();
+  const backgrounds2D =
+    typeof fullRange.getBackgrounds === 'function'
+      ? fullRange.getBackgrounds()
+      : Array.from({ length: totalRows }, () => new Array(numSpanCols).fill(null));
+
+  const facilityOffset = rows.FACILITY_NAME - statusRow;
+  const ourDoctorOffset = rows.OUR_DOCTOR - statusRow;
+  const targetOffset = rows.TARGET_RECORD_INFO - statusRow;
+
+  // 各列の既存背景色（14行目・18行目）を引き継いでからメモリ一括評価
+  columns.forEach((col) => {
+    const cIdx = col.colNumber - startCol;
+    const bg14 = String(backgrounds2D[ourDoctorOffset][cIdx] || '').trim();
+    const bg18 = String(backgrounds2D[targetOffset][cIdx] || '').trim();
+    col.row14Bg = bg14 && bg14.toLowerCase() !== '#ffffff' ? bg14 : null;
+    col.row18Bg = bg18 && bg18.toLowerCase() !== '#ffffff' ? bg18 : null;
+  });
+
+  const evalRes = evaluateColumnsMatchingAndGuards(
+    columns,
+    0,
+    facilityMasterList,
+    ss,
+    ledgerCache,
+    { mode: 'rerun' }
+  );
+
+  // 評価結果を2次元配列へ一括反映して書き込み
+  columns.forEach((col) => {
+    const cIdx = col.colNumber - startCol;
+    values2D[0][cIdx] = col.syncStatus;
+    values2D[facilityOffset][cIdx] = col.facilityName;
+    values2D[targetOffset][cIdx] = col.targetRecordInfo;
+
+    notes2D[0][cIdx] = col.row4Note || '';
+    notes2D[facilityOffset][cIdx] = col.row10Note || '';
+    notes2D[ourDoctorOffset][cIdx] = col.row14Note || '';
+    notes2D[targetOffset][cIdx] = col.row18Note || '';
+
+    backgrounds2D[0][cIdx] = getInputStatusCellBackground(col.syncStatus);
+    backgrounds2D[ourDoctorOffset][cIdx] = col.row14Bg || null;
+    backgrounds2D[targetOffset][cIdx] = col.row18Bg || null;
+  });
+
+  fullRange.setValues(values2D);
+  fullRange.setNotes(notes2D);
+  if (typeof fullRange.setBackgrounds === 'function') {
+    fullRange.setBackgrounds(backgrounds2D);
+  }
+
+  ss.toast(`全列の再照合が完了しました（ヒット: ${evalRes.matchedCount}件）`, '🔍 5重ロック再照合完了', 6);
+  return { matchedCount: evalRes.matchedCount, totalColumns: columns.length };
+}
+
+/**
+ * メニュー「🏥 SANTE-BRIDGE 連携メニュー ＞ 🔓 選択列の重複ガードを解除（登録許可）」:
+ * 選択されている列の4行目を「🔓 重複確認済（登録許可）」へ切り替え、
+ * 解除時点の列内容の不可逆ハッシュ（[UNLOCK_HASH:...]・PHI非含有）を4行目メモへ保存する。
+ * ※対象は「⛔ 重複検出」「⚠ 同日別科の既存あり」「⛔ バッチ内重複」「⚠ バッチ内同日別科」のみ。
+ * ※「⚠ 同一消込先ID重複」は絶対に解除できない。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @param {Array<number>=} optionalColNumbers テスト・直接指定用の1-based列番号配列
+ * @return {{unlockedCount: number, unlockedColumns: Array<number>, rejectedConflictColumns: Array<number>, skippedColumns: Array<number>}}
+ */
+function unlockDuplicateGuardForSelectedColumns(ssArg, optionalColNumbers) {
+  const ss = ssArg || SpreadsheetApp.getActiveSpreadsheet();
+  const inputSheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
+  if (!inputSheet) {
+    return {
+      unlockedCount: 0,
+      unlockedColumns: [],
+      rejectedConflictColumns: [],
+      skippedColumns: [],
+    };
+  }
+
+  const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+
+  let targetColNumbers = [];
+  if (Array.isArray(optionalColNumbers) && optionalColNumbers.length > 0) {
+    targetColNumbers = Array.from(
+      new Set(optionalColNumbers.map((n) => Number(n)).filter((n) => n >= startCol))
+    ).sort((a, b) => a - b);
+  } else {
+    const activeSheet =
+      typeof ss.getActiveSheet === 'function' ? ss.getActiveSheet() : inputSheet;
+    if (activeSheet && activeSheet.getName() !== SANTE_CONFIG.SHEETS.INPUT) {
+      ss.toast(
+        `シート「${SANTE_CONFIG.SHEETS.INPUT}」上で解除したい列を選択してから実行してください。`,
+        '🔓 重複ガード解除',
+        6
+      );
+      return {
+        unlockedCount: 0,
+        unlockedColumns: [],
+        rejectedConflictColumns: [],
+        skippedColumns: [],
+      };
+    }
+    const activeRange =
+      (activeSheet && typeof activeSheet.getActiveRange === 'function'
+        ? activeSheet.getActiveRange()
+        : null) ||
+      (typeof ss.getActiveRange === 'function' ? ss.getActiveRange() : null);
+
+    if (!activeRange) {
+      ss.toast('解除したい患者データの列（C列以降）を選択してから実行してください。', '🔓 重複ガード解除', 6);
+      return {
+        unlockedCount: 0,
+        unlockedColumns: [],
+        rejectedConflictColumns: [],
+        skippedColumns: [],
+      };
+    }
+
+    const selStart = activeRange.getColumn();
+    const selCount = activeRange.getNumColumns();
+    for (let c = selStart; c < selStart + selCount; c++) {
+      if (c >= startCol) {
+        targetColNumbers.push(c);
+      }
+    }
+  }
+
+  if (targetColNumbers.length === 0) {
+    ss.toast('C列以降の患者データ列を選択してから実行してください。', '🔓 重複ガード解除', 6);
+    return {
+      unlockedCount: 0,
+      unlockedColumns: [],
+      rejectedConflictColumns: [],
+      skippedColumns: [],
+    };
+  }
+
+  const allColumns = readAllInputColumns(inputSheet);
+  const colMap = new Map();
+  allColumns.forEach((col) => colMap.set(col.colNumber, col));
+
+  const unlockedColumns = [];
+  const rejectedConflictColumns = [];
+  const skippedColumns = [];
+
+  targetColNumbers.forEach((colNum) => {
+    const colData = colMap.get(colNum);
+    if (!colData) {
+      skippedColumns.push(colNum);
+      return;
+    }
+
+    const st = String(colData.syncStatus || '').trim();
+    if (st.startsWith(S.TARGET_ID_CONFLICT_PREFIX)) {
+      rejectedConflictColumns.push(colNum);
+      return;
+    }
+
+    if (!isUnlockableDuplicateStatus(st)) {
+      skippedColumns.push(colNum);
+      return;
+    }
+
+    const fingerprint = computeColumnDuplicateFingerprint(colData);
+    inputSheet
+      .getRange(statusRow, colNum)
+      .setValue(S.DUPLICATE_UNLOCKED)
+      .setBackground(getInputStatusCellBackground(S.DUPLICATE_UNLOCKED))
+      .setNote(buildUnlockNote(fingerprint));
+    unlockedColumns.push(colNum);
+  });
+
+  if (rejectedConflictColumns.length > 0 && unlockedColumns.length === 0) {
+    const letters = rejectedConflictColumns.map((c) => `${columnNumberToLetter(c)}列`).join('・');
+    ss.toast(
+      `${letters} の「⚠ 同一消込先ID重複」は重複ガード解除（🔓）では通せません。18行目の消込先ID競合を解消してください。`,
+      '⚠ 解除不可（消込先ID競合）',
+      8
+    );
+  } else if (unlockedColumns.length > 0) {
+    const extraMsg =
+      rejectedConflictColumns.length > 0
+        ? `（※同一消込先ID重複の ${rejectedConflictColumns.length}列 は解除不可のためスキップ）`
+        : '';
+    ss.toast(
+      `${unlockedColumns.length}列 の重複ガードを解除しました（🔓 重複確認済（登録許可））。内容を編集した場合は解除が自動で無効になります。${extraMsg}`,
+      '🔓 重複ガード解除完了',
+      8
+    );
+  } else {
+    ss.toast(
+      '選択範囲に重複ガード解除の対象列（重複検出・同日別科・バッチ内重複）がありませんでした。',
+      'ℹ️ 重複ガード解除',
+      6
+    );
+  }
+
+  return {
+    unlockedCount: unlockedColumns.length,
+    unlockedColumns: unlockedColumns,
+    rejectedConflictColumns: rejectedConflictColumns,
+    skippedColumns: skippedColumns,
+  };
+}
+
+/**
+ * メニュー「🏥 SANTE-BRIDGE 連携メニュー ＞ 🧹 重複・既消込済・対象外を一括除外（漏れ分のみ残す）」:
+ * 月次の漏れチェックにおいて、以下の安全条件をすべて満たす列のみを確認ダイアログ（SpreadsheetApp.getUi().alert）で
+ * 種類別件数を提示したうえで一括除外し、残る漏れ列・要確認列を2D配列バッチ処理でC列から左詰めする。
+ *
+ * 一括除外の対象（すべて施設マスター部分一致でない列に限る）:
+ * 1. ⛔ 重複検出（台帳一致・片方空欄の要確認候補は対象外）
+ * 2. ⛔ バッチ内重複（片方空欄の要確認候補は対象外）
+ * 3. ✅ 既消込済（作成・送付完了 ＆ 返書日完全一致 ＆ 候補1件の厳格条件を満たしたもの）
+ * 4. ⏭ 連携対象外（確認済） および ✅ 登録対象外（完了）
+ *
+ * 残す列（一括除外しない）:
+ * - 新規の漏れ（未連携・第一報作成済・重複確認済(🔓)・返書消込待ち）、返書消込対象、
+ *   要確認（同日別科、片方空欄の重複候補、施設部分一致、候補あり、既消込要確認、同一消込先ID重複、
+ *   送信結果未確認、📌 消込先なし、フェーズ/受診日未確定）
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @return {{
+ *   excluded: boolean,
+ *   excludedCount: number,
+ *   remainingCount: number,
+ *   counts: {
+ *     ledgerDuplicate: number,
+ *     batchDuplicate: number,
+ *     alreadyReplied: number,
+ *     excludedPhase: number
+ *   }
+ * }}
+ */
+function excludeMonthlyNonMissingColumns(ssArg) {
+  const ss = ssArg || SpreadsheetApp.getActiveSpreadsheet();
+  const inputSheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
+  const emptyCounts = {
+    ledgerDuplicate: 0,
+    batchDuplicate: 0,
+    alreadyReplied: 0,
+    excludedPhase: 0,
+  };
+  if (!inputSheet) {
+    return { excluded: false, excludedCount: 0, remainingCount: 0, counts: emptyCounts };
+  }
+
+  const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
+  const lastCol = inputSheet.getLastColumn();
+  if (lastCol < startCol) {
+    ss.toast('一括除外の対象となる列はありません。', '🧹 月次一括除外', 5);
+    return { excluded: false, excludedCount: 0, remainingCount: 0, counts: emptyCounts };
+  }
+
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  const facilityMasterList = loadFacilityMasterList(ss);
+  const ledgerCache = createLedgerLookupCache(ss, facilityMasterList);
+  const columns = readAllInputColumns(inputSheet);
+
+  const counts = { ...emptyCounts };
+  const targetColNumbers = [];
+  const leftNewRegisterCols = [];
 
   columns.forEach((colData) => {
-    const resolved = resolveFacility(colData.facilityName, facilityMasterList);
-    const facilityCell = inputSheet.getRange(rows.FACILITY_NAME, colData.colNumber);
-    applyFacilityResolutionToCell(facilityCell, colData, resolved);
+    const st = String(colData.syncStatus || '').trim();
+    const row4Note = String(colData.row4Note || '');
+    const row10Note = String(colData.row10Note || '');
+    const isPartialFacility =
+      row10Note.includes('施設名が部分一致のみ') ||
+      ledgerCache.resolveFacilityCached(colData.facilityName).matchType === 'partial';
 
-    // 14行目（担当医師）の未登録警告メモ・背景色を最新化（正規医師へ修正された場合は自動解除）
-    const doctorCell = inputSheet.getRange(rows.OUR_DOCTOR, colData.colNumber);
-    applyOurDoctorValidationToCell(doctorCell, colData.ourDept, colData.ourDoctor);
-
-    const isReplyOrBackward =
-      colData.phase === SANTE_CONFIG.PHASES.REPLY ||
+    const isNewRegisterPhase =
+      colData.phase === SANTE_CONFIG.PHASES.FORWARD ||
       colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
 
-    if (isReplyOrBackward) {
-      const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colData.colNumber);
-      if (!colData.visitDate) {
-        targetCell.setNote('受診日が空のため照合できません');
-        return;
+    // 登録対象外フェーズ（確認済・完了）は登録漏れ対象にならないため除外可能
+    if (st === S.EXCLUDED_PENDING || st === S.EXCLUDED_DONE) {
+      counts.excludedPhase++;
+      targetColNumbers.push(colData.colNumber);
+      return;
+    }
+
+    // 施設マスター部分一致の列は要確認として必ず残す
+    if (isPartialFacility) {
+      if (isNewRegisterPhase && colData.visitDate) leftNewRegisterCols.push(colData);
+      return;
+    }
+
+    // 1. 台帳重複（片方空欄の要確認候補は除外しない）
+    if (st.startsWith(S.DUPLICATE_PREFIX)) {
+      let isPartialBlankReview = row4Note.includes(PARTIAL_BLANK_REVIEW_MARKER);
+      if (!isPartialBlankReview && isNewRegisterPhase && colData.visitDate) {
+        const recheckDup = findDuplicateLedgerRecord(colData, facilityMasterList, ss, ledgerCache);
+        if (!recheckDup.isDuplicate || recheckDup.duplicateKind !== 'exact_duplicate') {
+          isPartialBlankReview = true;
+        }
       }
+      if (!isPartialBlankReview) {
+        counts.ledgerDuplicate++;
+        targetColNumbers.push(colData.colNumber);
+      }
+      if (isNewRegisterPhase && colData.visitDate) leftNewRegisterCols.push(colData);
+      return;
+    }
 
-      const prevTargetNote = targetCell.getNote();
-      const isAlreadyReplied =
-        colData.syncStatus === SANTE_CONFIG.COLUMN_SYNC_STATUS.SYNCED ||
-        (prevTargetNote && prevTargetNote.includes('[消込完了]'));
+    // 2. バッチ内重複（片方空欄の要確認候補は除外しない）
+    if (st.startsWith(S.BATCH_DUPLICATE_PREFIX)) {
+      let isPartialBlankReview = row4Note.includes(PARTIAL_BLANK_REVIEW_MARKER);
+      if (!isPartialBlankReview && isNewRegisterPhase && colData.visitDate) {
+        const recheckBatch = findLeftBatchDuplicate(colData, leftNewRegisterCols, ledgerCache);
+        if (!recheckBatch.found || recheckBatch.duplicateKind !== 'exact_duplicate') {
+          isPartialBlankReview = true;
+        }
+      }
+      if (!isPartialBlankReview) {
+        counts.batchDuplicate++;
+        targetColNumbers.push(colData.colNumber);
+      }
+      if (isNewRegisterPhase && colData.visitDate) leftNewRegisterCols.push(colData);
+      return;
+    }
 
-      const matchResult = findFiveLockTarget(
-        {
-          visitDate: colData.visitDate,
-          patientId: colData.patientId,
-          patientName: colData.patientName,
-          phase: colData.phase,
-          facilityName: colData.facilityName,
-          facilityDoctor: colData.facilityDoctor,
-          lookupKey: resolved.lookupKey,
-        },
-        facilityMasterList,
-        ss
-      );
-
-      if (matchResult.matched) {
-        targetCell.setValue(matchResult.formattedTargetInfo);
-        targetCell.setNote(
-          `5重ロック再照合一致: ${matchResult.ledgerSheetName} 行#${matchResult.ledgerRowNumber}`
+    // 3. 厳格条件を満たした既消込済返書（作成・送付完了 ＆ 返書日完全一致 ＆ 候補1件のみ）
+    if (st.startsWith(S.ALREADY_REPLIED_PREFIX)) {
+      let verifiedAutoExclude = true;
+      if (colData.phase === SANTE_CONFIG.PHASES.REPLY && colData.visitDate) {
+        const closedCheck = findClosedForwardLedgerRecords(
+          colData,
+          facilityMasterList,
+          ss,
+          ledgerCache
         );
-        if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.REPLY) {
-          inputSheet
-            .getRange(statusRow, colData.colNumber)
-            .setValue(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING)
-            .setBackground(getInputStatusCellBackground(SANTE_CONFIG.COLUMN_SYNC_STATUS.PENDING));
+        const sameBatchFwd = findSameBatchUnregisteredForward(colData, columns, ledgerCache);
+        if (!closedCheck.canAutoExclude || sameBatchFwd > 0) {
+          verifiedAutoExclude = false;
         }
-        matchedCount++;
-      } else if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.REPLY) {
-        targetCell.setValue('');
-        if (matchResult.unmatchedReason === 'candidate_mismatch') {
-          const st = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_CANDIDATE_REVIEW;
-          inputSheet
-            .getRange(statusRow, colData.colNumber)
-            .setValue(st)
-            .setBackground(getInputStatusCellBackground(st));
-          targetCell.setNote(formatPartialReplyCandidateNote(matchResult.partialCandidates));
-        } else {
-          const st = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_NO_FORWARD;
-          inputSheet
-            .getRange(statusRow, colData.colNumber)
-            .setValue(st)
-            .setBackground(getInputStatusCellBackground(st));
-          targetCell.setNote(REPLY_NO_FORWARD_NOTE);
-        }
-      } else if (!isAlreadyReplied && colData.phase === SANTE_CONFIG.PHASES.BACKWARD) {
-        if (matchResult.unmatchedReason === 'candidate_mismatch') {
-          targetCell.setNote(formatPartialReplyCandidateNote(matchResult.partialCandidates));
-        } else {
-          targetCell.setNote('5重ロック照合: 該当する未返書の前方紹介レコードが見つかりませんでした。');
-        }
+      } else {
+        verifiedAutoExclude = false;
       }
+      if (verifiedAutoExclude) {
+        counts.alreadyReplied++;
+        targetColNumbers.push(colData.colNumber);
+      }
+      return;
+    }
+
+    if (isNewRegisterPhase && colData.visitDate) {
+      leftNewRegisterCols.push(colData);
     }
   });
 
-  ss.toast(`全列の再照合が完了しました（ヒット: ${matchedCount}件）`, '🔍 5重ロック再照合完了', 6);
+  if (targetColNumbers.length === 0) {
+    ss.toast(
+      '一括除外の対象列（厳格一致の重複・バッチ内重複・既消込済・連携対象外）はありませんでした。',
+      '🧹 月次一括除外',
+      6
+    );
+    return {
+      excluded: false,
+      excludedCount: 0,
+      remainingCount: columns.length,
+      counts: counts,
+    };
+  }
+
+  const numExistingCols = lastCol - startCol + 1;
+  const keepColNumbers = collectNonEmptyRemainingColumnIndices(
+    inputSheet,
+    targetColNumbers,
+    numExistingCols
+  );
+
+  // 実行前に確認ダイアログ（SpreadsheetApp.getUi().alert のみ・HtmlService不使用・PHI非表示）
+  if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
+    const ui = SpreadsheetApp.getUi();
+    const promptText = [
+      '月次チェックの一括除外を実行し、漏れ分・要確認列のみをC列から左詰めして残しますか？',
+      '',
+      `・⛔ 重複検出（既存台帳と一致）: ${counts.ledgerDuplicate}件`,
+      `・⛔ バッチ内重複: ${counts.batchDuplicate}件`,
+      `・✅ 既消込済（完了・返書日完全一致・単一候補）: ${counts.alreadyReplied}件`,
+      `・⏭ 連携対象外（確認済・完了）: ${counts.excludedPhase}件`,
+      `────────────────────`,
+      `除外対象合計: ${targetColNumbers.length}列 / シートに残す列（漏れ・要確認等）: ${keepColNumbers.length}列`,
+      '',
+      '※同日別科・片方空欄の重複候補・部分一致・候補あり・📌 消込先なし等は除外せず残します。',
+      '※kintone および年度別連携台帳には一切変更を加えません。',
+    ].join('\n');
+    const response = ui.alert(
+      '🧹 重複・既消込済・対象外の一括除外確認',
+      promptText,
+      ui.ButtonSet.YES_NO
+    );
+    if (response !== ui.Button.YES) {
+      ss.toast('一括除外をキャンセルしました（シートは変更していません）。', 'ℹ️ キャンセル', 5);
+      return {
+        excluded: false,
+        excludedCount: 0,
+        remainingCount: columns.length,
+        counts: counts,
+      };
+    }
+  }
+
+  const snapshot = buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numExistingCols);
+  rewriteRemainingInputColumnsLeft(inputSheet, snapshot, numExistingCols);
+
+  ss.toast(
+    `重複・既消込済・対象外 ${targetColNumbers.length}列 を一括除外し、残り ${keepColNumbers.length}列 を左詰め整理しました。`,
+    '🧹 一括除外完了',
+    6
+  );
+
+  return {
+    excluded: true,
+    excludedCount: targetColNumbers.length,
+    remainingCount: keepColNumbers.length,
+    counts: counts,
+  };
 }
 
 /**
@@ -2322,8 +4118,11 @@ function setupAllSheets() {
   // 4. タブ④: 📋 未返書・FAX未送信一覧 ダッシュボード
   setupUnrepliedDashboardSheet(ss);
 
+  // 5. タブ⑤: 📥 大量JSON貼付（月次漏れチェック用）
+  getOrCreateBulkJsonInputSheet(ss);
+
   ss.toast(
-    '全タブ（紹介・逆紹介入力 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧）の整備が完了しました。',
+    '全タブ（紹介・逆紹介入力 / 📥 大量JSON貼付 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧）の整備が完了しました。',
     '📋 初期構築完了',
     6
   );
