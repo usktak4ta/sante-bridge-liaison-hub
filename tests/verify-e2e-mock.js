@@ -1219,7 +1219,7 @@ function recordPass(category, description) {
     'extractUnrepliedReferrals で「返書不要（医師判断）」およびカットオフ日前のレコードが確実に除外されること'
   );
 
-  // 4-3. kintone POST ペイロード整理（ルックアップ時の施設名除外 ＆ 紹介先診療科5択正規化）
+  // 4-3. kintone POST ペイロード整理（ルックアップ時の施設名除外 ＆ 紹介先診療科7択正規化）
   const payloadWithLookup = sandbox.buildKintonePostRecordPayload({
     visitDate: '2026-10-31',
     patientId: 'P00100',
@@ -1229,6 +1229,7 @@ function recordPass(category, description) {
     lookupKey: 'TEST-01',
     facilityName: '○○中央病院',
     facilityDept: '整形外科',
+    referralDept: '整形外科',
     facilityDoctor: '佐藤一郎',
     ourDept: '整形外科',
     ourDoctor: '溝上太郎',
@@ -1243,7 +1244,7 @@ function recordPass(category, description) {
   assert.strictEqual(
     payloadWithLookup['紹介先診療科'].value,
     '整形外科',
-    '5択に合致する診療科は紹介先診療科フィールドにセットされること'
+    '7択に合致する独立項目 referralDept は紹介先診療科フィールドにセットされること'
   );
 
   const payloadWithoutLookup = sandbox.buildKintonePostRecordPayload({
@@ -1254,7 +1255,8 @@ function recordPass(category, description) {
     visitType: '外来',
     lookupKey: '',
     facilityName: '未登録クリニック',
-    facilityDept: '皮膚科', // 5択外
+    facilityDept: '皮膚科', // 7択外
+    referralDept: '皮膚科', // 7択外
     facilityDoctor: '佐藤一郎',
     ourDept: '内科',
     ourDoctor: '溝上太郎',
@@ -1478,8 +1480,16 @@ function recordPass(category, description) {
   );
   assert.deepStrictEqual(
     Array.from(santeConfig.KINTONE.REFERRAL_DEPT_OPTIONS),
-    ['脳神経内科外科', '整形外科', '内科', '血管外科', 'リハビリテーション科'],
-    '他院側の紹介先診療科5択（REFERRAL_DEPT_OPTIONS）は変更されていないこと'
+    [
+      '脳神経内科外科',
+      '整形外科',
+      '内科',
+      '血管外科',
+      'リハビリテーション科',
+      '放射線科・検査',
+      '指定なし（担当医・救急等）',
+    ],
+    '紹介先診療科7択（REFERRAL_DEPT_OPTIONS）が定義通りであること'
   );
 
   // 脳神経系5名すべてが「脳神経内科外科」に正規化されること
@@ -1601,6 +1611,7 @@ function recordPass(category, description) {
     lookupKey: 'TEST-01',
     facilityName: '○○中央病院',
     facilityDept: '脳神経外科',
+    referralDept: '脳神経外科',
     facilityDoctor: '佐藤一郎',
     ourDept: '脳血管内科',
     ourDoctor: '上床Dr',
@@ -4992,6 +5003,383 @@ function recordPass(category, description) {
     recordPass(
       '医師13名化③ ダッシュボード13名動的レイアウト（余白確保・衝突防止）',
       'setupUnrepliedDashboardSheet で渡部暁夫・矢野勝巳を含む全13名＋未割当＋合計行(18行目)が描画され、2行の余白(19〜20行目)を挟んで21行目以降に下段一覧・数式・条件付き書式が衝突なく配置されること'
+    );
+  }
+}
+
+// ============================================================================
+// 4-11. PR #14 検証（紹介先診療科7択・前方限定独立項目・入力20行目・台帳S列非破壊拡張）
+// ============================================================================
+{
+  const santeConfig14 = vm.runInContext('SANTE_CONFIG', sandbox);
+
+  // --------------------------------------------------------------------------
+  // ① 定数・7択正規化・前方独立送信・台帳S列記録＆受診日昇順ソート追従
+  // --------------------------------------------------------------------------
+  {
+    assert.strictEqual(santeConfig14.INPUT_ROWS.REFERRAL_DEPT, 20, 'INPUT_ROWS.REFERRAL_DEPT が20行目であること');
+    assert.strictEqual(santeConfig14.INPUT_LAYOUT.ROWS.REFERRAL_DEPT, 20, 'INPUT_LAYOUT.ROWS.REFERRAL_DEPT が20行目であること');
+    assert.strictEqual(santeConfig14.INPUT_LAYOUT.ROWS.REMARKS, 19, '既存19行目(REMARKS)が維持されていること');
+    assert.strictEqual(
+      santeConfig14.INPUT_ROW_LABELS[15],
+      '紹介先診療科（宛先科）',
+      '20行目ラベルが「紹介先診療科（宛先科）」であること'
+    );
+    assert.strictEqual(santeConfig14.LEDGER_COLUMNS.HEADERS.length, 19, '台帳ヘッダーが19列（A〜S列）であること');
+    assert.strictEqual(santeConfig14.LEDGER_COLUMNS.HEADERS[18], '紹介先診療科', 'S列(19列目)ヘッダーが「紹介先診療科」であること');
+    assert.strictEqual(santeConfig14.LEDGER_COLUMNS.INDEX.REFERRAL_DEPT, 18);
+    assert.strictEqual(santeConfig14.LEDGER_COLUMNS.COL_NUM.REFERRAL_DEPT, 19);
+
+    // 7択正規化ルール網羅検証（前方 / phase省略 / 後方・返書）
+    const normCases = [
+      ['放射線科・検査', '前方（紹介・受入）', '放射線科・検査'],
+      ['頭部MRI検査依頼', '前方（紹介・受入）', '放射線科・検査'],
+      ['CT読影', '前方（紹介・受入）', '放射線科・検査'],
+      ['腹部エコー', undefined, '放射線科・検査'],
+      ['上部内視鏡', '前方（紹介・受入）', '放射線科・検査'],
+      ['画像診断科', '前方（紹介・受入）', '放射線科・検査'],
+      ['指定なし（担当医・救急等）', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['担当医御侍史', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['救急外来', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['御机下', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['一般外来', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['未指定', '前方（紹介・受入）', '指定なし（担当医・救急等）'],
+      ['血管外科', '前方（紹介・受入）', '血管外科'],
+      ['血外', '前方（紹介・受入）', '血管外科'],
+      ['脳神経外科', '前方（紹介・受入）', '脳神経内科外科'],
+      ['脳血管内科', '前方（紹介・受入）', '脳神経内科外科'],
+      ['神経内科', '前方（紹介・受入）', '脳神経内科外科'],
+      ['脳外', '前方（紹介・受入）', '脳神経内科外科'],
+      ['脳内', '前方（紹介・受入）', '脳神経内科外科'],
+      ['整形', '前方（紹介・受入）', '整形外科'],
+      ['リハ科', '前方（紹介・受入）', 'リハビリテーション科'],
+      ['循環器内科', '前方（紹介・受入）', '内科'],
+      ['消化器', '前方（紹介・受入）', '内科'],
+      ['呼吸器', '前方（紹介・受入）', '内科'],
+      ['総合診療科', '前方（紹介・受入）', '内科'],
+      ['皮膚科', '前方（紹介・受入）', ''],
+      ['', '前方（紹介・受入）', ''],
+      // 後方・返書では入力値に関わらず必ず空文字
+      ['内科', '後方（逆紹介・送出）', ''],
+      ['放射線科・検査', '後方（逆紹介・送出）', ''],
+      ['整形外科', '返書（経過・結果報告）', ''],
+    ];
+    normCases.forEach(([raw, phase, expected]) => {
+      assert.strictEqual(
+        sandbox.normalizeReferralDeptOption(raw, phase),
+        expected,
+        `normalizeReferralDeptOption(${JSON.stringify(raw)}, ${JSON.stringify(phase)}) === ${JSON.stringify(expected)}`
+      );
+    });
+
+    // 前方3件をJSON展開(20行目)→一括実行→kintone独立送信→台帳S列記録＆受診日昇順ソート追従
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    ss.getSheetByName('施設マスター').getRange(2, 1, 1, 7).setValues([
+      ['KEY-REF14-01', 'ダミー宛先分析病院', '佐賀県ダミー市', '0952-00-1401', '', '', ''],
+    ]);
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-28',
+          患者ID: '99103',
+          患者氏名: 'ダミー宛先C',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '入院',
+          連携先施設名: 'ダミー宛先分析病院',
+          連携先診療科: '整形外科',
+          連携先医師名: 'ダミー相手医C',
+          当院担当診療科: '整形外科',
+          担当医師: '矢野勝巳',
+          紹介先診療科: 'リハビリテーション科',
+        },
+        {
+          受診日: '2026-10-22',
+          患者ID: '99101',
+          患者氏名: 'ダミー宛先A',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '外来',
+          連携先施設名: 'ダミー宛先分析病院',
+          連携先診療科: '救急科',
+          連携先医師名: 'ダミー相手医A',
+          当院担当診療科: '内科',
+          担当医師: '渡部暁夫',
+          紹介先診療科: '担当医御侍史',
+        },
+        {
+          受診日: '2026-10-25',
+          患者ID: '99102',
+          患者氏名: 'ダミー宛先B',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '検査',
+          連携先施設名: 'ダミー宛先分析病院',
+          連携先診療科: '内科',
+          連携先医師名: 'ダミー相手医B',
+          当院担当診療科: '脳神経内科外科',
+          担当医師: '溝上泰一朗',
+          紹介先診療科: '頭部MRI検査依頼',
+        },
+      ]),
+      ss
+    );
+
+    assert.strictEqual(inputSheet.getRange(20, 3).getValue(), 'リハビリテーション科', 'Col C 20行目に「リハビリテーション科」が展開されること');
+    assert.strictEqual(inputSheet.getRange(20, 4).getValue(), '指定なし（担当医・救急等）', 'Col D 20行目に「指定なし（担当医・救急等）」が展開されること');
+    assert.strictEqual(inputSheet.getRange(20, 5).getValue(), '放射線科・検査', 'Col E 20行目に「放射線科・検査」が展開されること');
+    const row20Validation = inputSheet.getRange(20, 3).getDataValidation();
+    assert.deepStrictEqual(
+      Array.from(row20Validation.listValues),
+      Array.from(santeConfig14.KINTONE.REFERRAL_DEPT_OPTIONS),
+      '入力シート20行目に7択プルダウン入力規則が設定されること'
+    );
+
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    const postReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    const posted = postReq.parsedPayload.records;
+    const recB = posted.find((r) => r['患者ID'].value === '99102');
+    assert.strictEqual(recB['連携先診療科'].value, '内科', '連携先診療科（相手科）が独立送信されること');
+    assert.strictEqual(recB['当院担当診療科'].value, '脳神経内科外科', '当院担当診療科（実対応科）が独立送信されること');
+    assert.strictEqual(recB['紹介先診療科'].value, '放射線科・検査', '紹介先診療科（宛先科）が独立送信されること');
+
+    const recA = posted.find((r) => r['患者ID'].value === '99101');
+    assert.strictEqual(recA['紹介先診療科'].value, '指定なし（担当医・救急等）');
+    assert.strictEqual(recA['当院担当診療科'].value, '内科');
+
+    const recC = posted.find((r) => r['患者ID'].value === '99103');
+    assert.strictEqual(recC['紹介先診療科'].value, 'リハビリテーション科');
+    assert.strictEqual(recC['当院担当診療科'].value, '整形外科');
+
+    // 台帳は受診日昇順(10-22 -> 10-25 -> 10-28)にソートされ、S列(19列目)も各行に正しく追従していること
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    const sortedLedgerRows = ledgerSheet.getRange(2, 1, 3, 19).getValues();
+    assert.deepStrictEqual(
+      sortedLedgerRows.map((r) => `${r[2]}:${r[3]}:${r[18]}`),
+      [
+        '2026-10-22:99101:指定なし（担当医・救急等）',
+        '2026-10-25:99102:放射線科・検査',
+        '2026-10-28:99103:リハビリテーション科',
+      ],
+      '受診日昇順ソート時に台帳S列（紹介先診療科）が置き去りにならず正しく追従すること'
+    );
+
+    recordPass(
+      '紹介先診療科7択化① 7択正規化・前方独立送信・台帳S列記録＆ソート追従',
+      '紹介先診療科（7択・入力20行目・台帳S列）が連携先診療科・当院担当診療科と独立して正規化・kintone送信・S列記録され、受診日昇順ソートにも追従すること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ② 後方（逆紹介・送出）強制空欄＆連携先診療科からのねじれ流用廃止＆過去移行空欄維持
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    ss.getSheetByName('施設マスター').getRange(2, 1, 1, 7).setValues([
+      ['KEY-REF14-02', 'ダミー後方送り先病院', '佐賀県ダミー市', '0952-00-1402', '', '', ''],
+    ]);
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-29',
+          患者ID: '99201',
+          患者氏名: 'ダミー後方患者',
+          連携フェーズ: '後方（逆紹介・送出）',
+          '受入・送出形態': '外来',
+          連携先施設名: 'ダミー後方送り先病院',
+          連携先診療科: '循環器内科',
+          連携先医師名: 'ダミー送り先医',
+          当院担当診療科: '内科',
+          担当医師: '渡部暁夫',
+          紹介先診療科: '内科', // 後方に混入していても展開時点で強制空欄になること
+        },
+      ]),
+      ss
+    );
+
+    assert.strictEqual(inputSheet.getRange(11, 3).getValue(), '循環器内科', '後方の11行目（連携先診療科）はそのまま展開されること');
+    assert.strictEqual(inputSheet.getRange(20, 3).getValue(), '', '後方の20行目（紹介先診療科）は展開時点で強制空欄になること');
+
+    // 仮にユーザーが入力シート20行目へ「内科」を手入力しても一括実行時に強制空欄となること
+    inputSheet.getRange(20, 3).setValue('内科');
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    const postReq = state.httpRequests.find(
+      (r) => r.url.includes('/k/v1/records.json') && String(r.options.method).toLowerCase() === 'post'
+    );
+    const postedBack = postReq.parsedPayload.records[0];
+    assert.strictEqual(postedBack['連携先診療科'].value, '循環器内科', '後方の送り先科は連携先診療科へ送信されること');
+    assert.strictEqual(postedBack['紹介先診療科'], undefined, '後方のkintone POSTペイロードに紹介先診療科が含まれないこと');
+
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName(2026));
+    assert.strictEqual(ledgerSheet.getRange(2, 10).getValue(), '循環器内科', '台帳J列（連携先診療科）が「循環器内科」であること');
+    assert.strictEqual(ledgerSheet.getRange(2, 19).getValue(), '', '台帳S列（紹介先診療科）が後方で必ず空欄であること');
+
+    // ねじれ解消確認: 前方で referralDept 空・facilityDept='整形外科' のとき facilityDept が流用されないこと
+    const noTwistPayload = sandbox.buildKintonePostRecordPayload({
+      visitDate: '2026-10-29',
+      patientId: '99202',
+      patientName: 'ダミー分離確認',
+      phase: '前方（紹介・受入）',
+      visitType: '外来',
+      facilityDept: '整形外科',
+      referralDept: '',
+    });
+    assert.strictEqual(noTwistPayload['連携先診療科'].value, '整形外科');
+    assert.strictEqual(
+      noTwistPayload['紹介先診療科'],
+      undefined,
+      'referralDept 空のとき facilityDept（連携先診療科）を紹介先診療科へ流用しないこと'
+    );
+
+    // 過去移行 transformPastSheetRow は前方・後方とも referralDept='' を維持すること
+    const masterList = sandbox.loadFacilityMasterList(ss);
+    const pastFwd = sandbox.transformPastSheetRow(
+      ['2026-10-29', '99203', 'ダミー過去前方', 'ダミー後方送り先病院', '整形外科', 'ダミー相手医', '外来', '内科', '渡部暁夫', '', '', '', '紹介', ''],
+      masterList
+    );
+    const pastBwd = sandbox.transformPastSheetRow(
+      ['2026-10-29', '99204', 'ダミー過去後方', 'ダミー後方送り先病院', '内科', 'ダミー相手医', '外来', '内科', '渡部暁夫', '', '', '', '逆紹介', ''],
+      masterList
+    );
+    assert.strictEqual(pastFwd.rowArray[9], '', '過去移行の前方で紹介先診療科が空欄維持されること');
+    assert.strictEqual(pastBwd.rowArray[9], '', '過去移行の後方で紹介先診療科が空欄維持されること');
+
+    recordPass(
+      '紹介先診療科7択化② 後方強制空欄・連携先診療科との分離・過去移行空欄維持',
+      '後方（逆紹介・送出）ではJSON・20行目手入力に関わらず紹介先診療科が強制空欄（kintone送信なし・S列空欄）となり、facilityDept流用廃止および過去移行空欄維持が正常動作すること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // ③ 20行目クリア・左詰め保持・手動全リセット＆既存18列台帳へのS列非破壊補完
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+    ss.getSheetByName('施設マスター').getRange(2, 1, 3, 7).setValues([
+      ['KEY-REF14-03', 'ダミー完全一致病院', '佐賀県ダミー市', '0952-00-1403', '', '', ''],
+      ['KEY-REF14-04', '○○部分一致病院', '佐賀県ダミー市', '0952-00-1404', '', '', ''],
+      ['KEY-REF14-05', '△△部分一致病院', '佐賀県ダミー市', '0952-00-1405', '', '', ''],
+    ]);
+
+    // Col C: 完全一致（一括実行で自動クリア対象）、Col D: 部分一致保留（左詰め残存対象）
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        {
+          受診日: '2026-10-30',
+          患者ID: '99301',
+          患者氏名: 'ダミー自動クリア',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '外来',
+          連携先施設名: 'ダミー完全一致病院',
+          当院担当診療科: '内科',
+          担当医師: '渡部暁夫',
+          紹介先診療科: '放射線科・検査',
+        },
+        {
+          受診日: '2026-10-30',
+          患者ID: '99302',
+          患者氏名: 'ダミー左詰め残存',
+          連携フェーズ: '前方（紹介・受入）',
+          '受入・送出形態': '外来',
+          連携先施設名: '部分一致病院', // partial により自動クリア対象外
+          当院担当診療科: '内科',
+          担当医師: '渡部暁夫',
+          紹介先診療科: '指定なし（担当医・救急等）',
+        },
+      ]),
+      ss
+    );
+
+    state.httpRequests.length = 0;
+    sandbox.executeBatchProcess();
+
+    // Col C がクリアされ、Col D が Col C へ左詰めされ20行目も保持・旧Col D 20行目は空であること
+    assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー左詰め残存', '未完了列がC列へ左詰めされること');
+    assert.strictEqual(
+      inputSheet.getRange(20, 3).getValue(),
+      '指定なし（担当医・救急等）',
+      '左詰め後も20行目（紹介先診療科）の値が保持されること'
+    );
+    assert.strictEqual(inputSheet.getRange(20, 4).getValue(), '', '元のD列20行目が漏れなくクリアされること');
+
+    // 手動フルリセット（YES）で20行目も消去され、7択プルダウンが再適用されること
+    state.uiAlertResponse = 'YES';
+    const resetRes = sandbox.resetInputSheetAllColumns(ss);
+    assert.strictEqual(resetRes.reset, true);
+    assert.strictEqual(inputSheet.getRange(20, 3).getValue(), '', '全リセットで20行目の値も消去されること');
+    assert.deepStrictEqual(
+      Array.from(inputSheet.getRange(20, 3).getDataValidation().listValues),
+      Array.from(santeConfig14.KINTONE.REFERRAL_DEPT_OPTIONS),
+      '全リセット後に20行目へ7択プルダウンが再適用されること'
+    );
+
+    // 既存18列台帳（S1空・A2:R2に既存データあり）への setupAllSheets 非破壊補完テスト
+    const ssLegacy = new MockSpreadsheet();
+    state.activeSpreadsheet = ssLegacy;
+    const legacyLedgerName = sandbox.getLedgerSheetName();
+    const legacyLedger = ssLegacy.insertSheet(legacyLedgerName);
+    const headers18 = Array.from(santeConfig14.LEDGER_COLUMNS.HEADERS).slice(0, 18);
+    legacyLedger.getRange(1, 1, 1, 18).setValues([headers18]);
+    const existingRow18 = [
+      '777',
+      '2026-09-01 09:00:00',
+      '2026-09-01',
+      'P77777',
+      'ダミー既存91件保護',
+      '前方（紹介・受入）',
+      '外来',
+      'KEY-LEG-01',
+      'ダミー既存病院',
+      '内科',
+      'ダミー既存医',
+      '内科',
+      '渡部暁夫',
+      '未作成',
+      '',
+      '',
+      '不要',
+      '既存備考保持',
+    ];
+    legacyLedger.getRange(2, 1, 1, 18).setValues([existingRow18]);
+
+    sandbox.setupAllSheets();
+
+    assert.strictEqual(legacyLedger.getRange(1, 19).getValue(), '紹介先診療科', '既存18列台帳のS1へ「紹介先診療科」ヘッダーが非破壊補完されること');
+    assert.deepStrictEqual(
+      legacyLedger.getRange(2, 1, 1, 18).getValues()[0],
+      existingRow18,
+      '既存台帳のA2:R2データが1セルも破壊されず完全維持されること'
+    );
+    assert.deepStrictEqual(
+      Array.from(legacyLedger.getRange(2, 19).getDataValidation().listValues),
+      Array.from(santeConfig14.KINTONE.REFERRAL_DEPT_OPTIONS),
+      '既存台帳のS列（19列目）へ7択プルダウン入力規則が設定されること'
+    );
+    const legacyInput = ssLegacy.getSheetByName('紹介・逆紹介入力');
+    assert.strictEqual(legacyInput.getRange(20, 2).getValue(), '紹介先診療科（宛先科）', '入力シートB20へ20行目ラベルが補完されること');
+    assert.deepStrictEqual(
+      Array.from(legacyInput.getRange(20, 3).getDataValidation().listValues),
+      Array.from(santeConfig14.KINTONE.REFERRAL_DEPT_OPTIONS),
+      '入力シート20行目へ7択プルダウン入力規則が設定されること'
+    );
+
+    recordPass(
+      '紹介先診療科7択化③ 20行目クリア・左詰め・全リセット＆既存18列台帳S列非破壊補完',
+      '完了列クリア・左詰め・手動フルリセットで20行目が漏れなく処理され、既存18列台帳に対するsetupAllSheetsでA〜R列データ無変更のままS1ヘッダーとS列7択プルダウンが補完されること'
     );
   }
 }

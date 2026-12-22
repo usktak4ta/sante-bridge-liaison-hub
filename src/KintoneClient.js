@@ -44,15 +44,21 @@ function getKintoneRequestContext() {
 }
 
 /**
- * 診療科文字列を kintone アプリBの「紹介先診療科」5択
- * （脳神経内科外科 / 整形外科 / 内科 / 血管外科 / リハビリテーション科）へ正規化する。
- * 5択に正規化できない場合は空文字を返し、選択肢不正エラー（GAIA_FO01）を防止する。
+ * 書類の宛先科（紹介先診療科＝他院からのニーズ）を kintone アプリBの「紹介先診療科」7択へ正規化する。
+ * - phase が渡されており、かつ「前方（紹介・受入）」以外（後方等）の場合は、入力値に関わらず必ず '' を返す。
+ * - 前方（または phase 未指定の単体呼び出し）では7択へ正規化し、該当しない未登録文字列は '' を返して GAIA_FO01 を防止する。
  *
- * @param {string} rawDept
- * @return {string} 5択のいずれか、または空文字 ''
+ * @param {string} rawReferralDept
+ * @param {string=} phase
+ * @return {string} 7択のいずれか、または空文字 ''
  */
-function normalizeReferralDeptOption(rawDept) {
-  const s = normalizeCompactString(rawDept);
+function normalizeReferralDeptOption(rawReferralDept, phase) {
+  const phaseStr = String(phase || '').trim();
+  if (phaseStr && phaseStr !== SANTE_CONFIG.PHASES.FORWARD) {
+    return '';
+  }
+
+  const s = normalizeCompactString(rawReferralDept);
   if (!s) return '';
 
   const validOptions = SANTE_CONFIG.KINTONE.REFERRAL_DEPT_OPTIONS || [
@@ -61,27 +67,79 @@ function normalizeReferralDeptOption(rawDept) {
     '内科',
     '血管外科',
     'リハビリテーション科',
+    '放射線科・検査',
+    '指定なし（担当医・救急等）',
   ];
 
+  // すでに7択のいずれかに完全一致
   if (validOptions.includes(s)) {
     return s;
   }
 
+  const upper = s.toUpperCase();
+
+  // 放射線科・検査
   if (
-    s === '脳神経内科' ||
-    s === '脳神経外科' ||
-    s === '脳神経内科・外科' ||
-    s === '脳神経外科・内科' ||
-    s === '脳外' ||
-    s === '脳内'
+    s.includes('放射線') ||
+    upper.includes('MRI') ||
+    upper.includes('CT') ||
+    s.includes('エコー') ||
+    s.includes('内視鏡') ||
+    s.includes('画像') ||
+    s.includes('検査') ||
+    s.includes('読影')
+  ) {
+    return '放射線科・検査';
+  }
+
+  // 指定なし（担当医・救急等）
+  if (
+    s.includes('指定なし') ||
+    s.includes('担当医') ||
+    s.includes('救急') ||
+    s.includes('御侍史') ||
+    s.includes('御机下') ||
+    s.includes('一般外来') ||
+    s.includes('未指定')
+  ) {
+    return '指定なし（担当医・救急等）';
+  }
+
+  // 血管外科（※脳神経系より先に判定）
+  if (s.includes('血管外科') || s.includes('血外')) {
+    return '血管外科';
+  }
+
+  // 脳神経内科外科
+  if (
+    s.includes('脳神経') ||
+    s.includes('脳外') ||
+    s.includes('脳内') ||
+    s.includes('脳血管') ||
+    s.includes('神経内科')
   ) {
     return '脳神経内科外科';
   }
-  if (s === '整形') {
+
+  // 整形外科
+  if (s.includes('整形')) {
     return '整形外科';
   }
-  if (s === 'リハ科' || s === 'リハビリ科' || s === 'リハビリテーション') {
+
+  // リハビリテーション科
+  if (s.includes('リハ')) {
     return 'リハビリテーション科';
+  }
+
+  // 内科
+  if (
+    s.includes('内科') ||
+    s.includes('循環器') ||
+    s.includes('消化器') ||
+    s.includes('呼吸器') ||
+    s.includes('総合診療')
+  ) {
+    return '内科';
   }
 
   return '';
@@ -264,9 +322,8 @@ function buildKintonePostRecordPayload(item, excludedFieldsSet) {
 
   const facilityDeptStr = String(item.facilityDept || '');
   setField(fc.FACILITY_DEPT, facilityDeptStr);
-  const normalizedReferralDept = normalizeReferralDeptOption(
-    item.referralDept !== undefined ? item.referralDept : facilityDeptStr
-  );
+  // 「紹介先診療科」は連携先診療科（facilityDept）を流用せず、独立項目 referralDept のみを前方限定で7択正規化送信する
+  const normalizedReferralDept = normalizeReferralDeptOption(item.referralDept, phaseVal);
   if (normalizedReferralDept) {
     setField(fc.REFERRAL_DEPT, normalizedReferralDept);
   }

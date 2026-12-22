@@ -3,6 +3,44 @@
  * サンテ溝上病院 地域連携・紹介返書管理＆第一報自動化システム
  */
 
+const SANTE_INPUT_ROWS = Object.freeze({
+  VISIT_DATE: 5,          // 5行目: 受診日 (YYYY-MM-DD)
+  PATIENT_ID: 6,          // 6行目: 患者ID
+  PATIENT_NAME: 7,        // 7行目: 患者氏名
+  PHASE: 8,               // 8行目: 連携フェーズ
+  VISIT_TYPE: 9,          // 9行目: 受入・送出形態
+  FACILITY_NAME: 10,      // 10行目: 連携先施設名
+  FACILITY_DEPT: 11,      // 11行目: 連携先診療科
+  FACILITY_DOCTOR: 12,    // 12行目: 連携先医師名
+  OUR_DEPT: 13,           // 13行目: 当院担当診療科
+  OUR_DOCTOR: 14,         // 14行目: 担当医師
+  NEED_FIRST_REPORT: 15,  // 15行目: 📝 第一報作成 (チェックボックス)
+  REPORT_DOC_URL: 16,     // 16行目: 🔗 報告書ドキュメント (URL)
+  FAX_SENT: 17,           // 17行目: ✅ FAX送信完了 (チェックボックス)
+  TARGET_RECORD_INFO: 18, // 18行目: 🎯 返書消込ターゲットID
+  REMARKS: 19,            // 19行目: 備考・連絡事項
+  REFERRAL_DEPT: 20,      // 20行目: 紹介先診療科（宛先科）
+});
+
+const SANTE_INPUT_ROW_LABELS = Object.freeze([
+  '受診日',
+  '患者ID',
+  '患者氏名',
+  '連携フェーズ',
+  '受入・送出形態',
+  '連携先施設名',
+  '連携先診療科',
+  '連携先医師名',
+  '当院担当診療科',
+  '担当医師',
+  '📝 第一報作成',
+  '🔗 報告書ドキュメント',
+  '✅ FAX送信完了',
+  '🎯 返書消込ターゲットID',
+  '備考・連絡事項',
+  '紹介先診療科（宛先科）',
+]);
+
 const SANTE_CONFIG = Object.freeze({
   SYSTEM_NAME: 'SANTE-BRIDGE (地域連携・紹介返書管理＆第一報自動化システム)',
   VERSION: '2.0.0',
@@ -16,7 +54,9 @@ const SANTE_CONFIG = Object.freeze({
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
   },
 
-  // タブ①: 紹介・逆紹介入力 シート座標定義
+  // タブ①: 紹介・逆紹介入力 シート座標定義（既存4〜19行目は維持し、20行目へ紹介先診療科を追加）
+  INPUT_ROWS: SANTE_INPUT_ROWS,
+  INPUT_ROW_LABELS: SANTE_INPUT_ROW_LABELS,
   INPUT_LAYOUT: {
     PASTE_CELL: 'C2',
     PASTE_RANGE: 'C2:C3',
@@ -24,41 +64,9 @@ const SANTE_CONFIG = Object.freeze({
     DATA_START_COL: 3, // C列以降に1患者＝1列で横展開
     STATUS_ROW: 4, // C4以降: 列処理ステータス表示行
     ROW_START: 5,
-    ROW_END: 19,
-    ROWS: {
-      VISIT_DATE: 5,          // 5行目: 受診日 (YYYY-MM-DD)
-      PATIENT_ID: 6,          // 6行目: 患者ID
-      PATIENT_NAME: 7,        // 7行目: 患者氏名
-      PHASE: 8,               // 8行目: 連携フェーズ
-      VISIT_TYPE: 9,          // 9行目: 受入・送出形態
-      FACILITY_NAME: 10,      // 10行目: 連携先施設名
-      FACILITY_DEPT: 11,      // 11行目: 連携先診療科
-      FACILITY_DOCTOR: 12,    // 12行目: 連携先医師名
-      OUR_DEPT: 13,           // 13行目: 当院担当診療科
-      OUR_DOCTOR: 14,         // 14行目: 担当医師
-      NEED_FIRST_REPORT: 15,  // 15行目: 📝 第一報作成 (チェックボックス)
-      REPORT_DOC_URL: 16,     // 16行目: 🔗 報告書ドキュメント (URL)
-      FAX_SENT: 17,           // 17行目: ✅ FAX送信完了 (チェックボックス)
-      TARGET_RECORD_INFO: 18, // 18行目: 🎯 返書消込ターゲットID
-      REMARKS: 19,            // 19行目: 備考・連絡事項
-    },
-    LABELS: [
-      '受診日',
-      '患者ID',
-      '患者氏名',
-      '連携フェーズ',
-      '受入・送出形態',
-      '連携先施設名',
-      '連携先診療科',
-      '連携先医師名',
-      '当院担当診療科',
-      '担当医師',
-      '📝 第一報作成',
-      '🔗 報告書ドキュメント',
-      '✅ FAX送信完了',
-      '🎯 返書消込ターゲットID',
-      '備考・連絡事項',
-    ],
+    ROW_END: 20,
+    ROWS: SANTE_INPUT_ROWS,
+    LABELS: SANTE_INPUT_ROW_LABELS,
   },
 
   // 連携フェーズ定数（入力シート上は6分類、kintoneアプリB側は従来4択のまま）
@@ -110,7 +118,7 @@ const SANTE_CONFIG = Object.freeze({
     DUPLICATE_PREFIX: '⛔ 重複検出',
   },
 
-  // タブ②: 年度別連携台帳 カラム定義（A列〜R列: 全18列）
+  // タブ②: 年度別連携台帳 カラム定義（既存 A列〜R列は完全維持し、右端 S列=19列目へ「紹介先診療科」を追加）
   LEDGER_COLUMNS: {
     HEADERS: [
       'kintoneレコードID', // A列 (1)
@@ -131,6 +139,7 @@ const SANTE_CONFIG = Object.freeze({
       '第一報URL',         // P列 (16)
       'FAX送信状況',       // Q列 (17)
       '備考・連絡事項',    // R列 (18)
+      '紹介先診療科',      // S列 (19)
     ],
     // 0-based インデックス（配列操作用）
     INDEX: {
@@ -152,6 +161,7 @@ const SANTE_CONFIG = Object.freeze({
       FIRST_REPORT_URL: 15,
       FAX_STATUS: 16,
       REMARKS: 17,
+      REFERRAL_DEPT: 18,
     },
     // 1-based 列番号（Sheet.getRange 用）
     COL_NUM: {
@@ -173,6 +183,7 @@ const SANTE_CONFIG = Object.freeze({
       FIRST_REPORT_URL: 16,
       FAX_STATUS: 17,
       REMARKS: 18,
+      REFERRAL_DEPT: 19,
     },
   },
 
@@ -208,6 +219,8 @@ const SANTE_CONFIG = Object.freeze({
       '内科',
       '血管外科',
       'リハビリテーション科',
+      '放射線科・検査',
+      '指定なし（担当医・救急等）',
     ],
     OUR_DEPT_OPTIONS: [
       '脳神経内科外科',
