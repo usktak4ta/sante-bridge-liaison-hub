@@ -6725,7 +6725,6 @@ function recordPass(category, description) {
     const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
 
     const multiJsonText = [
-      '1回目の出力:',
       '```json',
       JSON.stringify([
         {
@@ -7497,6 +7496,456 @@ function recordPass(category, description) {
     recordPass(
       'PR#16⑥ 不変契約確認（入力4〜20行・台帳A〜S列・appsscript.json無変更・メニュー不変＋3項目・deleteColumns/HtmlService不使用）',
       '入力シート4〜20行目と台帳A〜S列(19列)の配置不変、appsscript.json無変更、既存メニュー不変＋3項目追加、deleteColumns/deleteRowsおよびHtmlServiceダイアログ不使用がすべて維持されていること'
+    );
+  }
+
+  // ⑦ 修正1: JSONブロック外側の読めない文字列を無視せず原子停止＆貼付内容保持・PHI/本文非露出
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const bulkSheet = state.activeSpreadsheet.getSheetByName('📥 大量JSON貼付');
+
+    const invalidCases = [
+      {
+        label: '2ブロック間の読めない文字列',
+        cells: [
+          '[{"患者氏名":"ダミー外文字患者A","患者ID":"97001","受診日":"2026-10-01","連携フェーズ":"前方（紹介・受入）"}]\nこれは読めないブロックです',
+          '[{"患者氏名":"ダミー外文字患者B","患者ID":"97002","受診日":"2026-10-02","連携フェーズ":"前方（紹介・受入）"}]',
+        ],
+        forbiddenTokens: ['ダミー外文字患者A', 'ダミー外文字患者B', '97001', '97002', 'これは読めないブロックです'],
+        expectedBlockLabel: '2番目',
+      },
+      {
+        label: '正しいJSONの後ろに括弧のない壊れた内容',
+        cells: [
+          '[{"visitDate":"2026-10-01","patientId":"97003","patientName":"ダミー外文字患者C"}]\n"visitDate":"2026-10-02","patientName":"ダミー外文字患者D"',
+        ],
+        forbiddenTokens: ['ダミー外文字患者C', 'ダミー外文字患者D', '97003', 'visitDate'],
+        expectedBlockLabel: '2番目',
+      },
+      {
+        label: '正しいJSONの後ろに ERROR truncated',
+        cells: [
+          '[{"visitDate":"2026-10-01","patientId":"97005","patientName":"ダミー外文字患者E"}]\nERROR truncated',
+        ],
+        forbiddenTokens: ['ダミー外文字患者E', '97005', 'ERROR truncated'],
+        expectedBlockLabel: '2番目',
+      },
+    ];
+
+    invalidCases.forEach((tc) => {
+      bulkSheet.getRange(6, 1, 5, 1).clearContent();
+      tc.cells.forEach((val, idx) => bulkSheet.getRange(6 + idx, 1).setValue(val));
+      state.logs.length = 0;
+      state.activeSpreadsheet.toasts.length = 0;
+
+      let errMsg = '';
+      try {
+        sandbox.loadBulkJsonFromSheet(state.activeSpreadsheet);
+        assert.fail(`${tc.label}: 例外停止するべき`);
+      } catch (e) {
+        errMsg = String(e.message || '');
+      }
+
+      assert(errMsg.includes(tc.expectedBlockLabel), `${tc.label}: ブロック番号(${tc.expectedBlockLabel})が通知されること: ${errMsg}`);
+      const toastMsg = (state.activeSpreadsheet.toasts[state.activeSpreadsheet.toasts.length - 1] || {}).msg || '';
+      const combined = `${errMsg}\n${toastMsg}\n${state.logs.join('\n')}`;
+      tc.forbiddenTokens.forEach((tok) => {
+        assert(!combined.includes(tok), `${tc.label}: エラー/トースト/ログにJSON中身や患者情報(${tok})が含まれないこと`);
+      });
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), '', `${tc.label}: 入力シートへ何も展開されないこと`);
+      assert.strictEqual(bulkSheet.getRange(6, 1).getValue(), tc.cells[0], `${tc.label}: 失敗時は📥 大量JSON貼付の貼付内容が保持されること`);
+    });
+
+    // 正常ケース回帰: 複数コードフェンス・[ID要確認]・\"エスケープ・単一オブジェクト・全ラッパー形式が引き続き読めること
+    const validMixedText = [
+      '```json',
+      '[{"受診日":"2026-10-01","患者氏名":"ダミー回帰1","備考":"[ID要確認] \\"引用\\" メモ"}]',
+      '```',
+      '```',
+      '{"records":[{"受診日":"2026-10-02","患者氏名":"ダミー回帰2"}]}',
+      '```',
+      '{"patients":[{"受診日":"2026-10-03","患者氏名":"ダミー回帰3"}]}',
+      '{"data":[{"受診日":"2026-10-04","患者氏名":"ダミー回帰4"}]}',
+      '{"items":[{"受診日":"2026-10-05","患者氏名":"ダミー回帰5"}]}',
+      '{"referrals":[{"受診日":"2026-10-06","患者氏名":"ダミー回帰6"}]}',
+      '{"受診日":"2026-10-07","患者氏名":"ダミー回帰7"}',
+    ].join('\n');
+    const validParsed = sandbox.parseGeminiJsonInput(validMixedText);
+    assert.strictEqual(validParsed.length, 7, '複数フェンス・全ラッパー形式・単一オブジェクトの計7件が正常解析されること');
+    assert(validParsed[0].備考.includes('[ID要確認]') && validParsed[0].備考.includes('"引用"'));
+
+    recordPass(
+      'PR#16⑦ 修正1（JSONブロック外側の不正テキスト厳格拒否・貼付内容保持・PHI非露出・正常形式回帰）',
+      '2ブロック間の読めない文字列・括弧なし残骸・末尾ERROR truncatedで未展開停止＋ブロック番号通知＋貼付保持＋PHI/本文非露出となり、複数フェンス/[ID要確認]/\\"エスケープ/単一・各種ラッパー形式が引き続き読めること'
+    );
+  }
+
+  // ⑧ 修正2: kintone POST/PUT 成功後の台帳追記・入力列反映失敗時の未確認表示＆再実行非再送＆PHI非露出
+  {
+    // (A) POST成功 → appendRecordsToLedger 途中失敗（1行追記後に例外）→ ⚠ 送信結果未確認・再実行で再POSTゼロ・PHI/本文非露出
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const inputSheetA = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const masterSheetA = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheetA.getRange(2, 1, 1, 7).setValues([
+      ['FAC-F01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+    ]);
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        { 受診日: '2026-10-10', 患者ID: '98001', 患者氏名: 'ダミー反映失敗患者1', 連携フェーズ: '前方（紹介・受入）', 受入形態: '外来', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '98002', 患者氏名: 'ダミー反映失敗患者2', 連携フェーズ: '前方（紹介・受入）', 受入形態: '外来', 連携先施設名: '○○中央病院' },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    let postCountA = 0;
+    const origAppendA = sandbox.appendRecordsToLedger;
+    state.httpRequests.length = 0;
+    state.logs.length = 0;
+    state.kintoneCustomHandler = (url, options, parsedPayload) => {
+      if (String(options.method || '').toLowerCase() === 'post') {
+        postCountA++;
+        const cnt = (parsedPayload.records || []).length;
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ids: Array.from({ length: cnt }, (_, i) => String(71001 + i)), revisions: Array.from({ length: cnt }, () => '1') }),
+        };
+      }
+      return { getResponseCode: () => 200, getContentText: () => '{}' };
+    };
+    sandbox.appendRecordsToLedger = (rows, ssArg) => {
+      // 1件目だけ台帳へ途中追記してから2件目で失敗する状況を再現（例外にダミーPHIを含めて非露出も検証）
+      origAppendA(rows.slice(0, 1), ssArg);
+      throw new Error('Ledger write failed for ダミー反映失敗患者2 / SECRET_BODY_XYZ');
+    };
+    try {
+      let caughtA = null;
+      try {
+        sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+        assert.fail('台帳追記失敗時は例外送出されるべき');
+      } catch (e) {
+        caughtA = e;
+      }
+      assert.strictEqual(postCountA, 1, 'POSTは1回だけ送信されること');
+      assert.strictEqual(caughtA.isUncertainResult, true);
+      assert.strictEqual(caughtA.isPostSendReflectionError, true);
+      assert.strictEqual(inputSheetA.getRange(4, 3).getValue(), '⚠ 送信結果未確認（kintone/台帳要確認）', 'C列が送信結果未確認になること');
+      assert.strictEqual(inputSheetA.getRange(4, 4).getValue(), '⚠ 送信結果未確認（kintone/台帳要確認）', 'D列も送信結果未確認になること');
+      const noteA = inputSheetA.getRange(4, 3).getNote();
+      assert(noteA.includes('台帳または入力列への反映が完了しませんでした') && noteA.includes('kintone') && noteA.includes('年度別連携台帳'), 'メモに送信後反映失敗とkintone/台帳確認案内があること');
+      assert(!noteA.includes('ダミー反映失敗患者'), 'メモにPHIが含まれないこと');
+
+      // Slack・ログ・例外メッセージにPHI・レスポンス本文・スタックが含まれないこと
+      const slackReqsA = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert(slackReqsA.length >= 1, 'Slackエラー通知されること');
+      const combinedOutA = `${caughtA.message}\n${state.logs.join('\n')}\n${JSON.stringify(slackReqsA[slackReqsA.length - 1])}`;
+      assert(!combinedOutA.includes('ダミー反映失敗患者1') && !combinedOutA.includes('ダミー反映失敗患者2'), '例外/ログ/Slackに患者情報が含まれないこと');
+      assert(!combinedOutA.includes('SECRET_BODY_XYZ') && !combinedOutA.includes('at Object.'), '例外/ログ/Slackに内部エラー本文やスタックトレースが含まれないこと');
+
+      // 台帳追記を正常に戻して再実行しても、2列とも自動で再POSTされないこと
+      sandbox.appendRecordsToLedger = origAppendA;
+      const rerunA = sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+      assert.strictEqual(postCountA, 1, '再実行しても同じ内容が再びPOSTされないこと');
+      assert.strictEqual(rerunA.kintonePosted, 0);
+    } finally {
+      sandbox.appendRecordsToLedger = origAppendA;
+      state.kintoneCustomHandler = null;
+    }
+
+    // (B) POST成功 → 台帳追記成功 → 入力列への反映済記録が失敗した場合も再実行で再びPOSTされないこと
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const inputSheetB = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const masterSheetB = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheetB.getRange(2, 1, 1, 7).setValues([
+      ['FAC-F01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+    ]);
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        { 受診日: '2026-10-11', 患者ID: '98003', 患者氏名: 'ダミー入力記録失敗患者', 連携フェーズ: '前方（紹介・受入）', 受入形態: '外来', 連携先施設名: '○○中央病院' },
+      ]),
+      state.activeSpreadsheet
+    );
+    let postCountB = 0;
+    let failSyncedWriteB = true;
+    const origGetRangeB = inputSheetB.getRange.bind(inputSheetB);
+    inputSheetB.getRange = (...args) => {
+      const rng = origGetRangeB(...args);
+      const origSetValue = rng.setValue.bind(rng);
+      rng.setValue = (v) => {
+        if (failSyncedWriteB && v === '✅ kintone反映済') {
+          failSyncedWriteB = false;
+          throw new Error('Input sheet setValue failed');
+        }
+        return origSetValue(v);
+      };
+      return rng;
+    };
+    state.kintoneCustomHandler = (url, options) => {
+      if (String(options.method || '').toLowerCase() === 'post') {
+        postCountB++;
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ids: ['72001'], revisions: ['1'] }) };
+      }
+      return { getResponseCode: () => 200, getContentText: () => '{}' };
+    };
+    try {
+      let threwB = false;
+      try {
+        sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+      } catch (e) {
+        threwB = Boolean(e && e.isPostSendReflectionError);
+      }
+      assert.strictEqual(threwB, true, '入力列記録失敗時に送信後反映エラーで停止すること');
+      assert.strictEqual(postCountB, 1);
+      assert.strictEqual(inputSheetB.getRange(4, 3).getValue(), '⚠ 送信結果未確認（kintone/台帳要確認）');
+      const rerunB = sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+      assert.strictEqual(postCountB, 1, '入力列記録失敗後の再実行でも再びPOSTされないこと');
+      assert.strictEqual(rerunB.kintonePosted, 0);
+    } finally {
+      state.kintoneCustomHandler = null;
+    }
+
+    // (C) PUT成功 → updateLedgerReplyRecords 失敗 / 入力列反映失敗の双方で再実行時に自動再PUTされないこと
+    const runPutFailureScenario = (failMode) => {
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const inputSheetC = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+      const masterSheetC = state.activeSpreadsheet.getSheetByName('施設マスター');
+      const ledgerSheetC = state.activeSpreadsheet.getSheetByName(sandbox.getLedgerSheetName());
+      masterSheetC.getRange(2, 1, 1, 7).setValues([
+        ['FAC-F01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+      ]);
+      ledgerSheetC.getRange(2, 1, 1, 19).setValues([
+        ['73001', '2026-10-01 09:00:00', '2026-10-01', '98004', 'ダミーPUT失敗患者', '前方（紹介・受入）', '外来', 'FAC-F01', '○○中央病院', '内科', 'ダミー医師P', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+      ]);
+      sandbox.expandJsonAndMatchLedger(
+        JSON.stringify([
+          { 受診日: '2026-10-15', 患者ID: '98004', 患者氏名: 'ダミーPUT失敗患者', 連携フェーズ: '返書（経過・結果報告）', 連携先施設名: '○○中央病院', 連携先医師名: 'ダミー医師P' },
+        ]),
+        state.activeSpreadsheet
+      );
+
+      let putCountC = 0;
+      const origUpdateC = sandbox.updateLedgerReplyRecords;
+      let failOnceInputC = failMode === 'input';
+      if (failMode === 'ledger') {
+        sandbox.updateLedgerReplyRecords = () => {
+          throw new Error('Ledger PUT reflection failed for ダミーPUT失敗患者');
+        };
+      } else {
+        const origGetRangeC = inputSheetC.getRange.bind(inputSheetC);
+        inputSheetC.getRange = (...args) => {
+          const rng = origGetRangeC(...args);
+          const origSetValue = rng.setValue.bind(rng);
+          rng.setValue = (v) => {
+            if (failOnceInputC && v === '✅ kintone反映済') {
+              failOnceInputC = false;
+              throw new Error('Input sheet PUT status failed');
+            }
+            return origSetValue(v);
+          };
+          return rng;
+        };
+      }
+
+      state.kintoneCustomHandler = (url, options, parsedPayload) => {
+        if (String(options.method || '').toLowerCase() === 'put') {
+          putCountC++;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ records: (parsedPayload.records || []).map((r) => ({ id: String(r.id) })) }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      };
+      try {
+        let threwC = false;
+        try {
+          sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+        } catch (e) {
+          threwC = Boolean(e && e.isUncertainResult && e.isPostSendReflectionError);
+        }
+        assert.strictEqual(threwC, true, `PUT後${failMode}反映失敗で停止すること`);
+        assert.strictEqual(putCountC, 1);
+        assert.strictEqual(inputSheetC.getRange(4, 3).getValue(), '⚠ 送信結果未確認（kintone/台帳要確認）', `PUT後${failMode}反映失敗で送信結果未確認になること`);
+        assert(inputSheetC.getRange(4, 3).getNote().includes('台帳または入力列への反映が完了しませんでした'));
+
+        sandbox.updateLedgerReplyRecords = origUpdateC;
+        const rerunC = sandbox.executeBatchProcess({ ss: state.activeSpreadsheet });
+        assert.strictEqual(putCountC, 1, `PUT後${failMode}反映失敗の再実行で自動再PUTされないこと`);
+        assert.strictEqual(rerunC.kintonePutUpdated, 0);
+      } finally {
+        sandbox.updateLedgerReplyRecords = origUpdateC;
+        state.kintoneCustomHandler = null;
+      }
+    };
+    runPutFailureScenario('ledger');
+    runPutFailureScenario('input');
+
+    recordPass(
+      'PR#16⑧ 修正2（POST/PUT成功後の台帳・入力列反映失敗時の未確認表示＆非再送＆PHI非露出）',
+      'kintoneへのPOST/PUT成功後に台帳追記(途中失敗含む)・台帳更新・入力列記録が失敗した場合、対象列が「⚠ 送信結果未確認（kintone/台帳要確認）」となり再実行でも再POST/再PUTされず、メモ・例外・ログ・SlackにPHI/本文/スタックが出力されないこと'
+    );
+  }
+
+  // ⑨ 修正3: 月次一括除外で8行目の現在連携フェーズを検証（前方/後方/返書/未確定へ修正済なら再照合前でも保護、対象外3分類のみ除外）
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['FAC-G01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+    ]);
+
+    sandbox.expandJsonAndMatchLedger(
+      JSON.stringify([
+        { 受診日: '2026-10-10', 患者ID: '99001', 患者氏名: 'ダミー前方修正患者', 連携フェーズ: '報告書・お手紙', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '99002', 患者氏名: 'ダミー後方修正患者', 連携フェーズ: '教示依頼（照会）', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '99003', 患者氏名: 'ダミー返書修正患者', 連携フェーズ: 'その他（介護連携・対診）', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '99004', 患者氏名: 'ダミー未確定修正患者', 連携フェーズ: '報告書・お手紙', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '99005', 患者氏名: 'ダミー対象外維持1', 連携フェーズ: '報告書・お手紙', 連携先施設名: '○○中央病院' },
+        { 受診日: '2026-10-10', 患者ID: '99006', 患者氏名: 'ダミー対象外維持2', 連携フェーズ: '教示依頼（照会）', 連携先施設名: '○○中央病院' },
+      ]),
+      state.activeSpreadsheet
+    );
+
+    // 4行目が対象外(確認済/完了)のまま、再照合前に8行目だけ前方・後方・返書・未確定へ修正する
+    inputSheet.getRange(8, 3).setValue('前方（紹介・受入）');
+    inputSheet.getRange(4, 4).setValue('✅ 登録対象外（完了）');
+    inputSheet.getRange(8, 4).setValue('後方（逆紹介・送出）');
+    inputSheet.getRange(8, 5).setValue('返書（経過・結果報告）');
+    inputSheet.getRange(8, 6).setValue('');
+    // H列(col 8)は「✅ 登録対象外（完了）」のまま8行目も対象外3分類を維持
+    inputSheet.getRange(4, 8).setValue('✅ 登録対象外（完了）');
+
+    state.uiAlerts = [];
+    state.uiAlertResponse = 'YES';
+    const exclPhaseRes = sandbox.excludeMonthlyNonMissingColumns(state.activeSpreadsheet);
+    assert.strictEqual(exclPhaseRes.excluded, true);
+    assert.strictEqual(exclPhaseRes.excludedCount, 2, '現在も登録対象外3分類の2列(G, H)のみ除外されること');
+    assert.strictEqual(exclPhaseRes.counts.excludedPhase, 2);
+    assert.strictEqual(exclPhaseRes.remainingCount, 4, '前方/後方/返書/未確定へ修正済の4列がすべて残ること');
+    const lastAlertText = String((state.uiAlerts[state.uiAlerts.length - 1] || {}).prompt || '');
+    assert(
+      lastAlertText.includes('除外対象合計: 2列') &&
+        lastAlertText.includes('シートに残す列（漏れ・要確認等）: 4列') &&
+        lastAlertText.includes('連携対象外（確認済・完了）: 2件'),
+      `確認ダイアログ件数が実際の除外件数(2列)・残存件数(4列)と一致すること: ${lastAlertText}`
+    );
+    assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー前方修正患者');
+    assert.strictEqual(inputSheet.getRange(7, 4).getValue(), 'ダミー後方修正患者');
+    assert.strictEqual(inputSheet.getRange(7, 5).getValue(), 'ダミー返書修正患者');
+    assert.strictEqual(inputSheet.getRange(7, 6).getValue(), 'ダミー未確定修正患者');
+    assert.strictEqual(inputSheet.getRange(7, 7).getValue(), '', '対象外維持の2列は除外されて空になっていること');
+
+    recordPass(
+      'PR#16⑨ 修正3（月次一括除外における8行目現在フェーズ検証・前方/後方/返書/未確定修正列保護・対象外3分類除外）',
+      '4行目が⏭/✅登録対象外でも8行目が前方・後方・返書・未確定へ修正されていれば再照合前の一括除外で保護され、現在も対象外3分類の列のみ確認画面件数一致で除外されること'
+    );
+  }
+
+  // ⑩ 修正4: 270秒中断後の再開完走時に「✅ 登録対象外（完了）」列も自動クリア（再中断時は非クリア・要確認列保護・2ゾーン維持）
+  {
+    state.activeSpreadsheet = new MockSpreadsheet();
+    sandbox.setupAllSheets();
+    const inputSheet = state.activeSpreadsheet.getSheetByName('紹介・逆紹介入力');
+    const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+    masterSheet.getRange(2, 1, 1, 7).setValues([
+      ['FAC-H01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+    ]);
+
+    // 15件の前方（chunkSize=10で2チャンク）+ 1件の報告書・お手紙（登録対象外）+ 1件の連携フェーズ空（要確認）
+    const mixRecords = Array.from({ length: 15 }, (_, i) => ({
+      受診日: '2026-10-12',
+      患者ID: `995${String(i).padStart(2, '0')}`,
+      患者氏名: `ダミー再開クリア患者_${i}`,
+      連携フェーズ: '前方（紹介・受入）',
+      受入形態: '外来',
+      連携先施設名: '○○中央病院',
+    }));
+    mixRecords.push({
+      受診日: '2026-10-12',
+      患者ID: '99590',
+      患者氏名: 'ダミー再開対象外患者',
+      連携フェーズ: '報告書・お手紙',
+      連携先施設名: '○○中央病院',
+    });
+    mixRecords.push({
+      受診日: '2026-10-12',
+      患者ID: '99591',
+      患者氏名: 'ダミー再開要確認患者',
+      連携フェーズ: '',
+      連携先施設名: '○○中央病院',
+    });
+
+    sandbox.expandJsonAndMatchLedger(JSON.stringify(mixRecords), state.activeSpreadsheet);
+
+    let fakeNowMs = 5000000;
+    let nextId = 80001;
+    state.kintoneCustomHandler = (url, options, parsedPayload) => {
+      const cnt = (parsedPayload.records || []).length;
+      fakeNowMs += 280 * 1000; // 1チャンク(10件)送信後に270秒超過させて中断
+      return {
+        getResponseCode: () => 200,
+        getContentText: () =>
+          JSON.stringify({ ids: Array.from({ length: cnt }, () => String(nextId++)), revisions: Array.from({ length: cnt }, () => '1') }),
+      };
+    };
+    try {
+      // 1回目: 10件POST＋対象外列が「✅ 登録対象外（完了）」になったところで270秒中断 → 自動クリアされないこと
+      const r1 = sandbox.executeBatchProcess({
+        ss: state.activeSpreadsheet,
+        chunkSize: 10,
+        nowFn: () => fakeNowMs,
+        timeBudgetMs: 270 * 1000,
+      });
+      assert.strictEqual(r1.interrupted, true);
+      assert.strictEqual(r1.autoClearedCount, 0);
+      assert.strictEqual(inputSheet.getRange(4, 18).getValue(), '✅ 登録対象外（完了）', '1回目中断時点では対象外完了列が残っていること');
+      assert.strictEqual(inputSheet.getRange(4, 19).getValue(), '⚠ 連携フェーズ未確定のため保留');
+
+      // 2回目（再開途中で再び270秒超過を模擬: chunkSize=3で3件POST後に280秒経過→残り2件前で再中断）: 再中断時も「✅ 登録対象外（完了）」がクリアされないこと
+      fakeNowMs = 5500000;
+      const r2 = sandbox.executeBatchProcess({
+        ss: state.activeSpreadsheet,
+        chunkSize: 3,
+        nowFn: () => fakeNowMs,
+        timeBudgetMs: 270 * 1000,
+      });
+      assert.strictEqual(r2.interrupted, true);
+      assert.strictEqual(r2.kintonePosted, 3);
+      assert.strictEqual(r2.autoClearedCount, 0);
+      assert.strictEqual(inputSheet.getRange(4, 18).getValue(), '✅ 登録対象外（完了）', '再中断時も自動クリアされないこと');
+
+      // 3回目（再開して最後まで完走）: 前方15件＋「✅ 登録対象外（完了）」1件の計16列が自動クリアされ、要確認列のみC列へ残ること
+      fakeNowMs = 6000000;
+      const r3 = sandbox.executeBatchProcess({
+        ss: state.activeSpreadsheet,
+        chunkSize: 10,
+        nowFn: () => fakeNowMs,
+        timeBudgetMs: 270 * 1000,
+      });
+      assert.strictEqual(r3.interrupted, false);
+      assert.strictEqual(r3.kintonePosted, 2, '残り2件のみPOSTされること');
+      assert.strictEqual(r3.autoClearedCount, 16, '前回完了分を含む前方15列＋登録対象外(完了)1列の計16列が自動クリアされること');
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー再開要確認患者', '要確認列がC列へ左詰めされて残ること');
+      assert.strictEqual(inputSheet.getRange(4, 3).getValue(), '⚠ 連携フェーズ未確定のため保留');
+      assert.strictEqual(inputSheet.getRange(7, 4).getValue(), '', '登録対象外(完了)列が残っていないこと');
+      // PR#15 2ゾーンクリア維持確認: D列(標準範囲C〜L)は実チェックボックスfalse、M列以降(col 13)は完全白紙でFALSE文字残骸ゼロ
+      assert.strictEqual(inputSheet.getRange(15, 4).hasCheckbox(), true, '標準範囲D列に実チェックボックスが維持されること');
+      assert.strictEqual(inputSheet.getRange(15, 4).getValue(), false);
+      assert.strictEqual(inputSheet.getRange(15, 13).getValue(), '', '拡張列M列は完全白紙でFALSE残骸がないこと');
+      assert.strictEqual(inputSheet.getRange(15, 13).hasCheckbox(), false);
+    } finally {
+      state.kintoneCustomHandler = null;
+    }
+
+    recordPass(
+      'PR#16⑩ 修正4（270秒中断後の再開完走時に✅ 登録対象外（完了）も自動クリア・再中断非クリア・要確認保護・2ゾーン維持）',
+      '270秒中断後の再開が最後まで完了すると前回処理済の✅ kintone反映済と✅ 登録対象外（完了）がともに自動クリアされ、再中断時は非クリア、要確認列は保護され2ゾーンクリア仕様が維持されること'
     );
   }
 }

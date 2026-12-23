@@ -6383,15 +6383,23 @@ function extractJsonBlocksFromText(rawText) {
     const ch = text[i];
 
     if (bracketStack.length === 0) {
-      // ブロック外: 空白とMarkdownコードフェンス ``` / ```json を読み飛ばす
+      // ブロック外: 空白とMarkdownコードフェンス（``` / ```json）のみ許可
       if (/\s/.test(ch)) {
         continue;
       }
       if (text.startsWith('```', i)) {
         i += 2;
-        // 直後に "json"（大文字小文字不問）が続く場合のみフェンス言語タグとして読み飛ばす
+        // 直後に "json"（大文字小文字不問）が続き、その次が終端・空白・括弧開始のときのみ言語タグとして読み飛ばす
         if (text.slice(i + 1, i + 5).toLowerCase() === 'json') {
-          i += 4;
+          const afterTag = text[i + 5];
+          if (
+            afterTag === undefined ||
+            /\s/.test(afterTag) ||
+            afterTag === '[' ||
+            afterTag === '{'
+          ) {
+            i += 4;
+          }
         }
         continue;
       }
@@ -6405,7 +6413,9 @@ function extractJsonBlocksFromText(rawText) {
           `${blocks.length + 1}番目のJSONブロックを読み取れませんでした（余分な閉じ括弧があります）。入力シートには展開していません。`
         );
       }
-      continue;
+      throw new Error(
+        `${blocks.length + 1}番目のJSONブロックを読み取れませんでした（JSONブロックの外側に読み取れない内容があります）。入力シートには展開していません。`
+      );
     }
 
     // ブロック内: 文字列リテラル内側・エスケープ・括弧対応を文字単位で追跡
@@ -8737,46 +8747,57 @@ function executeBatchProcess(options) {
         chunkSize: opts.chunkSize,
         shouldStartNextChunk: () => !isTimeExceeded(),
         onChunkSuccess: (chunk, chunkIds) => {
-          const chunkLedgerRows = chunk.map((item, idx) => ({
-            ...item,
-            kintoneRecordId: chunkIds[idx] || '',
-          }));
-          appendRecordsToLedger(chunkLedgerRows, ss);
+          try {
+            const chunkLedgerRows = chunk.map((item, idx) => ({
+              ...item,
+              kintoneRecordId: chunkIds[idx] || '',
+            }));
+            appendRecordsToLedger(chunkLedgerRows, ss);
 
-          chunk.forEach((item, idx) => {
-            const colData = item._colData;
-            const colNum = colData.colNumber;
-            const recId = chunkIds[idx] || '';
+            chunk.forEach((item, idx) => {
+              const colData = item._colData;
+              const colNum = colData.colNumber;
+              const recId = chunkIds[idx] || '';
 
-            const visitNote = `kintone登録済: レコードID #${recId} (${nowStr})`;
-            inputSheet.getRange(rows.VISIT_DATE, colNum).setNote(visitNote);
-            colData.row5Note = visitNote;
-            colData._alreadyPosted = true;
+              const visitNote = `kintone登録済: レコードID #${recId} (${nowStr})`;
+              inputSheet.getRange(rows.VISIT_DATE, colNum).setNote(visitNote);
+              colData.row5Note = visitNote;
+              colData._alreadyPosted = true;
 
-            if (colData._hasPendingReplyPut) {
-              // 消込先がある後方（逆紹介）列は、返書消込PUT完了まで完了扱い・自動クリア対象にしない
-              const awaitStatus = S.POSTED_AWAITING_REPLY_PUT;
-              inputSheet
-                .getRange(statusRow, colNum)
-                .setValue(awaitStatus)
-                .setBackground(getInputStatusCellBackground(awaitStatus))
-                .clearNote();
-              colData.syncStatus = awaitStatus;
-            } else {
-              inputSheet
-                .getRange(statusRow, colNum)
-                .setValue(S.SYNCED)
-                .setBackground('#d9ead3')
-                .clearNote();
-              colData.syncStatus = S.SYNCED;
-              if (item._matchType !== 'partial') {
-                syncedColNumbersSet.add(colNum);
+              if (colData._hasPendingReplyPut) {
+                // 消込先がある後方（逆紹介）列は、返書消込PUT完了まで完了扱い・自動クリア対象にしない
+                const awaitStatus = S.POSTED_AWAITING_REPLY_PUT;
+                inputSheet
+                  .getRange(statusRow, colNum)
+                  .setValue(awaitStatus)
+                  .setBackground(getInputStatusCellBackground(awaitStatus))
+                  .clearNote();
+                colData.syncStatus = awaitStatus;
+              } else {
+                inputSheet
+                  .getRange(statusRow, colNum)
+                  .setValue(S.SYNCED)
+                  .setBackground('#d9ead3')
+                  .clearNote();
+                colData.syncStatus = S.SYNCED;
+                if (item._matchType !== 'partial') {
+                  syncedColNumbersSet.add(colNum);
+                }
               }
-            }
-          });
+            });
 
-          kintonePosted += chunk.length;
-          flushSafe();
+            kintonePosted += chunk.length;
+            flushSafe();
+          } catch (_) {
+            const postReflectErr = new Error(
+              `kintoneへの新規登録(POST)後に台帳または入力列への反映が完了しませんでした（対象: ${chunk.length}件）。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`
+            );
+            postReflectErr.isUncertainResult = true;
+            postReflectErr.isPostSendReflectionError = true;
+            postReflectErr.kintoneOperation = 'post';
+            postReflectErr.failedChunk = chunk;
+            throw postReflectErr;
+          }
         },
       });
 
@@ -8831,6 +8852,26 @@ function executeBatchProcess(options) {
       const parsedTarget = parseTargetRecordInfo(colData.targetRecordInfo);
       if (!parsedTarget || !parsedTarget.kintoneRecordId) return;
 
+      // 前回のPUT後に台帳更新まで完了し入力列記録のみ失敗していた場合は自動再PUTを抑止する
+      if (typeof ledgerCache.findByKintoneRecordId === 'function') {
+        const existingTargetRec = ledgerCache.findByKintoneRecordId(
+          parsedTarget.kintoneRecordId,
+          colData.visitDate
+        );
+        if (
+          existingTargetRec &&
+          existingTargetRec.replyStatus === SANTE_CONFIG.REPLY_STATUS.COMPLETED &&
+          existingTargetRec.replyDate === colData.visitDate
+        ) {
+          const alreadyNote =
+            'kintoneへの送信後に台帳更新まで完了し入力列への反映が未完了の可能性があります。二重更新防止のため自動再送していません。再実行の前に kintone（App 195）と年度別連携台帳を確認してください。';
+          setStatusCell(colData.colNumber, S.TRANSMISSION_UNCERTAIN, alreadyNote);
+          colData.syncStatus = S.TRANSMISSION_UNCERTAIN;
+          colData._isUncertainBlocked = true;
+          return;
+        }
+      }
+
       putCandidateItems.push({
         colData: colData,
         kintoneRecordId: parsedTarget.kintoneRecordId,
@@ -8851,33 +8892,44 @@ function executeBatchProcess(options) {
           chunkSize: opts.chunkSize,
           shouldStartNextChunk: () => !isTimeExceeded(),
           onChunkSuccess: (chunk) => {
-            ledgerUpdated += updateLedgerReplyRecords(chunk, ss);
+            try {
+              ledgerUpdated += updateLedgerReplyRecords(chunk, ss);
 
-            chunk.forEach((item) => {
-              const colNum = item.colData.colNumber;
-              const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colNum);
-              const prevNote = targetCell.getNote();
-              targetCell
-                .setNote(
-                  `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`
-                )
-                .setBackground(null);
+              chunk.forEach((item) => {
+                const colNum = item.colData.colNumber;
+                const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colNum);
+                const prevNote = targetCell.getNote();
+                targetCell
+                  .setNote(
+                    `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`
+                  )
+                  .setBackground(null);
 
-              inputSheet
-                .getRange(statusRow, colNum)
-                .setValue(S.SYNCED)
-                .setBackground('#d9ead3')
-                .clearNote();
-              item.colData.syncStatus = S.SYNCED;
+                inputSheet
+                  .getRange(statusRow, colNum)
+                  .setValue(S.SYNCED)
+                  .setBackground('#d9ead3')
+                  .clearNote();
+                item.colData.syncStatus = S.SYNCED;
 
-              const resolvedFacility = ledgerCache.resolveFacilityCached(item.colData.facilityName);
-              if (resolvedFacility.matchType !== 'partial') {
-                syncedColNumbersSet.add(colNum);
-              }
-            });
+                const resolvedFacility = ledgerCache.resolveFacilityCached(item.colData.facilityName);
+                if (resolvedFacility.matchType !== 'partial') {
+                  syncedColNumbersSet.add(colNum);
+                }
+              });
 
-            kintonePutUpdated += chunk.length;
-            flushSafe();
+              kintonePutUpdated += chunk.length;
+              flushSafe();
+            } catch (_) {
+              const putReflectErr = new Error(
+                `kintoneへの返書消込(PUT)後に台帳または入力列への反映が完了しませんでした（対象: ${chunk.length}件）。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`
+              );
+              putReflectErr.isUncertainResult = true;
+              putReflectErr.isPostSendReflectionError = true;
+              putReflectErr.kintoneOperation = 'put';
+              putReflectErr.failedChunk = chunk;
+              throw putReflectErr;
+            }
           },
         }
       );
@@ -8921,13 +8973,19 @@ function executeBatchProcess(options) {
       };
     }
 
-    // 再開実行で前回までに反映完了していた列（部分一致・競合以外）も一括クリア対象へ含める
+    // 再開実行で前回までに反映完了していた列（✅ kintone反映済〔部分一致以外〕および ✅ 登録対象外（完了））も一括クリア対象へ含める
     columns.forEach((colData) => {
-      if (colData._alreadySynced && colData.syncStatus === S.SYNCED) {
+      if (!colData._alreadySynced) return;
+      if (colData.syncStatus === S.SYNCED) {
         const resolved = ledgerCache.resolveFacilityCached(colData.facilityName);
         if (resolved.matchType !== 'partial') {
           syncedColNumbersSet.add(colData.colNumber);
         }
+      } else if (
+        colData.syncStatus === S.EXCLUDED_DONE &&
+        isExcludedNoRegisterPhase(colData.phase)
+      ) {
+        syncedColNumbersSet.add(colData.colNumber);
       }
     });
 
@@ -8971,26 +9029,44 @@ function executeBatchProcess(options) {
       remainingCount: 0,
     };
   } catch (err) {
-    // 送信結果が未確認のまま失敗したチャンク（通信エラー・5xx等）は自動再送せず、入力列へ要確認表示を残す
+    // 送信結果が未確認のまま失敗したチャンク（通信エラー・5xx等）および
+    // kintone送信成功後に台帳または入力列への反映が失敗したチャンクは自動再送せず、入力列へ要確認表示を残す
     if (err && err.isUncertainResult && Array.isArray(err.failedChunk)) {
-      const uncertainNote =
-        '通信エラー等によりkintoneへの送信結果が未確認です。二重登録防止のため自動再送していません。再実行の前に kintone（App 195）と年度別連携台帳で登録／更新有無を確認してください。';
+      const isPostSendReflection = Boolean(err.isPostSendReflectionError);
+      const uncertainNote = isPostSendReflection
+        ? 'kintoneへの送信後に台帳または入力列への反映が完了しませんでした。二重登録・重複更新防止のため自動再送していません。再実行の前に kintone（App 195）と年度別連携台帳を確認してください。'
+        : '通信エラー等によりkintoneへの送信結果が未確認です。二重登録防止のため自動再送していません。再実行の前に kintone（App 195）と年度別連携台帳で登録／更新有無を確認してください。';
       err.failedChunk.forEach((item) => {
         const colData = item && (item._colData || item.colData);
         if (!colData || !colData.colNumber) return;
-        inputSheet
-          .getRange(statusRow, colData.colNumber)
-          .setValue(S.TRANSMISSION_UNCERTAIN)
-          .setBackground(getInputStatusCellBackground(S.TRANSMISSION_UNCERTAIN))
-          .setNote(uncertainNote);
+        try {
+          const stCell = inputSheet.getRange(statusRow, colData.colNumber);
+          try {
+            stCell.setValue(S.TRANSMISSION_UNCERTAIN);
+          } catch (_) {}
+          try {
+            stCell.setBackground(getInputStatusCellBackground(S.TRANSMISSION_UNCERTAIN));
+          } catch (_) {}
+          try {
+            stCell.setNote(uncertainNote);
+          } catch (_) {}
+        } catch (_) {}
         colData.syncStatus = S.TRANSMISSION_UNCERTAIN;
       });
-      flushSafe();
+      try {
+        flushSafe();
+      } catch (_) {}
 
-      const uncertainMsg = `kintone送信結果が未確認のチャンク（${err.failedChunk.length}件）が発生したため停止しました。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`;
-      Logger.log(`[送信結果未確認停止] operation=${err.kintoneOperation || 'unknown'} chunkSize=${err.failedChunk.length}`);
+      const uncertainMsg = isPostSendReflection
+        ? `kintoneへの送信後に台帳または入力列への反映が完了しなかったチャンク（${err.failedChunk.length}件）が発生したため停止しました。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`
+        : `kintone送信結果が未確認のチャンク（${err.failedChunk.length}件）が発生したため停止しました。自動再送していません。再実行の前に kintone と年度別連携台帳を確認してください。`;
+      Logger.log(
+        `[送信結果未確認停止] operation=${err.kintoneOperation || 'unknown'} reason=${isPostSendReflection ? 'post_send_reflection_error' : 'transmission_uncertain'} chunkSize=${err.failedChunk.length}`
+      );
       notifySlackError(
-        '一括処理 (executeBatchProcess) 送信結果未確認による停止',
+        isPostSendReflection
+          ? '一括処理 (executeBatchProcess) 送信後の台帳/入力列反映失敗による停止'
+          : '一括処理 (executeBatchProcess) 送信結果未確認による停止',
         uncertainMsg,
         {
           totalColumns: String(columns.length),
@@ -9376,10 +9452,14 @@ function excludeMonthlyNonMissingColumns(ssArg) {
       colData.phase === SANTE_CONFIG.PHASES.FORWARD ||
       colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
 
-    // 登録対象外フェーズ（確認済・完了）は登録漏れ対象にならないため除外可能
+    // 登録対象外フェーズ（確認済・完了）は、現在の8行目の連携フェーズも登録対象外3分類である場合のみ除外可能
     if (st === S.EXCLUDED_PENDING || st === S.EXCLUDED_DONE) {
-      counts.excludedPhase++;
-      targetColNumbers.push(colData.colNumber);
+      if (isExcludedNoRegisterPhase(colData.phase)) {
+        counts.excludedPhase++;
+        targetColNumbers.push(colData.colNumber);
+      } else if (isNewRegisterPhase && colData.visitDate) {
+        leftNewRegisterCols.push(colData);
+      }
       return;
     }
 
