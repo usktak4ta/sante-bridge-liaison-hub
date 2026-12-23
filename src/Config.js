@@ -48,10 +48,25 @@ const SANTE_CONFIG = Object.freeze({
   // シート名定義
   SHEETS: {
     INPUT: '紹介・逆紹介入力',
+    BULK_JSON_INPUT: '📥 大量JSON貼付',
     FACILITY_MASTER: '施設マスター',
     LEDGER_SUFFIX: '年度_連携台帳', // 例: 2026年度_連携台帳
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
+  },
+
+  // 大量JSON貼付シート座標定義（HtmlServiceダイアログを使わずシート上で完結させる月次チェック用）
+  BULK_JSON_LAYOUT: {
+    APPEND_MODE_CELL: 'B3', // チェックボックス: TRUE=既存入力列の右側に追加展開 / FALSE=既存未処理列があれば上書きせず停止
+    APPEND_MODE_ROW: 3,
+    APPEND_MODE_COL: 2,
+    PASTE_START_ROW: 6, // A6セル以降に複数セル分割で貼り付け可（上から順に連結して読込）
+    PASTE_COL: 1,       // A列
+  },
+
+  // バッチ実行の安全境界設定（GAS 6分上限に対して余裕を持った270秒でチャンク境界中断）
+  BATCH_LIMITS: {
+    TIME_BUDGET_MS: 270 * 1000,
   },
 
   // タブ①: 紹介・逆紹介入力 シート座標定義（既存4〜19行目は維持し、20行目へ紹介先診療科を追加）
@@ -109,6 +124,7 @@ const SANTE_CONFIG = Object.freeze({
     PENDING: '⏳ 未連携',
     SYNCED: '✅ kintone反映済',
     DOC_READY: '📄 第一報作成済（未連携）',
+    POSTED_AWAITING_REPLY_PUT: '⏳ 返書消込待ち（POST済）',
     EXCLUDED_PENDING: '⏭ 連携対象外（確認済）',
     EXCLUDED_DONE: '✅ 登録対象外（完了）',
     PHASE_UNRESOLVED: '⚠ 連携フェーズ未確定のため保留',
@@ -116,6 +132,14 @@ const SANTE_CONFIG = Object.freeze({
     REPLY_CANDIDATE_REVIEW: '⚠ 候補あり（施設/医師名要確認）',
     REPLY_NO_FORWARD: '📌 消込先なし（単独報告／過去分）',
     DUPLICATE_PREFIX: '⛔ 重複検出',
+    SAME_DAY_OTHER_DEPT_PREFIX: '⚠ 同日別科の既存あり',
+    BATCH_DUPLICATE_PREFIX: '⛔ バッチ内重複',
+    BATCH_OTHER_DEPT_PREFIX: '⚠ バッチ内同日別科',
+    DUPLICATE_UNLOCKED: '🔓 重複確認済（登録許可）',
+    ALREADY_REPLIED_PREFIX: '✅ 既消込済',
+    ALREADY_REPLIED_REVIEW: '⚠ 既消込要確認（返書日不一致/複数候補/返書不要）',
+    TARGET_ID_CONFLICT_PREFIX: '⚠ 同一消込先ID重複',
+    TRANSMISSION_UNCERTAIN: '⚠ 送信結果未確認（kintone/台帳要確認）',
   },
 
   // タブ②: 年度別連携台帳 カラム定義（既存 A列〜R列は完全維持し、右端 S列=19列目へ「紹介先診療科」を追加）

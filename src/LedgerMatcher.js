@@ -782,12 +782,431 @@ function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
 }
 
 /**
+ * 患者IDを索引比較用に正規化する（全角→半角・空白除去・先頭ゼロ除去。空欄は ''）
+ * @param {string|number|null|undefined} rawId
+ * @return {string}
+ */
+function normalizePatientIdForIndex(rawId) {
+  const compact = normalizeCompactString(rawId);
+  if (!compact) return '';
+  const stripped = compact.replace(/^0+/, '');
+  return stripped || '0';
+}
+
+/**
+ * 自由入力の連携先診療科名を重複／同日別科比較用に表記統一する
+ * （例: 「脳外」「脳外科」→「脳神経外科」、「リハ」「リハビリ」→「リハビリテーション科」）
+ * @param {string|null|undefined} rawDept
+ * @return {string}
+ */
+function normalizeFacilityDeptForCompare(rawDept) {
+  if (rawDept === null || rawDept === undefined || rawDept === '') return '';
+  let s = String(rawDept)
+    .normalize('NFKC')
+    .replace(/[\s\u3000]+/g, '')
+    .trim();
+  if (!s) return '';
+
+  // 末尾の「外来」「病棟」「部門」を固有科名が残る場合のみ除去
+  const strippedSuffix = s.replace(/(?:外来|病棟|部門)$/, '');
+  if (strippedSuffix.length >= 2) {
+    s = strippedSuffix;
+  }
+
+  const lower = s.toLowerCase();
+
+  // 具体的な科名から順に正規化
+  if (s === '脳神経内科外科' || s === '脳神経内外科') return '脳神経内科外科';
+  if (s === '脳外' || s === '脳外科' || s === '脳神経外科' || lower === 'ns') return '脳神経外科';
+  if (s === '脳内' || s === '脳内科' || s === '神経内科' || s === '脳神経内科') return '脳神経内科';
+  if (s === '心血外' || s === '心臓血管外科') return '心臓血管外科';
+  if (s === '血外' || s === '血管外科') return '血管外科';
+  if (s === '整形' || s === '整外' || s === '整形外科') return '整形外科';
+  if (
+    s === 'リハ' ||
+    s === 'リハ科' ||
+    s === 'リハビリ' ||
+    s === 'リハビリ科' ||
+    s === 'リハビリテーション' ||
+    s === 'リハビリテーション科'
+  ) {
+    return 'リハビリテーション科';
+  }
+  if (s === '循内' || s === '循環器' || s === '循環器科' || s === '循環器内科') return '循環器内科';
+  if (s === '消内' || s === '消化器' || s === '消化器科' || s === '消化器内科') return '消化器内科';
+  if (s === '呼内' || s === '呼吸器' || s === '呼吸器科' || s === '呼吸器内科') return '呼吸器内科';
+  if (
+    s === '糖尿病内科' ||
+    s === '代謝内科' ||
+    s === '内分泌内科' ||
+    s === '内分泌代謝内科' ||
+    s === '糖尿病・内分泌内科'
+  ) {
+    return '糖尿病・内分泌内科';
+  }
+  if (s === '腎内' || s === '腎臓内科') return '腎臓内科';
+  if (s === '血内' || s === '血液内科') return '血液内科';
+  if (s === '総診' || s === '総合内科' || s === '総合診療科') return '総合診療科';
+  if (s === '消外' || s === '消化器外科') return '消化器外科';
+  if (s === '一般内科' || s === '内科') return '内科';
+  if (s === '一般外科' || s === '外科') return '外科';
+  if (s === '放射線' || s === '放射線科' || s === '画像診断科' || s === '放射線診断科') return '放射線科';
+  if (s === '泌尿器' || s === '泌尿器科') return '泌尿器科';
+  if (s === '皮膚' || s === '皮膚科') return '皮膚科';
+  if (s === '眼科') return '眼科';
+  if (s === '耳鼻' || s === '耳鼻科' || s === '耳鼻咽喉科') return '耳鼻咽喉科';
+  if (s === '産婦' || s === '産婦人科') return '産婦人科';
+  if (s === '小児' || s === '小児科') return '小児科';
+  if (s === '救急' || s === '救急科' || lower === 'er') return '救急科';
+
+  return s;
+}
+
+/**
+ * 当院担当診療科を比較用に正規化する
+ * @param {string|null|undefined} rawOurDept
+ * @return {string}
+ */
+function normalizeOurDeptForCompare(rawOurDept) {
+  const trimmed = String(rawOurDept || '').trim();
+  if (!trimmed) return '';
+  if (typeof normalizeOurDeptAndDoctor === 'function') {
+    const norm = normalizeOurDeptAndDoctor(trimmed, '');
+    if (norm && norm.dept) return norm.dept;
+  }
+  return normalizeFacilityDeptForCompare(trimmed);
+}
+
+/**
+ * 重複基本キーが一致した2レコード間で、詳細比較項目を比較し
+ * - exact_duplicate（全比較項目が一致または双方空欄 → 月次一括除外対象）
+ * - duplicate_partial_blank（異なる項目はないが、いずれかの比較項目で片方のみ空欄 → 要確認・一括除外しない）
+ * - same_day_other_dept（両方に値があり異なる項目が1つ以上 → 同日別科・一括除外しない）
+ * を判定する。
+ *
+ * 比較項目の組み合わせ:
+ * - 前方（紹介・受入）: 連携先診療科 / 連携先医師名 / 紹介先診療科 / 当院担当診療科 の4項目
+ * - 後方（逆紹介・送出）: 連携先診療科 / 連携先医師名 / 当院担当診療科 の3項目
+ *   （※紹介先診療科は前方専用で後方では仕様上つねに空欄のため、後方比較には含めない）
+ *
+ * @param {Object} recA
+ * @param {Object} recB
+ * @param {string} phase
+ * @return {{
+ *   kind: 'exact_duplicate'|'duplicate_partial_blank'|'same_day_other_dept',
+ *   differingFields: Array<string>,
+ *   oneSideBlankFields: Array<string>
+ * }}
+ */
+function compareDuplicateDetailFields(recA, recB, phase) {
+  const phaseStr = String(phase || '').trim();
+  const isForward =
+    phaseStr === SANTE_CONFIG.PHASES.FORWARD || phaseStr.startsWith('前方');
+
+  const differingFields = [];
+  const oneSideBlankFields = [];
+
+  const checkTextEqual = (label, normA, normB) => {
+    const hasA = Boolean(normA);
+    const hasB = Boolean(normB);
+    if (hasA && hasB) {
+      if (normA !== normB) {
+        differingFields.push(label);
+      }
+    } else if (hasA !== hasB) {
+      oneSideBlankFields.push(label);
+    }
+  };
+
+  // 1. 連携先診療科（自由入力のため表記ゆれ統一後に比較）
+  checkTextEqual(
+    '連携先診療科',
+    normalizeFacilityDeptForCompare(recA.facilityDept),
+    normalizeFacilityDeptForCompare(recB.facilityDept)
+  );
+
+  // 2. 連携先医師名（敬称除去・連名分割ベースで比較）
+  const docsA = splitAndNormalizeDoctors(recA.facilityDoctor);
+  const docsB = splitAndNormalizeDoctors(recB.facilityDoctor);
+  if (docsA.length > 0 && docsB.length > 0) {
+    if (!isLock3DoctorMatched(recA.facilityDoctor, recB.facilityDoctor)) {
+      differingFields.push('連携先医師名');
+    }
+  } else if (docsA.length !== docsB.length) {
+    oneSideBlankFields.push('連携先医師名');
+  }
+
+  // 3. 紹介先診療科（前方のみ比較対象。後方では仕様上つねに空欄のため比較しない）
+  if (isForward) {
+    const normRefA =
+      typeof normalizeReferralDeptOption === 'function'
+        ? normalizeReferralDeptOption(recA.referralDept, phaseStr)
+        : String(recA.referralDept || '').trim();
+    const normRefB =
+      typeof normalizeReferralDeptOption === 'function'
+        ? normalizeReferralDeptOption(recB.referralDept, phaseStr)
+        : String(recB.referralDept || '').trim();
+    checkTextEqual('紹介先診療科', normRefA, normRefB);
+  }
+
+  // 4. 当院担当診療科
+  checkTextEqual(
+    '当院担当診療科',
+    normalizeOurDeptForCompare(recA.ourDept),
+    normalizeOurDeptForCompare(recB.ourDept)
+  );
+
+  let kind = 'exact_duplicate';
+  if (differingFields.length > 0) {
+    kind = 'same_day_other_dept';
+  } else if (oneSideBlankFields.length > 0) {
+    kind = 'duplicate_partial_blank';
+  }
+
+  return {
+    kind: kind,
+    differingFields: differingFields,
+    oneSideBlankFields: oneSideBlankFields,
+  };
+}
+
+/**
+ * 年度別連携台帳を1シート1回のみ読み込み、患者ID索引と患者氏名索引の両方で高速検索できるキャッシュを生成する
+ * （大量JSON展開・再照合・一括実行でシートI/Oを最小化し、片方の患者ID空欄ケースの見落としも防ぐ）
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Array<Object>=} facilityMasterList
+ * @return {{
+ *   resolveFacilityCached: function(string): Object,
+ *   loadFiscalYear: function(number): Object,
+ *   getCandidateRowsForVisitDate: function(string, string, string): Array<Object>,
+ *   loadedSheetReads: number
+ * }}
+ */
+function createLedgerLookupCache(ss, facilityMasterList) {
+  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const masterList = facilityMasterList || loadFacilityMasterList(spreadsheet);
+  const facilityResolveCache = new Map();
+  const fyCache = new Map();
+  let loadedSheetReads = 0;
+
+  const resolveFacilityCached = (rawFacilityName) => {
+    const key = String(rawFacilityName || '').trim();
+    if (facilityResolveCache.has(key)) {
+      return facilityResolveCache.get(key);
+    }
+    const resolved = resolveFacility(key, masterList);
+    facilityResolveCache.set(key, resolved);
+    return resolved;
+  };
+
+  const loadFiscalYear = (fy) => {
+    const fiscalYear = Number(fy);
+    if (fyCache.has(fiscalYear)) {
+      return fyCache.get(fiscalYear);
+    }
+
+    const sheetName = getLedgerSheetName(fiscalYear);
+    const sheet = spreadsheet ? spreadsheet.getSheetByName(sheetName) : null;
+    const fyData = {
+      fiscalYear: fiscalYear,
+      sheetName: sheetName,
+      exists: Boolean(sheet),
+      rows: [],
+      byPatientId: new Map(),
+      byPatientName: new Map(),
+      byKintoneId: new Map(),
+    };
+
+    if (!sheet) {
+      fyCache.set(fiscalYear, fyData);
+      return fyData;
+    }
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = typeof sheet.getLastColumn === 'function' ? sheet.getLastColumn() : SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length;
+    if (lastRow < 2 || lastCol < 1) {
+      fyCache.set(fiscalYear, fyData);
+      return fyData;
+    }
+
+    const expectedCols = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length;
+    const readCols = Math.min(expectedCols, Math.max(1, lastCol));
+    loadedSheetReads++;
+    const values = sheet.getRange(2, 1, lastRow - 1, readCols).getValues();
+    const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+
+    for (let i = 0; i < values.length; i++) {
+      const row = values[i];
+      const ledgerFacilityName = String(row[idx.FACILITY_NAME] || '').trim();
+      const ledgerResolved = resolveFacilityCached(ledgerFacilityName);
+      const ledgerCoreFacility = normalizeFacilityName(
+        ledgerResolved.matchType === 'partial'
+          ? ledgerFacilityName
+          : ledgerResolved.officialName || ledgerFacilityName
+      );
+      const ledgerLookupKey = String(row[idx.LOOKUP_KEY] || '').trim();
+      const ledgerPatientId = String(row[idx.PATIENT_ID] || '').trim();
+      const ledgerPatientName = String(row[idx.PATIENT_NAME] || '').trim();
+      const normPatientId = normalizePatientIdForIndex(ledgerPatientId);
+      const normPatientName = normalizeCompactString(ledgerPatientName);
+
+      const entry = {
+        kintoneRecordId: String(row[idx.KINTONE_RECORD_ID] || '').trim(),
+        ledgerRowNumber: i + 2,
+        ledgerSheetName: sheetName,
+        fiscalYear: fiscalYear,
+        visitDate: normalizeValidVisitDateYMD(row[idx.VISIT_DATE]) || formatDateYMD(row[idx.VISIT_DATE]),
+        patientId: ledgerPatientId,
+        patientName: ledgerPatientName,
+        normPatientId: normPatientId,
+        normPatientName: normPatientName,
+        phase: String(row[idx.PHASE] || '').trim(),
+        visitType: String(row[idx.VISIT_TYPE] || '').trim(),
+        lookupKey: ledgerLookupKey,
+        resolvedLookupKey: ledgerResolved.lookupKey || '',
+        facilityName: ledgerFacilityName,
+        coreFacility: ledgerCoreFacility,
+        facilityDept: String(row[idx.FACILITY_DEPT] || '').trim(),
+        facilityDoctor: String(row[idx.FACILITY_DOCTOR] || '').trim(),
+        ourDept: String(row[idx.OUR_DEPT] || '').trim(),
+        ourDoctor: String(row[idx.OUR_DOCTOR] || '').trim(),
+        replyStatus: String(row[idx.REPLY_STATUS] || '').trim(),
+        replyDate: normalizeValidVisitDateYMD(row[idx.REPLY_DATE]),
+        referralDept:
+          readCols > idx.REFERRAL_DEPT ? String(row[idx.REFERRAL_DEPT] || '').trim() : '',
+      };
+
+      fyData.rows.push(entry);
+
+      // 患者ID索引・患者氏名索引の両方へ登録（片方ID空欄の組み合わせ見落としを防止）
+      if (normPatientId) {
+        if (!fyData.byPatientId.has(normPatientId)) {
+          fyData.byPatientId.set(normPatientId, []);
+        }
+        fyData.byPatientId.get(normPatientId).push(entry);
+      }
+      if (normPatientName) {
+        if (!fyData.byPatientName.has(normPatientName)) {
+          fyData.byPatientName.set(normPatientName, []);
+        }
+        fyData.byPatientName.get(normPatientName).push(entry);
+      }
+      if (entry.kintoneRecordId) {
+        fyData.byKintoneId.set(entry.kintoneRecordId, entry);
+      }
+    }
+
+    fyCache.set(fiscalYear, fyData);
+    return fyData;
+  };
+
+  const findByKintoneRecordId = (kintoneRecordId, hintVisitDate) => {
+    const idKey = String(kintoneRecordId || '').trim();
+    if (!idKey) return null;
+    const fySet = new Set();
+    if (hintVisitDate) {
+      const hintFy = getFiscalYear(hintVisitDate);
+      fySet.add(hintFy);
+      fySet.add(hintFy - 1);
+    }
+    const currentFy = getFiscalYear(new Date());
+    fySet.add(currentFy);
+    fySet.add(currentFy - 1);
+
+    for (const fy of fySet) {
+      const fyData = loadFiscalYear(fy);
+      if (fyData.exists && fyData.byKintoneId.has(idKey)) {
+        return fyData.byKintoneId.get(idKey);
+      }
+    }
+    return null;
+  };
+
+  const getCandidateRowsForVisitDate = (visitDate, inputPatientId, inputPatientName) => {
+    const targetFy = getFiscalYear(visitDate);
+    const fiscalYears = [targetFy, targetFy - 1];
+    const normInputId = normalizePatientIdForIndex(inputPatientId);
+    const normInputName = normalizeCompactString(inputPatientName);
+
+    const seenKeys = new Set();
+    const candidates = [];
+
+    const collect = (list) => {
+      if (!list || list.length === 0) return;
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        const uniqueKey = `${entry.ledgerSheetName}:${entry.ledgerRowNumber}`;
+        if (seenKeys.has(uniqueKey)) continue;
+        seenKeys.add(uniqueKey);
+        if (
+          isLock1PatientMatched(
+            inputPatientId,
+            inputPatientName,
+            entry.patientId,
+            entry.patientName
+          )
+        ) {
+          candidates.push(entry);
+        }
+      }
+    };
+
+    fiscalYears.forEach((fy) => {
+      const fyData = loadFiscalYear(fy);
+      if (!fyData.exists || fyData.rows.length === 0) return;
+      if (normInputId) {
+        collect(fyData.byPatientId.get(normInputId));
+      }
+      if (normInputName) {
+        collect(fyData.byPatientName.get(normInputName));
+      }
+    });
+
+    return candidates;
+  };
+
+  return {
+    resolveFacilityCached: resolveFacilityCached,
+    loadFiscalYear: loadFiscalYear,
+    findByKintoneRecordId: findByKintoneRecordId,
+    getCandidateRowsForVisitDate: getCandidateRowsForVisitDate,
+    get loadedSheetReads() {
+      return loadedSheetReads;
+    },
+  };
+}
+
+/**
+ * キャッシュ済みの台帳エントリに対し、ロック2（施設特定）が一致するかを高速判定する
+ * @param {{lookupKey: string, officialName: string}} inputFacility
+ * @param {Object} ledgerEntry
+ * @return {boolean}
+ */
+function isLock2FacilityMatchedCached(inputFacility, ledgerEntry) {
+  const normInputKey = normalizeCompactString(inputFacility.lookupKey);
+  const normLedgerKey = normalizeCompactString(ledgerEntry.lookupKey);
+  if (normInputKey && normLedgerKey && normInputKey === normLedgerKey) {
+    return true;
+  }
+  const normResolvedLedgerKey = normalizeCompactString(ledgerEntry.resolvedLookupKey);
+  if (normInputKey && normResolvedLedgerKey && normInputKey === normResolvedLedgerKey) {
+    return true;
+  }
+  const coreInput = normalizeFacilityName(inputFacility.officialName);
+  const coreLedger = ledgerEntry.coreFacility || normalizeFacilityName(ledgerEntry.facilityName);
+  if (!coreInput || !coreLedger) return false;
+  return coreInput === coreLedger;
+}
+
+/**
  * 【要件A: 5重ロック自動照合】
  * 連携フェーズが「返書（経過・結果報告）」または「後方（逆紹介・送出）」のデータについて、
- * 年度別台帳（当年度＋必要に応じて前年度）から5重ロック条件をすべて満たす最新受診日の行を検索する。
- * 複数候補がある場合は「返書日 >= 前方受診日（同日含む）」を優先し、
- * 完全一致が見つからない場合はロック1・4のみ一致した部分候補（施設/医師名要確認）と
- * 前方レコード不在を区別して返却する。
+ * 入力受診日の年度＋前年度の台帳から5重ロック条件をすべて満たす未返書前方レコードを検索する。
+ * - 該当候補がちょうど1件のときのみ自動一致（matched: true）を返す。
+ * - 該当候補が2件以上ある場合は誤消込を防ぐため自動一致させず、
+ *   unmatchedReason: 'multiple_candidates' と優先順ソート済み候補一覧（matchedCandidates）を返す。
+ * - 完全一致0件の場合はロック1・4のみ一致した部分候補（candidate_mismatch）と前方不在（no_forward_record）を区別して返す。
  *
  * @param {{
  *   visitDate: string,
@@ -800,6 +1219,7 @@ function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
  * }} inputRecord
  * @param {Array<Object>=} facilityMasterList
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Object=} ledgerCache createLedgerLookupCache の戻り値（省略時は内部生成）
  * @return {{
  *   matched: boolean,
  *   kintoneRecordId: string,
@@ -807,7 +1227,16 @@ function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
  *   ledgerSheetName: string,
  *   visitDate: string,
  *   formattedTargetInfo: string,
- *   unmatchedReason: ''|'candidate_mismatch'|'no_forward_record',
+ *   unmatchedReason: ''|'multiple_candidates'|'candidate_mismatch'|'no_forward_record',
+ *   matchedCandidates: Array<{
+ *     kintoneRecordId: string,
+ *     ledgerRowNumber: number,
+ *     ledgerSheetName: string,
+ *     visitDate: string,
+ *     facilityName: string,
+ *     facilityDoctor: string,
+ *     formattedTargetInfo: string
+ *   }>,
  *   partialCandidates: Array<{
  *     kintoneRecordId: string,
  *     ledgerRowNumber: number,
@@ -820,7 +1249,7 @@ function compareFiveLockCandidates(a, b, replyVisitDateYMD) {
  *   }>
  * }}
  */
-function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
+function findFiveLockTarget(inputRecord, facilityMasterList, ss, ledgerCache) {
   const emptyResult = {
     matched: false,
     kintoneRecordId: '',
@@ -829,6 +1258,7 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
     visitDate: '',
     formattedTargetInfo: '',
     unmatchedReason: '',
+    matchedCandidates: [],
     partialCandidates: [],
   };
 
@@ -850,91 +1280,65 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
   }
 
   const masterList = facilityMasterList || loadFacilityMasterList(ss);
-  const resolvedInputFacility = resolveFacility(inputRecord.facilityName, masterList);
-  if (inputRecord.lookupKey && !resolvedInputFacility.lookupKey) {
-    resolvedInputFacility.lookupKey = inputRecord.lookupKey;
-  }
+  const cache = ledgerCache || createLedgerLookupCache(ss, masterList);
+  const resolvedInputFacility = cache.resolveFacilityCached(inputRecord.facilityName);
+  const inputFacilityObj = {
+    lookupKey: inputRecord.lookupKey || resolvedInputFacility.lookupKey || '',
+    officialName:
+      resolvedInputFacility.matchType === 'partial'
+        ? inputRecord.facilityName
+        : resolvedInputFacility.officialName || inputRecord.facilityName,
+  };
 
-  const candidateSheets = getCandidateLedgerSheets(inputRecord.visitDate, ss);
-  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const patientRows = cache.getCandidateRowsForVisitDate(
+    validVisitDate,
+    inputRecord.patientId,
+    inputRecord.patientName
+  );
   const matchedCandidates = [];
   const partialCandidates = [];
 
-  candidateSheets.forEach(({ sheet, sheetName }) => {
-    const lastRow = sheet.getLastRow();
-    if (lastRow < 2) return;
+  for (let i = 0; i < patientRows.length; i++) {
+    const entry = patientRows[i];
 
-    const values = sheet
-      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
-      .getValues();
-
-    for (let i = 0; i < values.length; i++) {
-      const row = values[i];
-      const sheetRowNumber = i + 2; // 2行目開始
-
-      const ledgerKintoneId = String(row[idx.KINTONE_RECORD_ID] || '').trim();
-      const ledgerVisitDate = formatDateYMD(row[idx.VISIT_DATE]);
-      const ledgerPatientId = String(row[idx.PATIENT_ID] || '').trim();
-      const ledgerPatientName = String(row[idx.PATIENT_NAME] || '').trim();
-      const ledgerPhase = String(row[idx.PHASE] || '').trim();
-      const ledgerLookupKey = String(row[idx.LOOKUP_KEY] || '').trim();
-      const ledgerFacilityName = String(row[idx.FACILITY_NAME] || '').trim();
-      const ledgerFacilityDoctor = String(row[idx.FACILITY_DOCTOR] || '').trim();
-      const ledgerReplyStatus = String(row[idx.REPLY_STATUS] || '').trim();
-      const ledgerReplyDate = row[idx.REPLY_DATE];
-
-      // ロック4（未返書状態 ＆ 前方紹介レコード）を先に判定して高速フィルタリング
-      if (!isLock4UnrepliedForward(ledgerPhase, ledgerReplyStatus, ledgerReplyDate)) {
-        continue;
-      }
-
-      // ロック1（患者特定: 患者ID一致 または スペース除去後の患者氏名一致）
-      if (
-        !isLock1PatientMatched(
-          inputRecord.patientId,
-          inputRecord.patientName,
-          ledgerPatientId,
-          ledgerPatientName
-        )
-      ) {
-        continue;
-      }
-
-      // ロック2（施設特定: lookupKey または normalizeFacilityName 完全一致。部分一致は許可しない）
-      const lock2Matched = isLock2FacilityMatched(
-        resolvedInputFacility,
-        ledgerLookupKey,
-        ledgerFacilityName,
-        masterList
-      );
-
-      // ロック3（医師名の「含む」部分一致・連名対応）
-      const lock3Matched = isLock3DoctorMatched(
-        inputRecord.facilityDoctor,
-        ledgerFacilityDoctor
-      );
-
-      if (lock2Matched && lock3Matched) {
-        matchedCandidates.push({
-          kintoneRecordId: ledgerKintoneId,
-          ledgerRowNumber: sheetRowNumber,
-          ledgerSheetName: sheetName,
-          visitDate: ledgerVisitDate,
-        });
-      } else {
-        partialCandidates.push({
-          kintoneRecordId: ledgerKintoneId,
-          ledgerRowNumber: sheetRowNumber,
-          ledgerSheetName: sheetName,
-          visitDate: ledgerVisitDate,
-          facilityName: ledgerFacilityName,
-          facilityDoctor: ledgerFacilityDoctor,
-          lock2Matched: lock2Matched,
-          lock3Matched: lock3Matched,
-        });
-      }
+    // ロック4（未返書状態 ＆ 前方紹介レコード）
+    if (!isLock4UnrepliedForward(entry.phase, entry.replyStatus, entry.replyDate)) {
+      continue;
     }
-  });
+
+    // ロック2（施設特定: lookupKey または normalizeFacilityName 完全一致）
+    const lock2Matched = isLock2FacilityMatchedCached(inputFacilityObj, entry);
+
+    // ロック3（医師名の「含む」部分一致・連名対応）
+    const lock3Matched = isLock3DoctorMatched(inputRecord.facilityDoctor, entry.facilityDoctor);
+
+    if (lock2Matched && lock3Matched) {
+      matchedCandidates.push({
+        kintoneRecordId: entry.kintoneRecordId,
+        ledgerRowNumber: entry.ledgerRowNumber,
+        ledgerSheetName: entry.ledgerSheetName,
+        visitDate: entry.visitDate,
+        facilityName: entry.facilityName,
+        facilityDoctor: entry.facilityDoctor,
+        formattedTargetInfo: formatTargetRecordInfo(
+          entry.kintoneRecordId,
+          entry.ledgerRowNumber,
+          entry.visitDate
+        ),
+      });
+    } else {
+      partialCandidates.push({
+        kintoneRecordId: entry.kintoneRecordId,
+        ledgerRowNumber: entry.ledgerRowNumber,
+        ledgerSheetName: entry.ledgerSheetName,
+        visitDate: entry.visitDate,
+        facilityName: entry.facilityName,
+        facilityDoctor: entry.facilityDoctor,
+        lock2Matched: lock2Matched,
+        lock3Matched: lock3Matched,
+      });
+    }
+  }
 
   if (matchedCandidates.length === 0) {
     if (partialCandidates.length > 0) {
@@ -952,8 +1356,18 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
     };
   }
 
-  // ロック5（最新優先 ＋ 返書日 >= 前方受診日優先）
+  // 優先順（返書日 >= 前方受診日優先 → 最新受診日優先）で候補を整列
   matchedCandidates.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
+
+  // 候補が複数ある場合は自動消込を停止し、人による18行目ID指定を待つ
+  if (matchedCandidates.length > 1) {
+    return {
+      ...emptyResult,
+      unmatchedReason: 'multiple_candidates',
+      matchedCandidates: matchedCandidates,
+      partialCandidates: [],
+    };
+  }
 
   const best = matchedCandidates[0];
   return {
@@ -962,44 +1376,182 @@ function findFiveLockTarget(inputRecord, facilityMasterList, ss) {
     ledgerRowNumber: best.ledgerRowNumber,
     ledgerSheetName: best.ledgerSheetName,
     visitDate: best.visitDate,
-    formattedTargetInfo: formatTargetRecordInfo(
-      best.kintoneRecordId,
-      best.ledgerRowNumber,
-      best.visitDate
-    ),
+    formattedTargetInfo: best.formattedTargetInfo,
     unmatchedReason: '',
+    matchedCandidates: matchedCandidates,
     partialCandidates: [],
   };
 }
 
 /**
- * 新規登録（前方・後方）の重複登録ガード:
- * 既存台帳（当年度＋前年度）に同一の
- * 「患者ID（先頭ゼロ除去・半角正規化、空欄時は空白除去後の患者氏名） × 受診日 × 連携フェーズ × normalizeFacilityName(施設名)」
- * が存在するかを検索する
+ * 返書について未返書の前方レコードが見つからない場合に、
+ * 入力受診日の年度＋前年度の台帳から「作成・送付完了」または「返書不要（医師判断）」の前方レコードを検索する。
+ *
+ * 厳格な月次一括除外条件（canAutoExclude === true）:
+ * 1. ロック1〜3に一致する既完了／返書不要の前方レコードがちょうど1件のみであること
+ * 2. そのレコードの返書ステータスが「作成・送付完了」であること（「返書不要（医師判断）」は対象外）
+ * 3. そのレコードの返書日が今回の返書日（validVisitDate）と完全に一致すること
+ *
+ * @param {Object} inputRecord
+ * @param {Array<Object>=} facilityMasterList
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Object=} ledgerCache
+ * @return {{
+ *   hasClosedMatches: boolean,
+ *   canAutoExclude: boolean,
+ *   matchedRecord: Object|null,
+ *   closedMatches: Array<Object>,
+ *   reviewReason: string
+ * }}
+ */
+function findClosedForwardLedgerRecords(inputRecord, facilityMasterList, ss, ledgerCache) {
+  const emptyResult = {
+    hasClosedMatches: false,
+    canAutoExclude: false,
+    matchedRecord: null,
+    closedMatches: [],
+    reviewReason: '',
+  };
+
+  if (!inputRecord) return emptyResult;
+  const validVisitDate = normalizeValidVisitDateYMD(inputRecord.visitDate);
+  if (!validVisitDate) return emptyResult;
+
+  const masterList = facilityMasterList || loadFacilityMasterList(ss);
+  const cache = ledgerCache || createLedgerLookupCache(ss, masterList);
+  const resolvedInputFacility = cache.resolveFacilityCached(inputRecord.facilityName);
+  const inputFacilityObj = {
+    lookupKey: inputRecord.lookupKey || resolvedInputFacility.lookupKey || '',
+    officialName:
+      resolvedInputFacility.matchType === 'partial'
+        ? inputRecord.facilityName
+        : resolvedInputFacility.officialName || inputRecord.facilityName,
+  };
+
+  const patientRows = cache.getCandidateRowsForVisitDate(
+    validVisitDate,
+    inputRecord.patientId,
+    inputRecord.patientName
+  );
+  const closedMatches = [];
+
+  for (let i = 0; i < patientRows.length; i++) {
+    const entry = patientRows[i];
+    const isForward =
+      entry.phase === SANTE_CONFIG.PHASES.FORWARD || entry.phase.startsWith('前方');
+    if (!isForward) continue;
+
+    const isClosedStatus =
+      entry.replyStatus === SANTE_CONFIG.REPLY_STATUS.COMPLETED ||
+      entry.replyStatus === SANTE_CONFIG.REPLY_STATUS.NOT_REQUIRED ||
+      Boolean(entry.replyDate);
+    if (!isClosedStatus) continue;
+
+    if (!isLock2FacilityMatchedCached(inputFacilityObj, entry)) continue;
+    if (!isLock3DoctorMatched(inputRecord.facilityDoctor, entry.facilityDoctor)) continue;
+
+    closedMatches.push({
+      kintoneRecordId: entry.kintoneRecordId,
+      ledgerRowNumber: entry.ledgerRowNumber,
+      ledgerSheetName: entry.ledgerSheetName,
+      visitDate: entry.visitDate,
+      replyStatus: entry.replyStatus,
+      replyDate: entry.replyDate,
+      facilityName: entry.facilityName,
+      facilityDoctor: entry.facilityDoctor,
+    });
+  }
+
+  if (closedMatches.length === 0) {
+    return emptyResult;
+  }
+
+  closedMatches.sort((a, b) => compareFiveLockCandidates(a, b, validVisitDate));
+
+  if (closedMatches.length > 1) {
+    return {
+      hasClosedMatches: true,
+      canAutoExclude: false,
+      matchedRecord: null,
+      closedMatches: closedMatches,
+      reviewReason: '既消込／返書不要の前方候補が複数件あるため自動除外しません（2回目紹介の返書でないか確認してください）',
+    };
+  }
+
+  const single = closedMatches[0];
+  if (single.replyStatus === SANTE_CONFIG.REPLY_STATUS.NOT_REQUIRED) {
+    return {
+      hasClosedMatches: true,
+      canAutoExclude: false,
+      matchedRecord: null,
+      closedMatches: closedMatches,
+      reviewReason: '既存前方が「返書不要（医師判断）」のため自動除外しません（内容を確認してください）',
+    };
+  }
+
+  if (
+    single.replyStatus === SANTE_CONFIG.REPLY_STATUS.COMPLETED &&
+    single.replyDate &&
+    single.replyDate === validVisitDate
+  ) {
+    return {
+      hasClosedMatches: true,
+      canAutoExclude: true,
+      matchedRecord: single,
+      closedMatches: closedMatches,
+      reviewReason: '',
+    };
+  }
+
+  return {
+    hasClosedMatches: true,
+    canAutoExclude: false,
+    matchedRecord: null,
+    closedMatches: closedMatches,
+    reviewReason: `既存前方の返書日（${single.replyDate || '空欄'}）が今回の返書日（${validVisitDate}）と一致しないため自動除外しません（2回目紹介の返書でないか確認してください）`,
+  };
+}
+
+/**
+ * 新規登録（前方・後方）の重複登録ガード（同日別科・片方空欄区別対応）:
+ * 入力受診日の年度＋前年度の台帳に対し、患者ID索引・患者氏名索引の両方を用いて
+ * 「患者（ID優先、空欄時は氏名） × 受診日 × 連携フェーズ × normalizeFacilityName(施設名)」
+ * が一致する既存レコードを検索し、詳細項目（連携先診療科・連携先医師名・前方時紹介先診療科・当院担当診療科）
+ * の比較結果（exact_duplicate / duplicate_partial_blank / same_day_other_dept）を返す。
  *
  * @param {{
  *   visitDate: string,
  *   patientId: string,
  *   patientName: string,
  *   phase: string,
- *   facilityName: string
+ *   facilityName: string,
+ *   facilityDept?: string,
+ *   facilityDoctor?: string,
+ *   ourDept?: string,
+ *   referralDept?: string
  * }} record
  * @param {Array<Object>=} facilityMasterList
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
+ * @param {Object=} ledgerCache
  * @return {{
  *   isDuplicate: boolean,
+ *   duplicateKind: 'none'|'exact_duplicate'|'duplicate_partial_blank'|'same_day_other_dept',
  *   kintoneRecordId: string,
  *   ledgerRowNumber: number,
- *   ledgerSheetName: string
+ *   ledgerSheetName: string,
+ *   differingFields: Array<string>,
+ *   oneSideBlankFields: Array<string>
  * }}
  */
-function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
+function findDuplicateLedgerRecord(record, facilityMasterList, ss, ledgerCache) {
   const emptyResult = {
     isDuplicate: false,
+    duplicateKind: 'none',
     kintoneRecordId: '',
     ledgerRowNumber: 0,
     ledgerSheetName: '',
+    differingFields: [],
+    oneSideBlankFields: [],
   };
 
   if (!record) return emptyResult;
@@ -1011,7 +1563,8 @@ function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
   }
 
   const masterList = facilityMasterList || loadFacilityMasterList(ss);
-  const resolvedInput = resolveFacility(record.facilityName, masterList);
+  const cache = ledgerCache || createLedgerLookupCache(ss, masterList);
+  const resolvedInput = cache.resolveFacilityCached(record.facilityName);
   const inputCoreFacility = normalizeFacilityName(
     resolvedInput.matchType === 'partial'
       ? record.facilityName
@@ -1021,60 +1574,44 @@ function findDuplicateLedgerRecord(record, facilityMasterList, ss) {
     return emptyResult;
   }
 
-  const candidateSheets = getCandidateLedgerSheets(inputVisitDate, ss);
-  const idx = SANTE_CONFIG.LEDGER_COLUMNS.INDEX;
+  const patientRows = cache.getCandidateRowsForVisitDate(
+    inputVisitDate,
+    record.patientId,
+    record.patientName
+  );
 
-  for (let sIdx = 0; sIdx < candidateSheets.length; sIdx++) {
-    const { sheet, sheetName } = candidateSheets[sIdx];
-    const lastRow = sheet.getLastRow();
-    if (lastRow < 2) continue;
+  let exactMatch = null;
+  let partialBlankMatch = null;
+  let otherDeptMatch = null;
 
-    const values = sheet
-      .getRange(2, 1, lastRow - 1, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
-      .getValues();
+  for (let i = 0; i < patientRows.length; i++) {
+    const entry = patientRows[i];
+    if (entry.visitDate !== inputVisitDate) continue;
+    if (entry.phase !== inputPhase) continue;
+    if (!entry.coreFacility || entry.coreFacility !== inputCoreFacility) continue;
 
-    for (let i = 0; i < values.length; i++) {
-      const row = values[i];
-      const ledgerVisitDate = normalizeValidVisitDateYMD(row[idx.VISIT_DATE]);
-      if (ledgerVisitDate !== inputVisitDate) continue;
+    const detail = compareDuplicateDetailFields(record, entry, inputPhase);
+    const hit = {
+      isDuplicate: true,
+      duplicateKind: detail.kind,
+      kintoneRecordId: entry.kintoneRecordId,
+      ledgerRowNumber: entry.ledgerRowNumber,
+      ledgerSheetName: entry.ledgerSheetName,
+      differingFields: detail.differingFields,
+      oneSideBlankFields: detail.oneSideBlankFields,
+    };
 
-      const ledgerPhase = String(row[idx.PHASE] || '').trim();
-      if (ledgerPhase !== inputPhase) continue;
-
-      const ledgerPatientId = String(row[idx.PATIENT_ID] || '').trim();
-      const ledgerPatientName = String(row[idx.PATIENT_NAME] || '').trim();
-      if (
-        !isLock1PatientMatched(
-          record.patientId,
-          record.patientName,
-          ledgerPatientId,
-          ledgerPatientName
-        )
-      ) {
-        continue;
-      }
-
-      const ledgerFacilityName = String(row[idx.FACILITY_NAME] || '').trim();
-      const ledgerResolved = resolveFacility(ledgerFacilityName, masterList);
-      const ledgerCoreFacility = normalizeFacilityName(
-        ledgerResolved.matchType === 'partial'
-          ? ledgerFacilityName
-          : ledgerResolved.officialName || ledgerFacilityName
-      );
-      if (!ledgerCoreFacility || ledgerCoreFacility !== inputCoreFacility) {
-        continue;
-      }
-
-      return {
-        isDuplicate: true,
-        kintoneRecordId: String(row[idx.KINTONE_RECORD_ID] || '').trim(),
-        ledgerRowNumber: i + 2,
-        ledgerSheetName: sheetName,
-      };
+    if (detail.kind === 'exact_duplicate') {
+      exactMatch = hit;
+      break;
+    } else if (detail.kind === 'duplicate_partial_blank' && !partialBlankMatch) {
+      partialBlankMatch = hit;
+    } else if (detail.kind === 'same_day_other_dept' && !otherDeptMatch) {
+      otherDeptMatch = hit;
     }
   }
 
-  return emptyResult;
+  return exactMatch || partialBlankMatch || otherDeptMatch || emptyResult;
 }
 
 /**
@@ -1220,6 +1757,15 @@ function appendRecordsToLedger(recordsToAppend, ss) {
         normalizedReferralDept,
       ];
     });
+
+    ensureSheetMinColumns(sheet, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length);
+    if (typeof sheet.getMaxRows === 'function' && typeof sheet.insertRowsAfter === 'function') {
+      const neededEndRow = startRow + rowValues.length - 1;
+      const maxRows = sheet.getMaxRows();
+      if (maxRows < neededEndRow && maxRows >= 1) {
+        sheet.insertRowsAfter(maxRows, neededEndRow - maxRows);
+      }
+    }
 
     sheet
       .getRange(startRow, 1, rowValues.length, SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length)
