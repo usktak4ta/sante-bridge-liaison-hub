@@ -73,6 +73,12 @@ const SANTE_CONFIG = Object.freeze({
     TIME_BUDGET_MS: 270 * 1000,
   },
 
+  // 台帳→kintone 夜間自動同期の安全設定（スクリプトプロパティは使用せずコード定数で管理）
+  LEDGER_SYNC: {
+    NIGHTLY_MAX_SEND_COUNT: 20, // 1回の夜間自動同期で許容する送信予定件数の上限（超過時は1件も送らず停止）
+    NIGHTLY_TRIGGER_HOUR: 1,    // 毎日1時台（appsscript.json の Asia/Tokyo に従う）
+  },
+
   // タブ①: 紹介・逆紹介入力 シート座標定義（既存4〜19行目は維持し、20行目へ紹介先診療科を追加）
   INPUT_ROWS: SANTE_INPUT_ROWS,
   INPUT_ROW_LABELS: SANTE_INPUT_ROW_LABELS,

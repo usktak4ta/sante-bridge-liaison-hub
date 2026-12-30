@@ -20,7 +20,9 @@ function onOpen() {
     .addItem('🔍 kintone項目定義チェック（読み取り専用）', 'checkKintoneFormFieldsManual')
     .addItem('👀 台帳→kintone差分プレビュー（書き込みなし）', 'previewLedgerSyncManual')
     .addItem('📌 同期の基準を作成（一致した行のみ）', 'createLedgerSyncBaselineManual')
-    .addItem('🔄 台帳の修正をkintoneへ同期（担当医・返書ステータス・備考）', 'runLedgerSyncManual');
+    .addItem('🔄 台帳の修正をkintoneへ同期（担当医・返書ステータス・備考）', 'runLedgerSyncManual')
+    .addItem('🌙 夜間自動同期をON（毎日1時台）', 'enableLedgerSyncNightlyTriggerMenu')
+    .addItem('🌙 夜間自動同期をOFF', 'disableLedgerSyncNightlyTriggerMenu');
 
   const maintenanceSubMenu = ui
     .createMenu('⚙️ 初期設定・メンテナンス')
@@ -4682,6 +4684,7 @@ function testSlackWebhookConnection() {
 }
 
 const FACILITY_MASTER_SYNC_TRIGGER_HANDLER = 'runScheduledFacilityMasterSync';
+const LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER = 'runScheduledLedgerSyncNightly';
 
 /**
  * 定期実行トリガーから呼び出される施設マスター自動同期エントリポイント（毎週月曜 3:00）
@@ -4784,6 +4787,9 @@ function runSystemHealthCheck(ss, baseDate) {
   const reminderCount = triggerHandlers.filter(
     (h) => h === 'runScheduledUnrepliedReminder'
   ).length;
+  const nightlyLedgerSyncCount = triggerHandlers.filter(
+    (h) => h === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER
+  ).length;
 
   const hasMasterSyncTriggerOk = masterSyncCount === 1;
   let masterSyncTriggerStatus;
@@ -4807,6 +4813,16 @@ function runSystemHealthCheck(ss, baseDate) {
     reminderTriggerStatus = `要確認（重複の可能性・${reminderCount}件）`;
   }
 
+  const hasNightlyLedgerSyncTriggerOk = nightlyLedgerSyncCount <= 1;
+  let nightlyLedgerSyncTriggerStatus;
+  if (nightlyLedgerSyncCount === 0) {
+    nightlyLedgerSyncTriggerStatus = 'OFF（未登録）';
+  } else if (nightlyLedgerSyncCount === 1) {
+    nightlyLedgerSyncTriggerStatus = 'ON（登録済・1件）';
+  } else {
+    nightlyLedgerSyncTriggerStatus = `要確認（重複の可能性・${nightlyLedgerSyncCount}件）`;
+  }
+
   const triggers = {
     facilityMasterSync: {
       registered: hasMasterSyncTriggerOk,
@@ -4817,6 +4833,12 @@ function runSystemHealthCheck(ss, baseDate) {
       registered: hasReminderTriggersOk,
       count: reminderCount,
       status: reminderTriggerStatus,
+    },
+    ledgerSyncNightly: {
+      registered: nightlyLedgerSyncCount === 1,
+      ok: hasNightlyLedgerSyncTriggerOk,
+      count: nightlyLedgerSyncCount,
+      status: nightlyLedgerSyncTriggerStatus,
     },
   };
 
@@ -4928,7 +4950,8 @@ function runSystemHealthCheck(ss, baseDate) {
   const allRequiredPropsOk = properties.every((p) =>
     p.required ? p.configured : !p.isPlaceholder
   );
-  const allTriggersOk = hasMasterSyncTriggerOk && hasReminderTriggersOk;
+  const allTriggersOk =
+    hasMasterSyncTriggerOk && hasReminderTriggersOk && hasNightlyLedgerSyncTriggerOk;
   const allSheetsOk =
     inputOk && currentLedgerHeaderMatched && masterHeaderMatched && dashboardFiscalMatched;
   const ok = allRequiredPropsOk && allTriggersOk && allSheetsOk;
@@ -4942,6 +4965,7 @@ function runSystemHealthCheck(ss, baseDate) {
     '■ 2. 定期トリガー登録件数（曜日はGAS仕様上取得不可のため件数のみ判定）',
     `  ・施設マスター自動同期 (${FACILITY_MASTER_SYNC_TRIGGER_HANDLER}): ${triggers.facilityMasterSync.status}`,
     `  ・未返書定期リマインド (runScheduledUnrepliedReminder): ${triggers.unrepliedReminder.status}`,
+    `  ・台帳→kintone夜間自動同期 (${LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER}): ${triggers.ledgerSyncNightly.status}`,
     '',
     '■ 3. 必須シート・ヘッダー列数・ダッシュボード年度整合',
     `  ・${inputName}: ${sheets.input.exists ? '存在' : '未作成'} / 5・20行目ラベル ${sheets.input.status}`,
@@ -5011,8 +5035,8 @@ function setupFacilityMasterSyncTrigger() {
 // 📖 使い方マニュアルタブ 作成・表示・最新版再作成モジュール
 // ============================================================================
 
-const SANTE_MANUAL_SPEC_COMMIT = 'c0516aa';
-const SANTE_MANUAL_SPEC_SUMMARY = `${SANTE_MANUAL_SPEC_COMMIT} 基準（a65a73f・📌 列の誤クリア防止反映済＋台帳→kintone手動同期追加版）`;
+const SANTE_MANUAL_SPEC_COMMIT = '14b7cf9';
+const SANTE_MANUAL_SPEC_SUMMARY = `${SANTE_MANUAL_SPEC_COMMIT} 基準（c0516aa・a65a73f 誤クリア防止反映済＋台帳→kintone手動・夜間自動同期対応版）`;
 
 /**
  * マニュアル本文内で参照するメニュー表示名定数（onOpen の表示名と完全一致させる）
@@ -5049,6 +5073,8 @@ const SANTE_MANUAL_MENU_LABELS = Object.freeze({
   LEDGER_SYNC_PREVIEW: '👀 台帳→kintone差分プレビュー（書き込みなし）',
   LEDGER_SYNC_BASELINE: '📌 同期の基準を作成（一致した行のみ）',
   LEDGER_SYNC_RUN: '🔄 台帳の修正をkintoneへ同期（担当医・返書ステータス・備考）',
+  LEDGER_SYNC_NIGHTLY_ON: '🌙 夜間自動同期をON（毎日1時台）',
+  LEDGER_SYNC_NIGHTLY_OFF: '🌙 夜間自動同期をOFF',
   MIGRATION_BUILD: '1️⃣ 全月タブ合体＆返書ステータス自動判定シート作成',
   MIGRATION_CSV: '2️⃣ 移行用CSVダウンロード（BOM付UTF-8）',
   MIGRATION_POST: '3️⃣ kintoneアプリBへ一括POST＋年度別台帳反映',
@@ -5706,12 +5732,17 @@ function buildManualSheetRows() {
   pushRow(
     'row',
     '対象列と今回の範囲',
-    `・同期の対象列は L列（当院担当診療科）・M列（担当医師）・N列（返書ステータス）・R列（備考・連絡事項）の4列だけです。\n・C・D・E・G・H・I・J・K・O・Q列（受診日、患者ID、患者氏名、形態、更新用キー、施設名、相手先診療科・医師、返書日、FAX送信状況など）は対象外です。\n・夜間の自動実行や、kintone から台帳への取り込みはまだありません（手動実行のみです）。\n・台帳は追記後に並び替わるため、必ず A列の kintoneレコードID で対応づけます（同一IDが複数行ある場合は要確認となり送信しません）。`
+    `・同期の対象列は L列（当院担当診療科）・M列（担当医師）・N列（返書ステータス）・R列（備考・連絡事項）の4列だけです。\n・C・D・E・G・H・I・J・K・O・Q列（受診日、患者ID、患者氏名、形態、更新用キー、施設名、相手先診療科・医師、返書日、FAX送信状況など）は対象外です。\n・夜間の自動実行は、「${M.LEDGER_SYNC_NIGHTLY_ON}」で ON にしたときだけ毎日1時台に動きます。kintone から台帳への取り込みはありません。\n・台帳は追記後に並び替わるため、必ず A列の kintoneレコードID で対応づけます（同一IDが複数行ある場合は要確認となり送信しません）。`
   );
   pushRow(
     'row',
     '実行する順番（4ステップ）',
     `初めて使うときや設定変更時は、次の順番で実行してください。\n① 「${M.LEDGER_SYNC_FIELDS_CHECK}」: kintone App ${K.DEFAULT_APP_ID} の項目定義と選択肢をコードと比べます（読み取り専用・レコードは読みません。編集権限は最初の手動同期で確かめます）。\n② 「${M.LEDGER_SYNC_PREVIEW}」: 台帳と kintone の差分を「${SH.SYNC_PREVIEW}」へ書き出します（kintone・台帳・「${SH.SYNC_META}」・「${SH.AUDIT_LOG}」には一切書き込みません）。\n③ 「${M.LEDGER_SYNC_BASELINE}」: 確認画面で YES を選んだときだけ、基準未作成かつ4項目すべてが一致している行を「${SH.SYNC_META}」へ登録します（不一致の行は登録せず、kintone・台帳の値は変えません）。\n④ 「${M.LEDGER_SYNC_RUN}」: 確認画面で YES を選んだときだけ、台帳側だけが変わった安全な行を100件単位で kintone へ反映します（270秒を超えたら途中位置を「${SH.SYNC_META}」へ保存して安全中断し、再実行で続きから処理します）。`
+  );
+  pushRow(
+    'row',
+    '夜間自動同期（毎日1時台・ON / OFF）',
+    `・「${M.MAINTENANCE_SUBMENU}」→「${M.LEDGER_SYNC_SUBMENU}」の末尾にある「${M.LEDGER_SYNC_NIGHTLY_ON}」を実行し確認画面で YES を押すと、毎日1時台（Asia/Tokyo）に L・M・N・R 列を自動で同期します（初期状態は OFF で、ON を押すまで自動実行されません）。\n・安全のため、1回の送信予定が上限（${SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT}件）を超えた夜は1件も送信せず（kintone・台帳・「${SH.SYNC_META}」を変更せず）停止し、Slack へ件数のみ通知します。「${M.LEDGER_SYNC_PREVIEW}」で確認のうえ手動同期してください。\n・基準がない行（基準未作成）は夜間自動同期では基準登録も送信もしません。270秒を超えた場合は続きの位置を「${SH.SYNC_META}」へ保存して中断し、翌日の夜間に続きから処理します（続き用の1回きりトリガーは作りません）。\n・Slack 通知は送信・保留などの変化や停止・エラーがあった夜だけ、件数と状態のみを送ります（レコードID・医師名・備考・患者情報は送りません）。止めたいときは「${M.LEDGER_SYNC_NIGHTLY_OFF}」を押せば夜間自動同期だけを停止できます（施設マスター同期・未返書リマインドのトリガーには影響しません）。`
   );
   pushRow(
     'warn',
@@ -6191,6 +6222,12 @@ const LEDGER_SYNC_AUDIT_OP = Object.freeze({
   BASELINE_UPDATE: '基準更新',
   HOLD_RESOLVED: '保留解消',
   OPTION_ERROR: '選択肢エラー',
+  STOPPED_OVER_LIMIT: '停止（件数超過）',
+});
+
+const LEDGER_SYNC_AUDIT_METHOD = Object.freeze({
+  MANUAL: '手動',
+  NIGHTLY: '夜間自動',
 });
 
 // UNVERIFIED 由来の保留を他の保留と区別するための定型短文（値は一切含めない）
@@ -6237,7 +6274,11 @@ function resolveLedgerSyncOptions(arg) {
     }
   }
   if (!ss && typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getActiveSpreadsheet === 'function') {
-    ss = SpreadsheetApp.getActiveSpreadsheet();
+    try {
+      ss = SpreadsheetApp.getActiveSpreadsheet();
+    } catch (_) {
+      ss = null;
+    }
   }
   const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
   const timeBudgetMs =
@@ -7752,9 +7793,13 @@ function createLedgerSyncBaselineManual(arg) {
  *   resumeCursor: string
  * }}
  */
-function runLedgerSyncManual(arg) {
-  const { ss, nowFn, timeBudgetMs, chunkSize } = resolveLedgerSyncOptions(arg);
-  const emptyResult = (reason) => ({
+/**
+ * 同期実行結果の空テンプレートを作成する（手動・夜間自動の共通フォーマット）
+ * @param {string} reason
+ * @return {Object}
+ */
+function createEmptyLedgerSyncResult(reason) {
+  return {
     executed: false,
     reason: reason,
     syncedCount: 0,
@@ -7768,14 +7813,791 @@ function runLedgerSyncManual(arg) {
     interrupted: false,
     remainingCount: 0,
     resumeCursor: '',
+  };
+}
+
+/**
+ * 事前判定結果（runLedgerSyncAnalysisReadOnly）を処理区分ごとに仕分ける（手動・夜間自動の共通処理）
+ * ※基準未作成（NO_BASELINE_MATCH / NO_BASELINE_DIFF）や要確認（NEEDS_REVIEW）は含めず、自動登録・送信しない
+ *
+ * @param {Object} analysis
+ * @return {{
+ *   resumeAfterId: string,
+ *   hasResumeCursor: boolean,
+ *   sendCandidates: Array<Object>,
+ *   unverifiedItems: Array<Object>,
+ *   convergedItems: Array<Object>,
+ *   holdItems: Array<Object>,
+ *   resolvedHoldItems: Array<Object>,
+ *   hasAnyAction: boolean
+ * }}
+ */
+function partitionLedgerSyncEvaluations(analysis) {
+  const CAT = LEDGER_SYNC_CATEGORY;
+  const resumeAfterId = analysis.metaState.resumeAfterId;
+  const hasResumeCursor = /^\d+$/.test(resumeAfterId);
+  const resumeAfterNum = hasResumeCursor ? Number(resumeAfterId) : 0;
+
+  const sendCandidatesAll = analysis.evaluations
+    .filter((e) => e.evalResult.category === CAT.SEND_PLANNED)
+    .sort((a, b) => Number(a.rowEntry.recordId) - Number(b.rowEntry.recordId));
+  const sendCandidates = hasResumeCursor
+    ? sendCandidatesAll.filter((e) => Number(e.rowEntry.recordId) > resumeAfterNum)
+    : sendCandidatesAll;
+
+  const unverifiedItems = analysis.evaluations.filter(
+    (e) => e.evalResult.category === CAT.UNVERIFIED
+  );
+  const convergedItems = analysis.evaluations.filter(
+    (e) => e.evalResult.category === CAT.BASELINE_UPDATE_CANDIDATE
+  );
+  const holdItems = analysis.evaluations.filter(
+    (e) =>
+      e.evalResult.category === CAT.HOLD_KINTONE_CHANGED ||
+      e.evalResult.category === CAT.HOLD_BOTH_CHANGED ||
+      e.evalResult.category === CAT.HOLD_RULE ||
+      e.evalResult.category === CAT.OPTION_ERROR
+  );
+  const resolvedHoldItems = analysis.evaluations.filter(
+    (e) => e.evalResult.category === CAT.UNCHANGED && e.evalResult.wasPreviouslyHeld
+  );
+
+  const hasAnyAction =
+    sendCandidates.length > 0 ||
+    unverifiedItems.length > 0 ||
+    convergedItems.length > 0 ||
+    holdItems.length > 0 ||
+    resolvedHoldItems.length > 0 ||
+    hasResumeCursor;
+
+  return {
+    resumeAfterId: resumeAfterId,
+    hasResumeCursor: hasResumeCursor,
+    sendCandidates: sendCandidates,
+    unverifiedItems: unverifiedItems,
+    convergedItems: convergedItems,
+    holdItems: holdItems,
+    resolvedHoldItems: resolvedHoldItems,
+    hasAnyAction: hasAnyAction,
+  };
+}
+
+/**
+ * 台帳→kintone 同期の共通実行本体（手動同期の YES 確認後・夜間自動同期の両方から呼ばれる）
+ * - 差分の再判定（evaluateLedgerSyncRow）、送信直前の再読取、最新 $revision 付与、
+ *   専用 PUT（putLedgerSyncRecordsToKintone、Auto-Recovery 不使用）、UNVERIFIED 保護、
+ *   270秒境界中断＆「🔒 同期メタ」L2:M2 再開カーソル保存、監査ログ追記を単一実装に統一する。
+ * - enableUi: false のとき（夜間自動）は ss.toast / ui.alert / getUi を一切呼ばない。
+ * - skipUnchangedHolds: true のとき（夜間自動）は、すでに同じ理由で保留済みの行を毎晩監査ログへ重複記録しない。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
+ * @param {Object} analysis runLedgerSyncAnalysisReadOnly の戻り値
+ * @param {Object} partitioned partitionLedgerSyncEvaluations の戻り値
+ * @param {{
+ *   executionMethod: string,
+ *   enableUi: boolean,
+ *   skipUnchangedHolds: boolean,
+ *   nowFn: function(): number,
+ *   startTimeMs: number,
+ *   timeBudgetMs: number,
+ *   chunkSize: number,
+ *   errorOut?: Object
+ * }} coreOptions
+ * @return {Object}
+ */
+function executeLedgerSyncCore(ss, analysis, partitioned, coreOptions) {
+  const opts = coreOptions || {};
+  const executionMethod = opts.executionMethod || LEDGER_SYNC_AUDIT_METHOD.MANUAL;
+  const enableUi = Boolean(opts.enableUi);
+  const skipUnchangedHolds = Boolean(opts.skipUnchangedHolds);
+  const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : () => Date.now();
+  const startTimeMs = typeof opts.startTimeMs === 'number' ? opts.startTimeMs : nowFn();
+  const timeBudgetMs =
+    Number(opts.timeBudgetMs) > 0
+      ? Number(opts.timeBudgetMs)
+      : SANTE_CONFIG.BATCH_LIMITS.TIME_BUDGET_MS || 270000;
+  const chunkSize =
+    Number(opts.chunkSize) > 0
+      ? Math.min(Number(opts.chunkSize), SANTE_CONFIG.KINTONE.BATCH_LIMIT || 100)
+      : Math.min(SANTE_CONFIG.KINTONE.BATCH_LIMIT || 100, 100);
+  const errorOut = opts.errorOut && typeof opts.errorOut === 'object' ? opts.errorOut : null;
+
+  const isTimeExceeded = () => nowFn() - startTimeMs >= timeBudgetMs;
+
+  const CAT = LEDGER_SYNC_CATEGORY;
+  const OP = LEDGER_SYNC_AUDIT_OP;
+  const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
+  const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
+
+  const {
+    resumeAfterId,
+    hasResumeCursor,
+    sendCandidates,
+    unverifiedItems,
+    convergedItems,
+    holdItems,
+    resolvedHoldItems,
+  } = partitioned;
+
+  const metaMap = new Map(analysis.metaState.metaMap);
+  const auditLogs = [];
+  let syncedCount = 0;
+  let baselineUpdatedCount = 0;
+  let unverifiedResolvedCount = 0;
+  let heldCount = 0;
+  let conflictCount = 0;
+  let optionErrorCount = 0;
+  let unverifiedCount = 0;
+  let deferredLedgerChangedCount = 0;
+  let metaDirty = false;
+  let nextResumeAfterId = hasResumeCursor ? resumeAfterId : '';
+  let nextResumeTimestamp = analysis.metaState.resumeTimestamp || '';
+
+  const runTs = () => formatLedgerSyncTimestampJst(nowFn());
+
+  // (1) UNVERIFIED の再確認（送信はせず、kintone を読み直して一致なら基準更新・不一致なら保留）
+  if (unverifiedItems.length > 0) {
+    const freshScanU = scanAllLedgerSyncRows(ss);
+    let freshKintoneU;
+    try {
+      freshKintoneU = fetchAppBRecordsByIdsFromKintone(
+        unverifiedItems.map((item) => item.rowEntry.recordId)
+      );
+    } catch (uErr) {
+      const errStatus = uErr && uErr.httpStatus ? uErr.httpStatus : 0;
+      const errCode = uErr && uErr.errorCode ? uErr.errorCode : 'READ_ERROR';
+      if (errorOut) {
+        errorOut.httpStatus = errStatus;
+        errorOut.errorCode = errCode;
+        errorOut.stage = 'UNVERIFIED_REREAD';
+      }
+      Logger.log(`[台帳同期中止] UNVERIFIED再読取失敗 HTTP=${errStatus} code=${errCode}`);
+      if (enableUi) {
+        const msg = `UNVERIFIED 再確認の kintone 読み取りに失敗しました（HTTP ${errStatus}, code: ${errCode}）。`;
+        ss.toast(msg, '⚠️ 同期中止', 8);
+      }
+      return createEmptyLedgerSyncResult('KINTONE_REREAD_ERROR');
+    }
+
+    unverifiedItems.forEach(({ rowEntry }) => {
+      const recId = rowEntry.recordId;
+      const freshRow = freshScanU.rowByIdMap.get(recId);
+      const freshRec = freshKintoneU.get(recId);
+      const curMeta = metaMap.get(recId);
+      if (!curMeta) return;
+      const ts = runTs();
+
+      if (!freshRow || !freshRec) {
+        metaMap.set(recId, {
+          ...curMeta,
+          syncedAt: ts,
+          status: LEDGER_SYNC_META_STATUS.HELD,
+          holdReason: LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON,
+        });
+        if (freshRow) {
+          applyLedgerSyncHoldWarningToCellA(
+            freshRow.sheet,
+            freshRow.rowNumber,
+            LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON
+          );
+        }
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: allFourCodesStr,
+          operation: OP.HOLD,
+          method: executionMethod,
+        });
+        heldCount++;
+        metaDirty = true;
+        return;
+      }
+
+      const kNorm = normalizeLedgerSyncFields(
+        freshRec.ourDept,
+        freshRec.ourDoctor,
+        freshRec.replyStatus,
+        freshRec.remarks
+      );
+      const lNorm = freshRow.norm;
+      const allMatch =
+        kNorm.ourDept === lNorm.ourDept &&
+        kNorm.ourDoctor === lNorm.ourDoctor &&
+        kNorm.replyStatus === lNorm.replyStatus &&
+        kNorm.remarks === lNorm.remarks;
+
+      if (allMatch) {
+        metaMap.set(recId, {
+          recordId: recId,
+          ledgerSheetName: freshRow.sheetName,
+          ourDept: kNorm.ourDept,
+          ourDoctor: kNorm.ourDoctor,
+          replyStatus: kNorm.replyStatus,
+          remarks: kNorm.remarks,
+          revision: String(freshRec.revision || ''),
+          syncedAt: ts,
+          status: LEDGER_SYNC_META_STATUS.SYNCED,
+          holdReason: '',
+        });
+        const clearedWarn = clearLedgerSyncHoldWarningFromCellA(freshRow.sheet, freshRow.rowNumber);
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: allFourCodesStr,
+          operation: OP.BASELINE_UPDATE,
+          method: executionMethod,
+        });
+        if (clearedWarn) {
+          auditLogs.push({
+            timestamp: ts,
+            recordId: recId,
+            fieldCodes: allFourCodesStr,
+            operation: OP.HOLD_RESOLVED,
+            method: executionMethod,
+          });
+        }
+        unverifiedResolvedCount++;
+        baselineUpdatedCount++;
+        metaDirty = true;
+      } else {
+        const reason = LEDGER_SYNC_UNVERIFIED_HOLD_REASON;
+        metaMap.set(recId, {
+          ...curMeta,
+          syncedAt: ts,
+          status: LEDGER_SYNC_META_STATUS.HELD,
+          holdReason: reason,
+        });
+        applyLedgerSyncHoldWarningToCellA(freshRow.sheet, freshRow.rowNumber, reason);
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: allFourCodesStr,
+          operation: OP.HOLD,
+          method: executionMethod,
+        });
+        heldCount++;
+        metaDirty = true;
+      }
+    });
+  }
+
+  // (2) 両側が同じ値に変わった行（競合にせず基準更新）
+  convergedItems.forEach(({ rowEntry, kintoneRec, evalResult }) => {
+    const recId = rowEntry.recordId;
+    const ts = runTs();
+    const wasHeld = evalResult.wasPreviouslyHeld;
+    metaMap.set(recId, {
+      recordId: recId,
+      ledgerSheetName: rowEntry.sheetName,
+      ourDept: evalResult.ledgerNorm.ourDept,
+      ourDoctor: evalResult.ledgerNorm.ourDoctor,
+      replyStatus: evalResult.ledgerNorm.replyStatus,
+      remarks: evalResult.ledgerNorm.remarks,
+      revision: kintoneRec ? String(kintoneRec.revision || '') : '',
+      syncedAt: ts,
+      status: LEDGER_SYNC_META_STATUS.SYNCED,
+      holdReason: '',
+    });
+    const clearedWarn = clearLedgerSyncHoldWarningFromCellA(rowEntry.sheet, rowEntry.rowNumber);
+    auditLogs.push({
+      timestamp: ts,
+      recordId: recId,
+      fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
+      operation: OP.BASELINE_UPDATE,
+      method: executionMethod,
+    });
+    if (wasHeld || clearedWarn) {
+      auditLogs.push({
+        timestamp: ts,
+        recordId: recId,
+        fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
+        operation: OP.HOLD_RESOLVED,
+        method: executionMethod,
+      });
+    }
+    baselineUpdatedCount++;
+    metaDirty = true;
   });
 
+  // (3) 以前の保留が解消されて変更なしに戻った行
+  resolvedHoldItems.forEach(({ rowEntry, metaEntry }) => {
+    const recId = rowEntry.recordId;
+    const ts = runTs();
+    metaMap.set(recId, {
+      ...metaEntry,
+      syncedAt: ts,
+      status: LEDGER_SYNC_META_STATUS.SYNCED,
+      holdReason: '',
+    });
+    clearLedgerSyncHoldWarningFromCellA(rowEntry.sheet, rowEntry.rowNumber);
+    auditLogs.push({
+      timestamp: ts,
+      recordId: recId,
+      fieldCodes: allFourCodesStr,
+      operation: OP.HOLD_RESOLVED,
+      method: executionMethod,
+    });
+    metaDirty = true;
+  });
+
+  // (4) 事前スキャン時点で保留・選択肢エラーの行（基準は変えず状態・A列警告・監査ログを記録）
+  holdItems.forEach(({ rowEntry, metaEntry, evalResult }) => {
+    const recId = rowEntry.recordId;
+    const nextReason = String(evalResult.reason || '').trim();
+    if (
+      skipUnchangedHolds &&
+      metaEntry &&
+      metaEntry.status === LEDGER_SYNC_META_STATUS.HELD &&
+      String(metaEntry.holdReason || '').trim() === nextReason
+    ) {
+      // 夜間自動同期: すでに同じ理由で保留済みの行は毎晩重複記録・再通知しない
+      return;
+    }
+
+    const ts = runTs();
+    if (metaEntry) {
+      metaMap.set(recId, {
+        ...metaEntry,
+        syncedAt: ts,
+        status: LEDGER_SYNC_META_STATUS.HELD,
+        holdReason: evalResult.reason,
+      });
+      metaDirty = true;
+    }
+    applyLedgerSyncHoldWarningToCellA(rowEntry.sheet, rowEntry.rowNumber, evalResult.reason);
+    let op = OP.HOLD;
+    if (evalResult.category === CAT.OPTION_ERROR) {
+      op = OP.OPTION_ERROR;
+      optionErrorCount++;
+    } else if (evalResult.category === CAT.HOLD_BOTH_CHANGED) {
+      op = OP.CONFLICT;
+      conflictCount++;
+    } else {
+      heldCount++;
+    }
+    auditLogs.push({
+      timestamp: ts,
+      recordId: recId,
+      fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
+      operation: op,
+      method: executionMethod,
+    });
+  });
+
+  // (5) 送信予定行を最大100件チャンクで再読み取り＆PUT（270秒境界で安全中断・再開対応）
+  let interrupted = false;
+  let processedSendCount = 0;
+
+  for (let offset = 0; offset < sendCandidates.length; offset += chunkSize) {
+    if (isTimeExceeded()) {
+      interrupted = true;
+      nextResumeTimestamp = runTs();
+      metaDirty = true;
+      break;
+    }
+
+    const chunkItems = sendCandidates.slice(offset, offset + chunkSize);
+    const chunkIds = chunkItems.map((item) => item.rowEntry.recordId);
+
+    // 送る直前に台帳と kintone を再読み取り
+    const freshScan = scanAllLedgerSyncRows(ss);
+    let freshKintoneMap;
+    try {
+      freshKintoneMap = fetchAppBRecordsByIdsFromKintone(chunkIds);
+    } catch (rereadErr) {
+      const errStatus = rereadErr && rereadErr.httpStatus ? rereadErr.httpStatus : 0;
+      const errCode = rereadErr && rereadErr.errorCode ? rereadErr.errorCode : 'READ_ERROR';
+      if (errorOut) {
+        errorOut.httpStatus = errStatus;
+        errorOut.errorCode = errCode;
+        errorOut.stage = 'PRE_PUT_REREAD';
+      }
+      Logger.log(`[台帳同期中止] 送信直前再読取失敗 HTTP=${errStatus} code=${errCode}`);
+      if (metaDirty) {
+        writeSyncMetaRecordsAndCursor(ss, metaMap, nextResumeAfterId, nextResumeTimestamp);
+      }
+      appendSyncAuditLogRows(ss, auditLogs);
+      if (enableUi) {
+        ss.toast(
+          `送信直前の kintone 読み取りに失敗したため中断しました（HTTP ${errStatus}, code: ${errCode}）。`,
+          '⚠️ 同期中断',
+          8
+        );
+      }
+      return {
+        executed: true,
+        reason: 'KINTONE_REREAD_ERROR',
+        syncedCount: syncedCount,
+        baselineUpdatedCount: baselineUpdatedCount,
+        unverifiedResolvedCount: unverifiedResolvedCount,
+        heldCount: heldCount,
+        conflictCount: conflictCount,
+        optionErrorCount: optionErrorCount,
+        unverifiedCount: unverifiedCount,
+        deferredLedgerChangedCount: deferredLedgerChangedCount,
+        interrupted: true,
+        remainingCount: sendCandidates.length - processedSendCount,
+        resumeCursor: nextResumeAfterId,
+      };
+    }
+
+    const putEntries = [];
+
+    chunkItems.forEach((origItem) => {
+      const recId = origItem.rowEntry.recordId;
+      const freshRow = freshScan.rowByIdMap.get(recId);
+      const curMeta = metaMap.get(recId) || null;
+      const freshKintone = freshKintoneMap.get(recId) || null;
+      const ts = runTs();
+
+      // 台帳行が消えた・重複IDになった
+      if (!freshRow) {
+        if (curMeta) {
+          metaMap.set(recId, {
+            ...curMeta,
+            syncedAt: ts,
+            status: LEDGER_SYNC_META_STATUS.HELD,
+            holdReason: '送信直前に台帳行が確認不可またはID重複',
+          });
+          metaDirty = true;
+        }
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: allFourCodesStr,
+          operation: OP.HOLD,
+          method: executionMethod,
+        });
+        heldCount++;
+        return;
+      }
+
+      // 台帳の値がプレビュー/確認時から変わっていた場合は今回送らず次回へ回す
+      const origNorm = origItem.evalResult.ledgerNorm;
+      const freshNorm = freshRow.norm;
+      const ledgerChangedSincePreview =
+        freshNorm.ourDept !== origNorm.ourDept ||
+        freshNorm.ourDoctor !== origNorm.ourDoctor ||
+        freshNorm.replyStatus !== origNorm.replyStatus ||
+        freshNorm.remarks !== origNorm.remarks;
+      if (ledgerChangedSincePreview) {
+        deferredLedgerChangedCount++;
+        return;
+      }
+
+      // 最新 kintone 値で 1-7 ルールを再判定
+      const reEval = evaluateLedgerSyncRow(freshRow, curMeta, freshKintone);
+      if (reEval.category === CAT.BASELINE_UPDATE_CANDIDATE) {
+        metaMap.set(recId, {
+          recordId: recId,
+          ledgerSheetName: freshRow.sheetName,
+          ourDept: freshNorm.ourDept,
+          ourDoctor: freshNorm.ourDoctor,
+          replyStatus: freshNorm.replyStatus,
+          remarks: freshNorm.remarks,
+          revision: freshKintone ? String(freshKintone.revision || '') : '',
+          syncedAt: ts,
+          status: LEDGER_SYNC_META_STATUS.SYNCED,
+          holdReason: '',
+        });
+        const clearedWarn = clearLedgerSyncHoldWarningFromCellA(freshRow.sheet, freshRow.rowNumber);
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
+          operation: OP.BASELINE_UPDATE,
+          method: executionMethod,
+        });
+        if (reEval.wasPreviouslyHeld || clearedWarn) {
+          auditLogs.push({
+            timestamp: ts,
+            recordId: recId,
+            fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
+            operation: OP.HOLD_RESOLVED,
+            method: executionMethod,
+          });
+        }
+        baselineUpdatedCount++;
+        metaDirty = true;
+        return;
+      }
+
+      if (reEval.category !== CAT.SEND_PLANNED) {
+        // 送信直前に kintone 側変更・競合・レコード消失・選択肢エラー等が発生 → 送信せず保留
+        if (curMeta) {
+          metaMap.set(recId, {
+            ...curMeta,
+            syncedAt: ts,
+            status: LEDGER_SYNC_META_STATUS.HELD,
+            holdReason: reEval.reason,
+          });
+          metaDirty = true;
+        }
+        applyLedgerSyncHoldWarningToCellA(freshRow.sheet, freshRow.rowNumber, reEval.reason);
+        let op = OP.HOLD;
+        if (reEval.category === CAT.HOLD_BOTH_CHANGED || reEval.category === CAT.HOLD_KINTONE_CHANGED) {
+          op = OP.CONFLICT;
+          conflictCount++;
+        } else if (reEval.category === CAT.OPTION_ERROR) {
+          op = OP.OPTION_ERROR;
+          optionErrorCount++;
+        } else {
+          heldCount++;
+        }
+        auditLogs.push({
+          timestamp: ts,
+          recordId: recId,
+          fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
+          operation: op,
+          method: executionMethod,
+        });
+        return;
+      }
+
+      // 送信ペイロード構築: L・M・R は1つでも変われば3項目まとめて送信、N は別扱い
+      const recordPayload = {};
+      const sentFieldCodes = [];
+      if (reEval.sendLmr) {
+        recordPayload[fc.OUR_DEPT] = { value: freshNorm.ourDept };
+        recordPayload[fc.OUR_DOCTOR] = { value: freshNorm.ourDoctor };
+        recordPayload[fc.REMARKS] = { value: freshNorm.remarks };
+        sentFieldCodes.push(fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REMARKS);
+      }
+      if (reEval.sendReplyStatus) {
+        recordPayload[fc.REPLY_STATUS] = { value: freshNorm.replyStatus };
+        sentFieldCodes.push(fc.REPLY_STATUS);
+      }
+
+      putEntries.push({
+        recordId: recId,
+        freshRow: freshRow,
+        curMeta: curMeta,
+        freshNorm: freshNorm,
+        wasPreviouslyHeld: reEval.wasPreviouslyHeld,
+        sentFieldCodes: sentFieldCodes,
+        payload: {
+          id: recId,
+          revision: String(freshKintone.revision || ''),
+          record: recordPayload,
+        },
+      });
+    });
+
+    if (putEntries.length > 0) {
+      const putRes = putLedgerSyncRecordsToKintone(putEntries.map((p) => p.payload));
+      const ts = runTs();
+
+      if (putRes.ok) {
+        const revMap = new Map();
+        (putRes.records || []).forEach((r) => {
+          if (r && r.id !== undefined && r.revision !== undefined && String(r.revision).trim() !== '') {
+            revMap.set(String(r.id).trim(), String(r.revision).trim());
+          }
+        });
+        const missingRevIds = putEntries
+          .map((p) => p.recordId)
+          .filter((id) => !revMap.has(id));
+        if (missingRevIds.length > 0) {
+          try {
+            const refetched = fetchAppBRecordsByIdsFromKintone(missingRevIds);
+            refetched.forEach((rec, id) => {
+              if (rec && rec.revision) {
+                revMap.set(id, String(rec.revision));
+              }
+            });
+          } catch (_) {
+            // 再取得に失敗しても送信成功済みの値で基準を更新し、revisionは空で記録
+          }
+        }
+
+        putEntries.forEach((entry) => {
+          metaMap.set(entry.recordId, {
+            recordId: entry.recordId,
+            ledgerSheetName: entry.freshRow.sheetName,
+            ourDept: entry.freshNorm.ourDept,
+            ourDoctor: entry.freshNorm.ourDoctor,
+            replyStatus: entry.freshNorm.replyStatus,
+            remarks: entry.freshNorm.remarks,
+            revision: revMap.get(entry.recordId) || '',
+            syncedAt: ts,
+            status: LEDGER_SYNC_META_STATUS.SYNCED,
+            holdReason: '',
+          });
+          const clearedWarn = clearLedgerSyncHoldWarningFromCellA(
+            entry.freshRow.sheet,
+            entry.freshRow.rowNumber
+          );
+          auditLogs.push({
+            timestamp: ts,
+            recordId: entry.recordId,
+            fieldCodes: entry.sentFieldCodes.join(','),
+            operation: OP.SEND,
+            method: executionMethod,
+          });
+          if (entry.wasPreviouslyHeld || clearedWarn) {
+            auditLogs.push({
+              timestamp: ts,
+              recordId: entry.recordId,
+              fieldCodes: entry.sentFieldCodes.join(','),
+              operation: OP.HOLD_RESOLVED,
+              method: executionMethod,
+            });
+          }
+          syncedCount++;
+          metaDirty = true;
+        });
+      } else if (putRes.outcomeType === 'UNVERIFIED') {
+        const reason = `送信結果未確認（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
+        putEntries.forEach((entry) => {
+          if (entry.curMeta) {
+            metaMap.set(entry.recordId, {
+              ...entry.curMeta,
+              syncedAt: ts,
+              status: LEDGER_SYNC_META_STATUS.UNVERIFIED,
+              holdReason: reason,
+            });
+            metaDirty = true;
+          }
+          applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
+          auditLogs.push({
+            timestamp: ts,
+            recordId: entry.recordId,
+            fieldCodes: entry.sentFieldCodes.join(','),
+            operation: OP.UNVERIFIED,
+            method: executionMethod,
+          });
+          unverifiedCount++;
+        });
+        Logger.log(
+          `[台帳同期UNVERIFIED] count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
+        );
+      } else if (putRes.outcomeType === 'CONFLICT') {
+        const reason = `kintoneリビジョン競合（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
+        putEntries.forEach((entry) => {
+          if (entry.curMeta) {
+            metaMap.set(entry.recordId, {
+              ...entry.curMeta,
+              syncedAt: ts,
+              status: LEDGER_SYNC_META_STATUS.HELD,
+              holdReason: reason,
+            });
+            metaDirty = true;
+          }
+          applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
+          auditLogs.push({
+            timestamp: ts,
+            recordId: entry.recordId,
+            fieldCodes: entry.sentFieldCodes.join(','),
+            operation: OP.CONFLICT,
+            method: executionMethod,
+          });
+          conflictCount++;
+        });
+        Logger.log(
+          `[台帳同期競合] count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
+        );
+      } else {
+        // OPTION_ERROR またはその他 4xx SEND_ERROR: 項目を外した再送も1件ずつの自動再送もしない
+        const errIndexSet = new Set(putRes.errorRecordIndices || []);
+        const isOptionErr = putRes.outcomeType === 'OPTION_ERROR';
+        putEntries.forEach((entry, idx) => {
+          const isIdentifiedOptionErr =
+            isOptionErr && (errIndexSet.size === 0 || errIndexSet.has(idx));
+          const reason = isIdentifiedOptionErr
+            ? `kintone選択肢エラー（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`
+            : `kintone送信エラー（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
+          if (entry.curMeta) {
+            metaMap.set(entry.recordId, {
+              ...entry.curMeta,
+              syncedAt: ts,
+              status: LEDGER_SYNC_META_STATUS.HELD,
+              holdReason: reason,
+            });
+            metaDirty = true;
+          }
+          applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
+          auditLogs.push({
+            timestamp: ts,
+            recordId: entry.recordId,
+            fieldCodes:
+              (putRes.errorFields && putRes.errorFields.length > 0 && isIdentifiedOptionErr
+                ? putRes.errorFields.join(',')
+                : entry.sentFieldCodes.join(',')),
+            operation: isIdentifiedOptionErr ? OP.OPTION_ERROR : OP.HOLD,
+            method: executionMethod,
+          });
+          if (isIdentifiedOptionErr) {
+            optionErrorCount++;
+          } else {
+            heldCount++;
+          }
+        });
+        Logger.log(
+          `[台帳同期エラー保留] type=${putRes.outcomeType} count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
+        );
+      }
+    }
+
+    processedSendCount += chunkItems.length;
+    const lastIdInChunk = chunkItems[chunkItems.length - 1].rowEntry.recordId;
+    nextResumeAfterId = lastIdInChunk;
+
+    // チャンク完了後に 270秒 経過していれば残りチャンクを残して安全中断
+    if (offset + chunkSize < sendCandidates.length && isTimeExceeded()) {
+      interrupted = true;
+      nextResumeTimestamp = runTs();
+      metaDirty = true;
+      break;
+    }
+  }
+
+  const remainingCount = sendCandidates.length - processedSendCount;
+  if (!interrupted) {
+    nextResumeAfterId = '';
+    nextResumeTimestamp = '';
+    if (hasResumeCursor) {
+      metaDirty = true;
+    }
+  }
+
+  if (metaDirty) {
+    writeSyncMetaRecordsAndCursor(ss, metaMap, nextResumeAfterId, nextResumeTimestamp);
+  }
+  appendSyncAuditLogRows(ss, auditLogs);
+
+  if (enableUi) {
+    const doneSummary = interrupted
+      ? `270秒安全上限のため途中保存して中断しました（今回送信 ${syncedCount}件 / 残り ${remainingCount}件）。もう一度同じメニューを実行すると続きから再開します。`
+      : `手動同期完了: 送信 ${syncedCount}件 / 基準更新 ${baselineUpdatedCount}件 / 保留 ${heldCount}件 / 競合 ${conflictCount}件 / 選択肢エラー ${optionErrorCount}件 / UNVERIFIED ${unverifiedCount}件` +
+        (deferredLedgerChangedCount > 0 ? ` / 確認中変更で次回回し ${deferredLedgerChangedCount}件` : '');
+    ss.toast(doneSummary, interrupted ? '⏳ 台帳同期中断（再開可）' : '🔄 台帳同期完了', 10);
+  }
+
+  return {
+    executed: true,
+    reason: interrupted ? 'INTERRUPTED_TIME_BUDGET' : 'OK',
+    syncedCount: syncedCount,
+    baselineUpdatedCount: baselineUpdatedCount,
+    unverifiedResolvedCount: unverifiedResolvedCount,
+    heldCount: heldCount,
+    conflictCount: conflictCount,
+    optionErrorCount: optionErrorCount,
+    unverifiedCount: unverifiedCount,
+    deferredLedgerChangedCount: deferredLedgerChangedCount,
+    interrupted: interrupted,
+    remainingCount: remainingCount,
+    resumeCursor: nextResumeAfterId,
+  };
+}
+
+function runLedgerSyncManual(arg) {
+  const { ss, nowFn, timeBudgetMs, chunkSize } = resolveLedgerSyncOptions(arg);
+
   if (!ss) {
-    return emptyResult('NO_SPREADSHEET');
+    return createEmptyLedgerSyncResult('NO_SPREADSHEET');
   }
 
   const startTimeMs = nowFn();
-  const isTimeExceeded = () => nowFn() - startTimeMs >= timeBudgetMs;
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
@@ -7784,7 +8606,7 @@ function runLedgerSyncManual(arg) {
       '⏳ 処理中',
       5
     );
-    return emptyResult('LOCK_BUSY');
+    return createEmptyLedgerSyncResult('LOCK_BUSY');
   }
 
   try {
@@ -7795,7 +8617,7 @@ function runLedgerSyncManual(arg) {
         '⚠️ 同期中止',
         6
       );
-      return emptyResult('UI_UNAVAILABLE');
+      return createEmptyLedgerSyncResult('UI_UNAVAILABLE');
     }
 
     const analysis = runLedgerSyncAnalysisReadOnly(ss);
@@ -7803,52 +8625,23 @@ function runLedgerSyncManual(arg) {
       const errMsg = `kintone の読み取りに失敗したため、手動同期を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。何も書き込んでいません。`;
       Logger.log(`[台帳同期中止] 事前読取失敗 HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
       ui.alert('🔄 台帳→kintone手動同期', errMsg, ui.ButtonSet.OK);
-      return emptyResult('KINTONE_READ_ERROR');
+      return createEmptyLedgerSyncResult('KINTONE_READ_ERROR');
     }
 
-    const CAT = LEDGER_SYNC_CATEGORY;
-    const OP = LEDGER_SYNC_AUDIT_OP;
-    const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
-    const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
-    const resumeAfterId = analysis.metaState.resumeAfterId;
-    const hasResumeCursor = /^\d+$/.test(resumeAfterId);
-    const resumeAfterNum = hasResumeCursor ? Number(resumeAfterId) : 0;
-
-    const sendCandidatesAll = analysis.evaluations
-      .filter((e) => e.evalResult.category === CAT.SEND_PLANNED)
-      .sort((a, b) => Number(a.rowEntry.recordId) - Number(b.rowEntry.recordId));
-    const sendCandidates = hasResumeCursor
-      ? sendCandidatesAll.filter((e) => Number(e.rowEntry.recordId) > resumeAfterNum)
-      : sendCandidatesAll;
-
-    const unverifiedItems = analysis.evaluations.filter(
-      (e) => e.evalResult.category === CAT.UNVERIFIED
-    );
-    const convergedItems = analysis.evaluations.filter(
-      (e) => e.evalResult.category === CAT.BASELINE_UPDATE_CANDIDATE
-    );
-    const holdItems = analysis.evaluations.filter(
-      (e) =>
-        e.evalResult.category === CAT.HOLD_KINTONE_CHANGED ||
-        e.evalResult.category === CAT.HOLD_BOTH_CHANGED ||
-        e.evalResult.category === CAT.HOLD_RULE ||
-        e.evalResult.category === CAT.OPTION_ERROR
-    );
-    const resolvedHoldItems = analysis.evaluations.filter(
-      (e) => e.evalResult.category === CAT.UNCHANGED && e.evalResult.wasPreviouslyHeld
-    );
-
-    const hasAnyAction =
-      sendCandidates.length > 0 ||
-      unverifiedItems.length > 0 ||
-      convergedItems.length > 0 ||
-      holdItems.length > 0 ||
-      resolvedHoldItems.length > 0 ||
-      hasResumeCursor;
+    const partitioned = partitionLedgerSyncEvaluations(analysis);
+    const {
+      resumeAfterId,
+      hasResumeCursor,
+      sendCandidates,
+      unverifiedItems,
+      convergedItems,
+      holdItems,
+      hasAnyAction,
+    } = partitioned;
 
     if (!hasAnyAction) {
       ss.toast('同期または状態更新が必要な行はありませんでした。', 'ℹ️ 台帳→kintone同期', 5);
-      return emptyResult('NO_ACTION_NEEDED');
+      return createEmptyLedgerSyncResult('NO_ACTION_NEEDED');
     }
 
     const promptLines = [
@@ -7876,635 +8669,448 @@ function runLedgerSyncManual(arg) {
     } catch (_) {
       Logger.log('[台帳同期中止] 確認画面の表示中に例外が発生しました。');
       ss.toast('確認画面の表示に失敗したため、手動同期を中止しました。', '⚠️ 同期中止', 6);
-      return emptyResult('ALERT_ERROR');
+      return createEmptyLedgerSyncResult('ALERT_ERROR');
     }
 
     if (response !== ui.Button.YES) {
       ss.toast('台帳→kintone手動同期をキャンセルしました（何も送信していません）。', 'ℹ️ キャンセル', 5);
-      return emptyResult('CANCELLED');
+      return createEmptyLedgerSyncResult('CANCELLED');
     }
 
-    const metaMap = new Map(analysis.metaState.metaMap);
-    const auditLogs = [];
-    let syncedCount = 0;
-    let baselineUpdatedCount = 0;
-    let unverifiedResolvedCount = 0;
-    let heldCount = 0;
-    let conflictCount = 0;
-    let optionErrorCount = 0;
-    let unverifiedCount = 0;
-    let deferredLedgerChangedCount = 0;
-    let metaDirty = false;
-    let nextResumeAfterId = hasResumeCursor ? resumeAfterId : '';
-    let nextResumeTimestamp = analysis.metaState.resumeTimestamp || '';
+    return executeLedgerSyncCore(ss, analysis, partitioned, {
+      executionMethod: LEDGER_SYNC_AUDIT_METHOD.MANUAL,
+      enableUi: true,
+      skipUnchangedHolds: false,
+      nowFn: nowFn,
+      startTimeMs: startTimeMs,
+      timeBudgetMs: timeBudgetMs,
+      chunkSize: chunkSize,
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
 
-    const runTs = () => formatLedgerSyncTimestampJst(nowFn());
+// ============================================================================
+// 🌙 台帳→kintone 夜間自動同期（毎日1時台・件数上限・応答本文非出力Slack通知・ON/OFF）
+// ============================================================================
 
-    // (1) UNVERIFIED の再確認（送信はせず、kintone を読み直して一致なら基準更新・不一致なら保留）
-    if (unverifiedItems.length > 0) {
-      const freshScanU = scanAllLedgerSyncRows(ss);
-      let freshKintoneU;
-      try {
-        freshKintoneU = fetchAppBRecordsByIdsFromKintone(
-          unverifiedItems.map((item) => item.rowEntry.recordId)
-        );
-      } catch (uErr) {
-        const msg = `UNVERIFIED 再確認の kintone 読み取りに失敗しました（HTTP ${uErr.httpStatus || 0}, code: ${uErr.errorCode || 'READ_ERROR'}）。`;
-        Logger.log(`[台帳同期中止] UNVERIFIED再読取失敗 HTTP=${uErr.httpStatus || 0} code=${uErr.errorCode || 'READ_ERROR'}`);
-        ss.toast(msg, '⚠️ 同期中止', 8);
-        return emptyResult('KINTONE_REREAD_ERROR');
-      }
+/**
+ * 夜間自動同期専用の安全な Slack 通知関数
+ * - 既存の sendSlackNotification は変更せず、エラー時も応答本文（responseText）・スタック・PHI を
+ *   ログにも Slack にも一切出力しない。
+ * - 件数と状態のみを送る前提で呼び出すこと。
+ *
+ * @param {string} title
+ * @param {string} message
+ * @param {'INFO'|'SUCCESS'|'WARNING'|'ERROR'} level
+ * @param {Object=} extraFields
+ * @return {boolean}
+ */
+function sendLedgerSyncNightlySlackSafe(title, message, level, extraFields) {
+  let slackWebhookUrl = '';
+  try {
+    const cfg = getSecretConfig();
+    slackWebhookUrl = cfg && cfg.slackWebhookUrl ? String(cfg.slackWebhookUrl).trim() : '';
+  } catch (_) {
+    Logger.log('[台帳夜間同期Slack通知スキップ] 設定読取エラー');
+    return false;
+  }
 
-      unverifiedItems.forEach(({ rowEntry }) => {
-        const recId = rowEntry.recordId;
-        const freshRow = freshScanU.rowByIdMap.get(recId);
-        const freshRec = freshKintoneU.get(recId);
-        const curMeta = metaMap.get(recId);
-        if (!curMeta) return;
-        const ts = runTs();
+  if (!slackWebhookUrl) {
+    Logger.log(
+      `[台帳夜間同期Slack通知スキップ(URL未設定)] [${level || 'INFO'}] ${title} (length: ${String(message || '').length})`
+    );
+    return false;
+  }
 
-        if (!freshRow || !freshRec) {
-          metaMap.set(recId, {
-            ...curMeta,
-            syncedAt: ts,
-            status: LEDGER_SYNC_META_STATUS.HELD,
-            holdReason: LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON,
-          });
-          if (freshRow) {
-            applyLedgerSyncHoldWarningToCellA(
-              freshRow.sheet,
-              freshRow.rowNumber,
-              LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON
-            );
-          }
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: allFourCodesStr,
-            operation: OP.HOLD,
-            method: '手動',
-          });
-          heldCount++;
-          metaDirty = true;
-          return;
-        }
+  const levelMap = {
+    INFO: { emoji: 'ℹ️', color: '#2eb886' },
+    SUCCESS: { emoji: '✅', color: '#2eb886' },
+    WARNING: { emoji: '⚠️', color: '#daa038' },
+    ERROR: { emoji: '🚨', color: '#e01e5a' },
+  };
+  const badge = levelMap[level] || levelMap.INFO;
 
-        const kNorm = normalizeLedgerSyncFields(
-          freshRec.ourDept,
-          freshRec.ourDoctor,
-          freshRec.replyStatus,
-          freshRec.remarks
-        );
-        const lNorm = freshRow.norm;
-        const allMatch =
-          kNorm.ourDept === lNorm.ourDept &&
-          kNorm.ourDoctor === lNorm.ourDoctor &&
-          kNorm.replyStatus === lNorm.replyStatus &&
-          kNorm.remarks === lNorm.remarks;
-
-        if (allMatch) {
-          metaMap.set(recId, {
-            recordId: recId,
-            ledgerSheetName: freshRow.sheetName,
-            ourDept: kNorm.ourDept,
-            ourDoctor: kNorm.ourDoctor,
-            replyStatus: kNorm.replyStatus,
-            remarks: kNorm.remarks,
-            revision: String(freshRec.revision || ''),
-            syncedAt: ts,
-            status: LEDGER_SYNC_META_STATUS.SYNCED,
-            holdReason: '',
-          });
-          const clearedWarn = clearLedgerSyncHoldWarningFromCellA(freshRow.sheet, freshRow.rowNumber);
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: allFourCodesStr,
-            operation: OP.BASELINE_UPDATE,
-            method: '手動',
-          });
-          if (clearedWarn) {
-            auditLogs.push({
-              timestamp: ts,
-              recordId: recId,
-              fieldCodes: allFourCodesStr,
-              operation: OP.HOLD_RESOLVED,
-              method: '手動',
-            });
-          }
-          unverifiedResolvedCount++;
-          baselineUpdatedCount++;
-          metaDirty = true;
-        } else {
-          const reason = LEDGER_SYNC_UNVERIFIED_HOLD_REASON;
-          metaMap.set(recId, {
-            ...curMeta,
-            syncedAt: ts,
-            status: LEDGER_SYNC_META_STATUS.HELD,
-            holdReason: reason,
-          });
-          applyLedgerSyncHoldWarningToCellA(freshRow.sheet, freshRow.rowNumber, reason);
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: allFourCodesStr,
-            operation: OP.HOLD,
-            method: '手動',
-          });
-          heldCount++;
-          metaDirty = true;
-        }
+  const fields = [];
+  if (extraFields && typeof extraFields === 'object') {
+    Object.keys(extraFields).forEach((k) => {
+      fields.push({
+        title: k,
+        value: String(extraFields[k]),
+        short: true,
       });
+    });
+  }
+
+  const payload = {
+    text: `${badge.emoji} *${SANTE_CONFIG.SYSTEM_NAME}*\n*${title}*`,
+    attachments: [
+      {
+        color: badge.color,
+        text: String(message || ''),
+        fields: fields,
+        footer: `SANTE-BRIDGE v${SANTE_CONFIG.VERSION} | ${formatDateTimeNow()}`,
+      },
+    ],
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(slackWebhookUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true,
+    });
+    const code = response.getResponseCode();
+    if (code < 200 || code >= 300) {
+      // 応答本文（getContentText）は絶対にログへ出力しない
+      Logger.log(`[台帳夜間同期Slack通知エラー] HTTP ${code}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    const errName = err && err.name ? String(err.name) : 'Error';
+    Logger.log(`[台帳夜間同期Slack通知例外] ${errName}`);
+    return false;
+  }
+}
+
+/**
+ * 毎日1時台の定期トリガーから呼び出される台帳→kintone 夜間自動同期エントリポイント
+ * - UI（SpreadsheetApp.getUi / ui.alert / ss.toast）を一切使用しない
+ * - LockService.getScriptLock() を取得し、取れなければ何もせず見送り通知、必ず finally で解放する
+ * - 送信予定（カーソル以降）が SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT を超えた場合は
+ *   1件も送らず、台帳・kintone・同期メタを変更せず「停止（件数超過）」として終了・通知する
+ * - 基準未作成行は自動登録も送信もしない
+ * - 270秒超過時は L2:M2 へ再開位置を保存して終了（続き用トリガーは作成せず翌日夜間に再開）
+ * - 知らせることがある夜だけ Slack へ件数・状態のみ通知する（値・レコードID・PHI・応答本文は一切出力しない）
+ *
+ * @param {*=} arg GAS時間トリガーイベントまたはテスト用 options
+ * @return {Object}
+ */
+function runScheduledLedgerSyncNightly(arg) {
+  const { ss, nowFn, timeBudgetMs, chunkSize } = resolveLedgerSyncOptions(arg);
+  const maxSendCount =
+    SANTE_CONFIG.LEDGER_SYNC && Number(SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT) > 0
+      ? Number(SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT)
+      : 20;
+
+  if (!ss) {
+    Logger.log('[台帳夜間自動同期中止] アクティブなスプレッドシートを取得できませんでした。');
+    sendLedgerSyncNightlySlackSafe(
+      '台帳→kintone 夜間自動同期: 中止（スプレッドシート取得不可）',
+      'スプレッドシートを取得できなかったため、今回の夜間自動同期を中止しました（何も書き込んでいません）。',
+      'ERROR',
+      { 状態: 'スプレッドシート取得不可' }
+    );
+    return {
+      ...createEmptyLedgerSyncResult('NO_SPREADSHEET'),
+      notified: true,
+    };
+  }
+
+  const startTimeMs = nowFn();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('[台帳夜間自動同期見送り] ロック使用中のため見送り');
+    sendLedgerSyncNightlySlackSafe(
+      '台帳→kintone 夜間自動同期: ロック使用中のため見送り',
+      '別の処理が一括実行または同期を実行中のため、今回の夜間自動同期は見送りました（何も送信・更新していません）。',
+      'WARNING',
+      { 状態: 'ロック使用中のため見送り' }
+    );
+    return {
+      ...createEmptyLedgerSyncResult('LOCK_BUSY'),
+      notified: true,
+    };
+  }
+
+  try {
+    const analysis = runLedgerSyncAnalysisReadOnly(ss);
+    if (!analysis.ok) {
+      Logger.log(
+        `[台帳夜間自動同期中止] kintone事前読取失敗 HTTP=${analysis.httpStatus} code=${analysis.errorCode}`
+      );
+      sendLedgerSyncNightlySlackSafe(
+        '台帳→kintone 夜間自動同期: kintone読み取り失敗',
+        'kintone の読み取りに失敗したため、今回の夜間自動同期を中止しました（何も書き込んでいません）。',
+        'ERROR',
+        {
+          状態: 'kintone読み取り失敗',
+          HTTPステータス: String(analysis.httpStatus || 0),
+          エラーコード: String(analysis.errorCode || 'READ_ERROR'),
+        }
+      );
+      return {
+        ...createEmptyLedgerSyncResult('KINTONE_READ_ERROR'),
+        notified: true,
+      };
     }
 
-    // (2) 両側が同じ値に変わった行（競合にせず基準更新）
-    convergedItems.forEach(({ rowEntry, kintoneRec, evalResult }) => {
-      const recId = rowEntry.recordId;
-      const ts = runTs();
-      const wasHeld = evalResult.wasPreviouslyHeld;
-      metaMap.set(recId, {
-        recordId: recId,
-        ledgerSheetName: rowEntry.sheetName,
-        ourDept: evalResult.ledgerNorm.ourDept,
-        ourDoctor: evalResult.ledgerNorm.ourDoctor,
-        replyStatus: evalResult.ledgerNorm.replyStatus,
-        remarks: evalResult.ledgerNorm.remarks,
-        revision: kintoneRec ? String(kintoneRec.revision || '') : '',
-        syncedAt: ts,
-        status: LEDGER_SYNC_META_STATUS.SYNCED,
-        holdReason: '',
-      });
-      const clearedWarn = clearLedgerSyncHoldWarningFromCellA(rowEntry.sheet, rowEntry.rowNumber);
-      auditLogs.push({
-        timestamp: ts,
-        recordId: recId,
-        fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
-        operation: OP.BASELINE_UPDATE,
-        method: '手動',
-      });
-      if (wasHeld || clearedWarn) {
-        auditLogs.push({
+    const partitioned = partitionLedgerSyncEvaluations(analysis);
+
+    // 1-3. 安全装置: カーソルより後ろの送信予定件数が上限を超えた場合は 1件も送らず停止
+    if (partitioned.sendCandidates.length > maxSendCount) {
+      const plannedCount = partitioned.sendCandidates.length;
+      const ts = formatLedgerSyncTimestampJst(nowFn());
+      Logger.log(
+        `[台帳夜間自動同期停止] 件数超過 planned=${plannedCount} max=${maxSendCount}`
+      );
+      appendSyncAuditLogRows(ss, [
+        {
           timestamp: ts,
-          recordId: recId,
-          fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
-          operation: OP.HOLD_RESOLVED,
-          method: '手動',
-        });
-      }
-      baselineUpdatedCount++;
-      metaDirty = true;
-    });
-
-    // (3) 以前の保留が解消されて変更なしに戻った行
-    resolvedHoldItems.forEach(({ rowEntry, metaEntry }) => {
-      const recId = rowEntry.recordId;
-      const ts = runTs();
-      metaMap.set(recId, {
-        ...metaEntry,
-        syncedAt: ts,
-        status: LEDGER_SYNC_META_STATUS.SYNCED,
-        holdReason: '',
-      });
-      clearLedgerSyncHoldWarningFromCellA(rowEntry.sheet, rowEntry.rowNumber);
-      auditLogs.push({
-        timestamp: ts,
-        recordId: recId,
-        fieldCodes: allFourCodesStr,
-        operation: OP.HOLD_RESOLVED,
-        method: '手動',
-      });
-      metaDirty = true;
-    });
-
-    // (4) 事前スキャン時点で保留・選択肢エラーの行（基準は変えず状態・A列警告・監査ログを記録）
-    holdItems.forEach(({ rowEntry, metaEntry, evalResult }) => {
-      const recId = rowEntry.recordId;
-      const ts = runTs();
-      if (metaEntry) {
-        metaMap.set(recId, {
-          ...metaEntry,
-          syncedAt: ts,
-          status: LEDGER_SYNC_META_STATUS.HELD,
-          holdReason: evalResult.reason,
-        });
-        metaDirty = true;
-      }
-      applyLedgerSyncHoldWarningToCellA(rowEntry.sheet, rowEntry.rowNumber, evalResult.reason);
-      let op = OP.HOLD;
-      if (evalResult.category === CAT.OPTION_ERROR) {
-        op = OP.OPTION_ERROR;
-        optionErrorCount++;
-      } else if (evalResult.category === CAT.HOLD_BOTH_CHANGED) {
-        op = OP.CONFLICT;
-        conflictCount++;
-      } else {
-        heldCount++;
-      }
-      auditLogs.push({
-        timestamp: ts,
-        recordId: recId,
-        fieldCodes: evalResult.fieldCodes.join(',') || allFourCodesStr,
-        operation: op,
-        method: '手動',
-      });
-    });
-
-    // (5) 送信予定行を最大100件チャンクで再読み取り＆PUT（270秒境界で安全中断・再開対応）
-    let interrupted = false;
-    let processedSendCount = 0;
-
-    for (let offset = 0; offset < sendCandidates.length; offset += chunkSize) {
-      if (isTimeExceeded()) {
-        interrupted = true;
-        nextResumeTimestamp = runTs();
-        metaDirty = true;
-        break;
-      }
-
-      const chunkItems = sendCandidates.slice(offset, offset + chunkSize);
-      const chunkIds = chunkItems.map((item) => item.rowEntry.recordId);
-
-      // 送る直前に台帳と kintone を再読み取り
-      const freshScan = scanAllLedgerSyncRows(ss);
-      let freshKintoneMap;
-      try {
-        freshKintoneMap = fetchAppBRecordsByIdsFromKintone(chunkIds);
-      } catch (rereadErr) {
-        Logger.log(
-          `[台帳同期中止] 送信直前再読取失敗 HTTP=${rereadErr.httpStatus || 0} code=${rereadErr.errorCode || 'READ_ERROR'}`
-        );
-        if (metaDirty) {
-          writeSyncMetaRecordsAndCursor(ss, metaMap, nextResumeAfterId, nextResumeTimestamp);
+          recordId: '-',
+          fieldCodes: '-',
+          operation: LEDGER_SYNC_AUDIT_OP.STOPPED_OVER_LIMIT,
+          method: LEDGER_SYNC_AUDIT_METHOD.NIGHTLY,
+        },
+      ]);
+      sendLedgerSyncNightlySlackSafe(
+        '台帳→kintone 夜間自動同期: 停止（件数超過）',
+        `送信予定件数が夜間自動同期の上限（${maxSendCount}件）を超えたため、1件も送信せずに停止しました（kintone・台帳・同期メタは変更していません）。差分プレビューを確認のうえ手動同期してください。`,
+        'WARNING',
+        {
+          状態: '停止（件数超過）',
+          送信予定件数: `${plannedCount}件`,
+          上限件数: `${maxSendCount}件`,
         }
-        appendSyncAuditLogRows(ss, auditLogs);
-        ss.toast(
-          `送信直前の kintone 読み取りに失敗したため中断しました（HTTP ${rereadErr.httpStatus || 0}, code: ${rereadErr.errorCode || 'READ_ERROR'}）。`,
-          '⚠️ 同期中断',
-          8
-        );
-        return {
-          executed: true,
-          reason: 'KINTONE_REREAD_ERROR',
-          syncedCount: syncedCount,
-          baselineUpdatedCount: baselineUpdatedCount,
-          unverifiedResolvedCount: unverifiedResolvedCount,
-          heldCount: heldCount,
-          conflictCount: conflictCount,
-          optionErrorCount: optionErrorCount,
-          unverifiedCount: unverifiedCount,
-          deferredLedgerChangedCount: deferredLedgerChangedCount,
-          interrupted: true,
-          remainingCount: sendCandidates.length - processedSendCount,
-          resumeCursor: nextResumeAfterId,
-        };
-      }
-
-      const putEntries = [];
-
-      chunkItems.forEach((origItem) => {
-        const recId = origItem.rowEntry.recordId;
-        const freshRow = freshScan.rowByIdMap.get(recId);
-        const curMeta = metaMap.get(recId) || null;
-        const freshKintone = freshKintoneMap.get(recId) || null;
-        const ts = runTs();
-
-        // 台帳行が消えた・重複IDになった
-        if (!freshRow) {
-          if (curMeta) {
-            metaMap.set(recId, {
-              ...curMeta,
-              syncedAt: ts,
-              status: LEDGER_SYNC_META_STATUS.HELD,
-              holdReason: '送信直前に台帳行が確認不可またはID重複',
-            });
-            metaDirty = true;
-          }
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: allFourCodesStr,
-            operation: OP.HOLD,
-            method: '手動',
-          });
-          heldCount++;
-          return;
-        }
-
-        // 台帳の値がプレビュー/確認時から変わっていた場合は今回送らず次回へ回す
-        const origNorm = origItem.evalResult.ledgerNorm;
-        const freshNorm = freshRow.norm;
-        const ledgerChangedSincePreview =
-          freshNorm.ourDept !== origNorm.ourDept ||
-          freshNorm.ourDoctor !== origNorm.ourDoctor ||
-          freshNorm.replyStatus !== origNorm.replyStatus ||
-          freshNorm.remarks !== origNorm.remarks;
-        if (ledgerChangedSincePreview) {
-          deferredLedgerChangedCount++;
-          return;
-        }
-
-        // 最新 kintone 値で 1-7 ルールを再判定
-        const reEval = evaluateLedgerSyncRow(freshRow, curMeta, freshKintone);
-        if (reEval.category === CAT.BASELINE_UPDATE_CANDIDATE) {
-          metaMap.set(recId, {
-            recordId: recId,
-            ledgerSheetName: freshRow.sheetName,
-            ourDept: freshNorm.ourDept,
-            ourDoctor: freshNorm.ourDoctor,
-            replyStatus: freshNorm.replyStatus,
-            remarks: freshNorm.remarks,
-            revision: freshKintone ? String(freshKintone.revision || '') : '',
-            syncedAt: ts,
-            status: LEDGER_SYNC_META_STATUS.SYNCED,
-            holdReason: '',
-          });
-          const clearedWarn = clearLedgerSyncHoldWarningFromCellA(freshRow.sheet, freshRow.rowNumber);
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
-            operation: OP.BASELINE_UPDATE,
-            method: '手動',
-          });
-          if (reEval.wasPreviouslyHeld || clearedWarn) {
-            auditLogs.push({
-              timestamp: ts,
-              recordId: recId,
-              fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
-              operation: OP.HOLD_RESOLVED,
-              method: '手動',
-            });
-          }
-          baselineUpdatedCount++;
-          metaDirty = true;
-          return;
-        }
-
-        if (reEval.category !== CAT.SEND_PLANNED) {
-          // 送信直前に kintone 側変更・競合・レコード消失・選択肢エラー等が発生 → 送信せず保留
-          if (curMeta) {
-            metaMap.set(recId, {
-              ...curMeta,
-              syncedAt: ts,
-              status: LEDGER_SYNC_META_STATUS.HELD,
-              holdReason: reEval.reason,
-            });
-            metaDirty = true;
-          }
-          applyLedgerSyncHoldWarningToCellA(freshRow.sheet, freshRow.rowNumber, reEval.reason);
-          let op = OP.HOLD;
-          if (reEval.category === CAT.HOLD_BOTH_CHANGED || reEval.category === CAT.HOLD_KINTONE_CHANGED) {
-            op = OP.CONFLICT;
-            conflictCount++;
-          } else if (reEval.category === CAT.OPTION_ERROR) {
-            op = OP.OPTION_ERROR;
-            optionErrorCount++;
-          } else {
-            heldCount++;
-          }
-          auditLogs.push({
-            timestamp: ts,
-            recordId: recId,
-            fieldCodes: reEval.fieldCodes.join(',') || allFourCodesStr,
-            operation: op,
-            method: '手動',
-          });
-          return;
-        }
-
-        // 送信ペイロード構築: L・M・R は1つでも変われば3項目まとめて送信、N は別扱い
-        const recordPayload = {};
-        const sentFieldCodes = [];
-        if (reEval.sendLmr) {
-          recordPayload[fc.OUR_DEPT] = { value: freshNorm.ourDept };
-          recordPayload[fc.OUR_DOCTOR] = { value: freshNorm.ourDoctor };
-          recordPayload[fc.REMARKS] = { value: freshNorm.remarks };
-          sentFieldCodes.push(fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REMARKS);
-        }
-        if (reEval.sendReplyStatus) {
-          recordPayload[fc.REPLY_STATUS] = { value: freshNorm.replyStatus };
-          sentFieldCodes.push(fc.REPLY_STATUS);
-        }
-
-        putEntries.push({
-          recordId: recId,
-          freshRow: freshRow,
-          curMeta: curMeta,
-          freshNorm: freshNorm,
-          wasPreviouslyHeld: reEval.wasPreviouslyHeld,
-          sentFieldCodes: sentFieldCodes,
-          payload: {
-            id: recId,
-            revision: String(freshKintone.revision || ''),
-            record: recordPayload,
-          },
-        });
-      });
-
-      if (putEntries.length > 0) {
-        const putRes = putLedgerSyncRecordsToKintone(putEntries.map((p) => p.payload));
-        const ts = runTs();
-
-        if (putRes.ok) {
-          const revMap = new Map();
-          (putRes.records || []).forEach((r) => {
-            if (r && r.id !== undefined && r.revision !== undefined && String(r.revision).trim() !== '') {
-              revMap.set(String(r.id).trim(), String(r.revision).trim());
-            }
-          });
-          const missingRevIds = putEntries
-            .map((p) => p.recordId)
-            .filter((id) => !revMap.has(id));
-          if (missingRevIds.length > 0) {
-            try {
-              const refetched = fetchAppBRecordsByIdsFromKintone(missingRevIds);
-              refetched.forEach((rec, id) => {
-                if (rec && rec.revision) {
-                  revMap.set(id, String(rec.revision));
-                }
-              });
-            } catch (_) {
-              // 再取得に失敗しても送信成功済みの値で基準を更新し、revisionは空で記録
-            }
-          }
-
-          putEntries.forEach((entry) => {
-            metaMap.set(entry.recordId, {
-              recordId: entry.recordId,
-              ledgerSheetName: entry.freshRow.sheetName,
-              ourDept: entry.freshNorm.ourDept,
-              ourDoctor: entry.freshNorm.ourDoctor,
-              replyStatus: entry.freshNorm.replyStatus,
-              remarks: entry.freshNorm.remarks,
-              revision: revMap.get(entry.recordId) || '',
-              syncedAt: ts,
-              status: LEDGER_SYNC_META_STATUS.SYNCED,
-              holdReason: '',
-            });
-            const clearedWarn = clearLedgerSyncHoldWarningFromCellA(
-              entry.freshRow.sheet,
-              entry.freshRow.rowNumber
-            );
-            auditLogs.push({
-              timestamp: ts,
-              recordId: entry.recordId,
-              fieldCodes: entry.sentFieldCodes.join(','),
-              operation: OP.SEND,
-              method: '手動',
-            });
-            if (entry.wasPreviouslyHeld || clearedWarn) {
-              auditLogs.push({
-                timestamp: ts,
-                recordId: entry.recordId,
-                fieldCodes: entry.sentFieldCodes.join(','),
-                operation: OP.HOLD_RESOLVED,
-                method: '手動',
-              });
-            }
-            syncedCount++;
-            metaDirty = true;
-          });
-        } else if (putRes.outcomeType === 'UNVERIFIED') {
-          const reason = `送信結果未確認（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
-          putEntries.forEach((entry) => {
-            if (entry.curMeta) {
-              metaMap.set(entry.recordId, {
-                ...entry.curMeta,
-                syncedAt: ts,
-                status: LEDGER_SYNC_META_STATUS.UNVERIFIED,
-                holdReason: reason,
-              });
-              metaDirty = true;
-            }
-            applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
-            auditLogs.push({
-              timestamp: ts,
-              recordId: entry.recordId,
-              fieldCodes: entry.sentFieldCodes.join(','),
-              operation: OP.UNVERIFIED,
-              method: '手動',
-            });
-            unverifiedCount++;
-          });
-          Logger.log(
-            `[台帳同期UNVERIFIED] count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
-          );
-        } else if (putRes.outcomeType === 'CONFLICT') {
-          const reason = `kintoneリビジョン競合（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
-          putEntries.forEach((entry) => {
-            if (entry.curMeta) {
-              metaMap.set(entry.recordId, {
-                ...entry.curMeta,
-                syncedAt: ts,
-                status: LEDGER_SYNC_META_STATUS.HELD,
-                holdReason: reason,
-              });
-              metaDirty = true;
-            }
-            applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
-            auditLogs.push({
-              timestamp: ts,
-              recordId: entry.recordId,
-              fieldCodes: entry.sentFieldCodes.join(','),
-              operation: OP.CONFLICT,
-              method: '手動',
-            });
-            conflictCount++;
-          });
-          Logger.log(
-            `[台帳同期競合] count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
-          );
-        } else {
-          // OPTION_ERROR またはその他 4xx SEND_ERROR: 項目を外した再送も1件ずつの自動再送もしない
-          const errIndexSet = new Set(putRes.errorRecordIndices || []);
-          const isOptionErr = putRes.outcomeType === 'OPTION_ERROR';
-          putEntries.forEach((entry, idx) => {
-            const isIdentifiedOptionErr =
-              isOptionErr && (errIndexSet.size === 0 || errIndexSet.has(idx));
-            const reason = isIdentifiedOptionErr
-              ? `kintone選択肢エラー（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`
-              : `kintone送信エラー（HTTP ${putRes.httpStatus}, code: ${putRes.errorCode}）`;
-            if (entry.curMeta) {
-              metaMap.set(entry.recordId, {
-                ...entry.curMeta,
-                syncedAt: ts,
-                status: LEDGER_SYNC_META_STATUS.HELD,
-                holdReason: reason,
-              });
-              metaDirty = true;
-            }
-            applyLedgerSyncHoldWarningToCellA(entry.freshRow.sheet, entry.freshRow.rowNumber, reason);
-            auditLogs.push({
-              timestamp: ts,
-              recordId: entry.recordId,
-              fieldCodes:
-                (putRes.errorFields && putRes.errorFields.length > 0 && isIdentifiedOptionErr
-                  ? putRes.errorFields.join(',')
-                  : entry.sentFieldCodes.join(',')),
-              operation: isIdentifiedOptionErr ? OP.OPTION_ERROR : OP.HOLD,
-              method: '手動',
-            });
-            if (isIdentifiedOptionErr) {
-              optionErrorCount++;
-            } else {
-              heldCount++;
-            }
-          });
-          Logger.log(
-            `[台帳同期エラー保留] type=${putRes.outcomeType} count=${putEntries.length} HTTP=${putRes.httpStatus} code=${putRes.errorCode}`
-          );
-        }
-      }
-
-      processedSendCount += chunkItems.length;
-      const lastIdInChunk = chunkItems[chunkItems.length - 1].rowEntry.recordId;
-      nextResumeAfterId = lastIdInChunk;
-
-      // チャンク完了後に 270秒 経過していれば残りチャンクを残して安全中断
-      if (offset + chunkSize < sendCandidates.length && isTimeExceeded()) {
-        interrupted = true;
-        nextResumeTimestamp = runTs();
-        metaDirty = true;
-        break;
-      }
+      );
+      return {
+        ...createEmptyLedgerSyncResult('STOPPED_OVER_LIMIT'),
+        status: LEDGER_SYNC_AUDIT_OP.STOPPED_OVER_LIMIT,
+        plannedSendCount: plannedCount,
+        maxSendCount: maxSendCount,
+        notified: true,
+      };
     }
 
-    const remainingCount = sendCandidates.length - processedSendCount;
-    if (!interrupted) {
-      nextResumeAfterId = '';
-      nextResumeTimestamp = '';
-      if (hasResumeCursor) {
-        metaDirty = true;
+    if (!partitioned.hasAnyAction) {
+      return {
+        ...createEmptyLedgerSyncResult('NO_ACTION_NEEDED'),
+        notified: false,
+      };
+    }
+
+    const errorOut = {};
+    const res = executeLedgerSyncCore(ss, analysis, partitioned, {
+      executionMethod: LEDGER_SYNC_AUDIT_METHOD.NIGHTLY,
+      enableUi: false,
+      skipUnchangedHolds: true,
+      nowFn: nowFn,
+      startTimeMs: startTimeMs,
+      timeBudgetMs: timeBudgetMs,
+      chunkSize: chunkSize,
+      errorOut: errorOut,
+    });
+
+    if (res.reason === 'KINTONE_REREAD_ERROR') {
+      sendLedgerSyncNightlySlackSafe(
+        '台帳→kintone 夜間自動同期: kintone読み取り失敗',
+        '処理途中の kintone 読み取りに失敗したため、夜間自動同期を中断しました。',
+        'ERROR',
+        {
+          状態: 'kintone読み取り失敗',
+          HTTPステータス: String(errorOut.httpStatus || 0),
+          エラーコード: String(errorOut.errorCode || 'READ_ERROR'),
+          今回送信: `${res.syncedCount}件`,
+          残り: `${res.remainingCount}件`,
+        }
+      );
+      return { ...res, notified: true };
+    }
+
+    const hasNoticeableIssue =
+      res.heldCount > 0 ||
+      res.conflictCount > 0 ||
+      res.optionErrorCount > 0 ||
+      res.unverifiedCount > 0 ||
+      res.interrupted;
+    const shouldNotify = res.syncedCount > 0 || hasNoticeableIssue;
+
+    if (shouldNotify) {
+      const level = res.interrupted || hasNoticeableIssue ? 'WARNING' : 'SUCCESS';
+      const title = res.interrupted
+        ? '台帳→kintone 夜間自動同期: 270秒上限で中断（翌日夜間に続きから処理）'
+        : hasNoticeableIssue
+          ? '台帳→kintone 夜間自動同期完了（要確認あり）'
+          : '台帳→kintone 夜間自動同期完了';
+      const summary = res.interrupted
+        ? `270秒安全上限のため途中位置を保存して中断しました。残り ${res.remainingCount}件 は翌日の夜間に続きから処理します（急ぎの場合は手動同期で再開できます）。`
+        : '夜間の台帳→kintone 自動同期（L・M・N・R列）が完了しました。';
+      const fields = {
+        送信: `${res.syncedCount}件`,
+        基準更新: `${res.baselineUpdatedCount}件`,
+        保留: `${res.heldCount}件`,
+        競合: `${res.conflictCount}件`,
+        選択肢エラー: `${res.optionErrorCount}件`,
+        UNVERIFIED: `${res.unverifiedCount}件`,
+      };
+      if (res.interrupted) {
+        fields['状態'] = '270秒中断';
+        fields['残り件数'] = `${res.remainingCount}件`;
       }
+      sendLedgerSyncNightlySlackSafe(title, summary, level, fields);
     }
-
-    if (metaDirty) {
-      writeSyncMetaRecordsAndCursor(ss, metaMap, nextResumeAfterId, nextResumeTimestamp);
-    }
-    appendSyncAuditLogRows(ss, auditLogs);
-
-    const doneSummary = interrupted
-      ? `270秒安全上限のため途中保存して中断しました（今回送信 ${syncedCount}件 / 残り ${remainingCount}件）。もう一度同じメニューを実行すると続きから再開します。`
-      : `手動同期完了: 送信 ${syncedCount}件 / 基準更新 ${baselineUpdatedCount}件 / 保留 ${heldCount}件 / 競合 ${conflictCount}件 / 選択肢エラー ${optionErrorCount}件 / UNVERIFIED ${unverifiedCount}件` +
-        (deferredLedgerChangedCount > 0 ? ` / 確認中変更で次回回し ${deferredLedgerChangedCount}件` : '');
-    ss.toast(doneSummary, interrupted ? '⏳ 台帳同期中断（再開可）' : '🔄 台帳同期完了', 10);
 
     return {
-      executed: true,
-      reason: interrupted ? 'INTERRUPTED_TIME_BUDGET' : 'OK',
-      syncedCount: syncedCount,
-      baselineUpdatedCount: baselineUpdatedCount,
-      unverifiedResolvedCount: unverifiedResolvedCount,
-      heldCount: heldCount,
-      conflictCount: conflictCount,
-      optionErrorCount: optionErrorCount,
-      unverifiedCount: unverifiedCount,
-      deferredLedgerChangedCount: deferredLedgerChangedCount,
-      interrupted: interrupted,
-      remainingCount: remainingCount,
-      resumeCursor: nextResumeAfterId,
+      ...res,
+      notified: shouldNotify,
+    };
+  } catch (err) {
+    const errName = err && err.name ? String(err.name) : 'Error';
+    Logger.log(`[台帳夜間自動同期例外] ${errName}`);
+    sendLedgerSyncNightlySlackSafe(
+      '台帳→kintone 夜間自動同期: 異常終了',
+      '夜間自動同期の処理中に予期せぬエラーが発生したため停止しました（includeStack: false / 詳細は管理者が確認してください）。',
+      'ERROR',
+      { 状態: '異常終了', エラー種別: errName }
+    );
+    return {
+      ...createEmptyLedgerSyncResult('UNEXPECTED_ERROR'),
+      notified: true,
     };
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * メニュー「🔄 台帳→kintone同期 ＞ 🌙 夜間自動同期をON（毎日1時台）」本体
+ * - 最初に ui.alert（YES/NO）で確認し、YES のときだけ同名トリガーを全削除してから 1件のみ作成する
+ * - 既存の施設マスター同期・未返書リマインドのトリガーには触れない
+ *
+ * @param {*=} arg
+ * @return {{enabled: boolean, reason: string, triggerCount: number}}
+ */
+function enableLedgerSyncNightlyTrigger(arg) {
+  const { ss } = resolveLedgerSyncOptions(arg);
+  const ui = getLedgerSyncUiSafe();
+  const maxSendCount =
+    SANTE_CONFIG.LEDGER_SYNC && Number(SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT) > 0
+      ? Number(SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_MAX_SEND_COUNT)
+      : 20;
+  const triggerHour =
+    SANTE_CONFIG.LEDGER_SYNC && typeof SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_TRIGGER_HOUR === 'number'
+      ? SANTE_CONFIG.LEDGER_SYNC.NIGHTLY_TRIGGER_HOUR
+      : 1;
+
+  const getCurrentCount = () => {
+    try {
+      return ScriptApp.getProjectTriggers().filter(
+        (t) => t.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER
+      ).length;
+    } catch (_) {
+      return 0;
+    }
+  };
+
+  if (!ui) {
+    if (ss) {
+      ss.toast(
+        '確認画面を表示できないため、夜間自動同期トリガーの登録を中止しました（トリガーは変更していません）。',
+        '⚠️ 登録中止',
+        6
+      );
+    }
+    return { enabled: false, reason: 'UI_UNAVAILABLE', triggerCount: getCurrentCount() };
+  }
+
+  const promptText = [
+    `台帳→kintone 夜間自動同期を ON（毎日 ${triggerHour}時台・Asia/Tokyo）にしますか？`,
+    '',
+    '・同期対象は年度別連携台帳の L列（当院担当診療科）・M列（担当医師）・N列（返書ステータス）・R列（備考・連絡事項）の4列だけです。',
+    `・1回の送信予定が上限（${maxSendCount}件）を超えた夜は、1件も送らずに停止して Slack へ件数のみ通知します。`,
+    '・同期の基準がない行（基準未作成）は自動で登録も送信もしません。',
+    '・重複防止のため、既存の夜間自動同期トリガーを整理してから1件だけ登録します（施設マスター同期・未返書リマインドのトリガーには影響しません）。',
+  ].join('\n');
+
+  let response;
+  try {
+    response = ui.alert('🌙 夜間自動同期をONにする確認', promptText, ui.ButtonSet.YES_NO);
+  } catch (_) {
+    Logger.log('[台帳夜間トリガーON中止] 確認画面の表示中に例外が発生しました。');
+    if (ss) {
+      ss.toast('確認画面の表示に失敗したため、トリガー登録を中止しました。', '⚠️ 登録中止', 6);
+    }
+    return { enabled: false, reason: 'ALERT_ERROR', triggerCount: getCurrentCount() };
+  }
+
+  if (response !== ui.Button.YES) {
+    if (ss) {
+      ss.toast('夜間自動同期の ON をキャンセルしました（トリガーは変更していません）。', 'ℹ️ キャンセル', 5);
+    }
+    return { enabled: false, reason: 'CANCELLED', triggerCount: getCurrentCount() };
+  }
+
+  const existingTriggers = ScriptApp.getProjectTriggers();
+  existingTriggers.forEach((trigger) => {
+    if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+
+  ScriptApp.newTrigger(LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER)
+    .timeBased()
+    .everyDays(1)
+    .atHour(triggerHour)
+    .create();
+
+  if (ss) {
+    ss.toast(
+      `毎日 ${triggerHour}時台に台帳→kintone（L・M・N・R列）を自動同期するトリガーを ON（1件）にしました。`,
+      '🌙 夜間自動同期 ON',
+      6
+    );
+  }
+  return { enabled: true, reason: 'OK', triggerCount: 1 };
+}
+
+/**
+ * メニュー専用ラッパー（GAS が渡すイベント引数をテスト引数と取り違えないため）
+ */
+function enableLedgerSyncNightlyTriggerMenu() {
+  return enableLedgerSyncNightlyTrigger();
+}
+
+/**
+ * メニュー「🔄 台帳→kintone同期 ＞ 🌙 夜間自動同期をOFF」本体
+ * - 夜間自動同期（runScheduledLedgerSyncNightly）のトリガーのみを削除する
+ * - 施設マスター同期・未返書リマインドのトリガーには一切触れない
+ *
+ * @param {*=} arg
+ * @return {{disabled: boolean, deletedCount: number, reason: string}}
+ */
+function disableLedgerSyncNightlyTrigger(arg) {
+  const { ss } = resolveLedgerSyncOptions(arg);
+  const existingTriggers = ScriptApp.getProjectTriggers();
+  let deletedCount = 0;
+
+  existingTriggers.forEach((trigger) => {
+    if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
+      ScriptApp.deleteTrigger(trigger);
+      deletedCount++;
+    }
+  });
+
+  if (ss) {
+    const msg =
+      deletedCount > 0
+        ? `台帳→kintone 夜間自動同期トリガーを OFF にしました（${deletedCount}件削除）。`
+        : '台帳→kintone 夜間自動同期トリガーはすでに OFF（未登録）でした。';
+    ss.toast(msg, '🌙 夜間自動同期 OFF', 6);
+  }
+
+  return {
+    disabled: true,
+    deletedCount: deletedCount,
+    reason: 'OK',
+  };
+}
+
+/**
+ * メニュー専用ラッパー（GAS が渡すイベント引数をテスト引数と取り違えないため）
+ */
+function disableLedgerSyncNightlyTriggerMenu() {
+  return disableLedgerSyncNightlyTrigger();
 }
