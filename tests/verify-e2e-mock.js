@@ -399,7 +399,31 @@ class MockRange {
     }
     return this;
   }
-  setFontSize() {
+  setFontSize(size) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).fontSize = size;
+      }
+    }
+    return this;
+  }
+  setWrap(flag) {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).wrap = Boolean(flag);
+      }
+    }
+    return this;
+  }
+  isWrap() {
+    return Boolean(this.sheet._getCell(this.row, this.col).wrap);
+  }
+  breakApart() {
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._getCell(this.row + r, this.col + c).merged = false;
+      }
+    }
     return this;
   }
   setBackground(bg) {
@@ -560,9 +584,99 @@ class MockSheet {
   getActiveRange() {
     return this._activeRange || null;
   }
-  setFrozenRows() {}
-  setFrozenColumns() {}
-  setColumnWidth() {}
+  setFrozenRows(n) {
+    this._frozenRows = Number(n) || 0;
+  }
+  getFrozenRows() {
+    return this._frozenRows || 0;
+  }
+  setFrozenColumns(n) {
+    this._frozenCols = Number(n) || 0;
+  }
+  getFrozenColumns() {
+    return this._frozenCols || 0;
+  }
+  setColumnWidth(col, width) {
+    if (!this._columnWidths) this._columnWidths = new Map();
+    this._columnWidths.set(Number(col), Number(width));
+  }
+  getColumnWidth(col) {
+    return this._columnWidths ? this._columnWidths.get(Number(col)) || 100 : 100;
+  }
+  showSheet() {
+    this._hidden = false;
+    return this;
+  }
+  hideSheet() {
+    this._hidden = true;
+    return this;
+  }
+  isSheetHidden() {
+    return Boolean(this._hidden);
+  }
+  setName(newName) {
+    if (state.failSetName) {
+      throw new Error('Simulated setName failure');
+    }
+    const targetName = String(newName || '').trim();
+    if (!targetName) {
+      throw new Error('Invalid sheet name');
+    }
+    if (targetName === this.name) return this;
+    if (this.parent) {
+      if (this.parent.sheets.has(targetName)) {
+        throw new Error(`A sheet with the name "${targetName}" already exists.`);
+      }
+      const rebuilt = new Map();
+      for (const [k, v] of this.parent.sheets.entries()) {
+        if (k === this.name) {
+          rebuilt.set(targetName, this);
+        } else {
+          rebuilt.set(k, v);
+        }
+      }
+      this.parent.sheets = rebuilt;
+    }
+    this.name = targetName;
+    return this;
+  }
+  copyTo(targetSpreadsheet) {
+    if (state.failCopyTo) {
+      throw new Error('Simulated copyTo failure');
+    }
+    const destSs = targetSpreadsheet || this.parent;
+    let copyName = `${this.name} のコピー`;
+    let seq = 2;
+    while (destSs && destSs.sheets && destSs.sheets.has(copyName)) {
+      copyName = `${this.name} のコピー ${seq}`;
+      seq++;
+    }
+    const clone = new MockSheet(copyName, destSs, {
+      maxRows: this._maxRows,
+      maxCols: this._maxCols,
+      strictBounds: this._strictBounds,
+    });
+    for (const [k, cell] of this.cells.entries()) {
+      clone.cells.set(k, { ...cell });
+    }
+    clone.conditionalRules = this.conditionalRules.slice();
+    clone._frozenRows = this._frozenRows || 0;
+    clone._frozenCols = this._frozenCols || 0;
+    clone._hidden = Boolean(this._hidden);
+    if (this._columnWidths) {
+      clone._columnWidths = new Map(this._columnWidths);
+    }
+    if (destSs && destSs.sheets) {
+      destSs.sheets.set(copyName, clone);
+    }
+    return clone;
+  }
+  clearNotes() {
+    for (const cell of this.cells.values()) {
+      cell.note = '';
+    }
+    return this;
+  }
   getConditionalFormatRules() {
     return this.conditionalRules;
   }
@@ -605,7 +719,16 @@ class MockSpreadsheet {
         ? indexOrOpts
         : maybeOpts || undefined;
     const s = new MockSheet(name, this, opts);
-    this.sheets.set(name, s);
+    if (typeof indexOrOpts === 'number' && !isNaN(indexOrOpts)) {
+      const entries = Array.from(this.sheets.entries());
+      const clampedIdx = Math.max(0, Math.min(indexOrOpts, entries.length));
+      entries.splice(clampedIdx, 0, [name, s]);
+      this.sheets = new Map(entries);
+    } else {
+      this.sheets.set(name, s);
+    }
+    // GAS 本番挙動と同様に insertSheet は新規タブをアクティブ化する
+    this._activeSheet = s;
     return s;
   }
   toast(msg, title, timeout) {
@@ -682,6 +805,15 @@ const sandbox = {
       const dd = String(dt.getDate()).padStart(2, '0');
       if (fmt === 'yyyy/MM/dd') return `${yyyy}/${mm}/${dd}`;
       if (fmt === 'yyyy-MM-dd HH:mm:ss') return `${yyyy}-${mm}-${dd} 09:00:00`;
+      if (fmt === 'yyyyMMdd-HHmm') {
+        const jst = new Date(dt.getTime() + 9 * 60 * 60 * 1000);
+        const jy = jst.getUTCFullYear();
+        const jm = String(jst.getUTCMonth() + 1).padStart(2, '0');
+        const jd = String(jst.getUTCDate()).padStart(2, '0');
+        const jh = String(jst.getUTCHours()).padStart(2, '0');
+        const jmin = String(jst.getUTCMinutes()).padStart(2, '0');
+        return `${jy}${jm}${jd}-${jh}${jmin}`;
+      }
       return `${yyyy}-${mm}-${dd}`;
     },
     base64Encode: () => 'ZHVtbXk=',
@@ -912,7 +1044,7 @@ const sandbox = {
       }
       return {
       ButtonSet: { OK: 'OK', YES_NO: 'YES_NO' },
-      Button: { OK: 'OK', YES: 'YES', NO: 'NO' },
+      Button: { OK: 'OK', YES: 'YES', NO: 'NO', CLOSE: 'CLOSE' },
       alert: (title, prompt, buttonSet) => {
         if (!state.uiAlerts) state.uiAlerts = [];
         state.uiAlerts.push({
@@ -920,7 +1052,7 @@ const sandbox = {
           prompt: String(prompt || ''),
           buttonSet: String(buttonSet || ''),
         });
-        return state.uiAlertResponse || 'NO';
+        return state.uiAlertResponse !== undefined ? state.uiAlertResponse : 'NO';
       },
       showModalDialog: (htmlOutput, title) => {
         if (!state.uiDialogs) state.uiDialogs = [];
@@ -929,18 +1061,22 @@ const sandbox = {
       createMenu: (menuTitle) => {
         if (!state.menuItems) state.menuItems = [];
         if (!state.subMenus) state.subMenus = [];
+        if (!state.menuEntries) state.menuEntries = [];
         const menuObj = {
           title: menuTitle,
           addItem(label, fnName) {
             state.menuItems.push({ menu: menuTitle, label, fnName });
+            state.menuEntries.push({ menu: menuTitle, kind: 'item', label, fnName });
             return this;
           },
           addSeparator() {
+            state.menuEntries.push({ menu: menuTitle, kind: 'separator' });
             return this;
           },
           addSubMenu(subMenu) {
             if (subMenu && subMenu.title) {
               state.subMenus.push({ parentMenu: menuTitle, subMenu: subMenu.title });
+              state.menuEntries.push({ menu: menuTitle, kind: 'submenu', subMenu: subMenu.title });
             }
             return this;
           },
@@ -7946,6 +8082,731 @@ function recordPass(category, description) {
     recordPass(
       'PR#16⑩ 修正4（270秒中断後の再開完走時に✅ 登録対象外（完了）も自動クリア・再中断非クリア・要確認保護・2ゾーン維持）',
       '270秒中断後の再開が最後まで完了すると前回処理済の✅ kintone反映済と✅ 登録対象外（完了）がともに自動クリアされ、再中断時は非クリア、要確認列は保護され2ゾーンクリア仕様が維持されること'
+    );
+  }
+}
+
+// ============================================================================
+// 4.5 「📖 使い方マニュアル」タブ新設・控え付再作成・実シート内容照合・非破壊検証
+// ============================================================================
+{
+  const santeConfig = vm.runInContext('SANTE_CONFIG', sandbox);
+  const manualSheetName = santeConfig.SHEETS.MANUAL;
+  const manualBackupPrefix = `${manualSheetName}_旧_`;
+  const manualMenuLabels = vm.runInContext('SANTE_MANUAL_MENU_LABELS', sandbox);
+
+  // ① 未作成時の作成（専用メニュー・setupAllSheets・一番右配置・タブ非切替・確認画面なし・onOpen/onEdit非作成・書式/数式防止）
+  {
+    assert.strictEqual(manualSheetName, '📖 使い方マニュアル', 'SANTE_CONFIG.SHEETS.MANUAL が正しく定義されていること');
+    const existingNames = [
+      santeConfig.SHEETS.INPUT,
+      santeConfig.SHEETS.BULK_JSON_INPUT,
+      santeConfig.SHEETS.FACILITY_MASTER,
+      santeConfig.SHEETS.PAST_MIGRATION,
+      santeConfig.SHEETS.UNREPLIED_DASHBOARD,
+    ];
+    assert(!existingNames.includes(manualSheetName), 'マニュアルタブ名が既存シート名と重複しないこと');
+    assert(!manualSheetName.endsWith(santeConfig.SHEETS.LEDGER_SUFFIX), 'マニュアルタブ名が年度別台帳名パターンと重複しないこと');
+    assert(!`${manualBackupPrefix}20261031-0915`.endsWith(santeConfig.SHEETS.LEDGER_SUFFIX), '控えタブ名が年度別台帳名パターンと重複しないこと');
+
+    // (a) onOpen / onEdit ではマニュアルタブを自動作成しないこと
+    const ssNoAuto = new MockSpreadsheet();
+    const dummyInput = ssNoAuto.insertSheet(santeConfig.SHEETS.INPUT);
+    const dummyOther = ssNoAuto.insertSheet('ダミー別シート');
+    state.activeSpreadsheet = ssNoAuto;
+    sandbox.onOpen();
+    sandbox.onEdit({ range: dummyOther.getRange(1, 1) });
+    sandbox.onEdit({ range: dummyInput.getRange(5, 3) });
+    assert.strictEqual(ssNoAuto.getSheetByName(manualSheetName), null, 'onOpen / onEdit 実行時にマニュアルタブが自動作成されないこと');
+
+    // (b) 専用メニュー（イベント引数付き呼出）で未作成時に一番右に表示タブとして作成されアクティブ化されること
+    const ssMenu = new MockSpreadsheet();
+    const s1 = ssMenu.insertSheet(santeConfig.SHEETS.INPUT);
+    ssMenu.insertSheet(santeConfig.SHEETS.FACILITY_MASTER);
+    ssMenu.setActiveSheet(s1);
+    state.activeSpreadsheet = ssMenu;
+    state.uiAlerts = [];
+    const menuRes = sandbox.openOrCreateManualSheetMenu({ authMode: 'FULL', dummyEvent: true });
+    assert.strictEqual(menuRes.created, true, '専用メニューで未作成マニュアルが新規作成されること');
+    assert.strictEqual(state.uiAlerts.length, 0, '専用メニュー（作成・表示）では確認ダイアログを出さないこと');
+    const sheetsAfterMenu = ssMenu.getSheets();
+    assert.strictEqual(sheetsAfterMenu[sheetsAfterMenu.length - 1].getName(), manualSheetName, 'マニュアルタブが一番右に作成されること');
+    assert.strictEqual(ssMenu.getActiveSheet().getName(), manualSheetName, '専用メニュー実行後はマニュアルタブが表示（アクティブ化）されること');
+    assert.strictEqual(menuRes.sheet.isSheetHidden(), false, 'マニュアルタブが表示タブであること');
+
+    // 見た目・書式・数式ゼロの確認
+    const manualSheet = menuRes.sheet;
+    assert.strictEqual(manualSheet.getFrozenRows(), 2, '1〜2行目が固定表示されていること');
+    assert(manualSheet.getColumnWidth(1) >= 280 && manualSheet.getColumnWidth(2) >= 600, 'A列が項目幅・B列が本文用に幅広いこと');
+    const mLastRow = manualSheet.getLastRow();
+    const mLastCol = manualSheet.getLastColumn();
+    assert(mLastRow >= 50 && mLastCol === 2, `マニュアルに十分な説明行と2列構成があること (${mLastRow}行 x ${mLastCol}列)`);
+    assert.strictEqual(manualSheet.getRange(1, 1).getFontWeight(), 'bold', 'タイトル見出しが太字であること');
+    assert(Boolean(manualSheet.getRange(1, 1).getBackground()), 'タイトル見出しに背景色があること');
+    assert.strictEqual(manualSheet.getRange(3, 1).getFontWeight(), 'bold', '章見出しが太字であること');
+    assert(Boolean(manualSheet.getRange(3, 1).getBackground()), '章見出しに背景色があること');
+    assert.strictEqual(manualSheet.getRange(4, 2).isWrap(), true, '本文が折り返し設定であること');
+    assert.strictEqual(manualSheet.getRange(4, 2).getVerticalAlignment(), 'top', '本文が上揃えであること');
+    const allManualVals = manualSheet.getRange(1, 1, mLastRow, mLastCol).getValues();
+    for (let r = 0; r < allManualVals.length; r++) {
+      for (let c = 0; c < allManualVals[r].length; c++) {
+        const cellRange = manualSheet.getRange(r + 1, c + 1);
+        const valStr = String(allManualVals[r][c] || '');
+        assert.strictEqual(cellRange.getNumberFormat(), '@', `(${r + 1},${c + 1}) が文字列書式 @ であること`);
+        assert.strictEqual(cellRange.getFormula(), '', `(${r + 1},${c + 1}) に数式がないこと`);
+        assert(!/^[=+\-@]/.test(valStr.trim()), `(${r + 1},${c + 1}) が =, +, -, @ で始まらないこと: ${valStr.slice(0, 30)}`);
+      }
+    }
+
+    // (c) setupAllSheets 実行時にマニュアルがないときだけ一番右へ作成し、確認画面を出さず、開いているタブを切り替えないこと
+    const ssSetup = new MockSpreadsheet();
+    const existingInput = ssSetup.insertSheet(santeConfig.SHEETS.INPUT);
+    ssSetup.insertSheet(sandbox.getLedgerSheetName());
+    ssSetup.insertSheet(santeConfig.SHEETS.FACILITY_MASTER);
+    ssSetup.insertSheet(santeConfig.SHEETS.UNREPLIED_DASHBOARD);
+    ssSetup.insertSheet(santeConfig.SHEETS.BULK_JSON_INPUT);
+    ssSetup.setActiveSheet(existingInput);
+    state.activeSpreadsheet = ssSetup;
+    state.uiAlerts = [];
+    sandbox.setupAllSheets();
+    assert.strictEqual(state.uiAlerts.length, 0, 'setupAllSheets からマニュアル作成時に確認画面を出さないこと');
+    const setupSheets = ssSetup.getSheets();
+    assert.strictEqual(setupSheets[setupSheets.length - 1].getName(), manualSheetName, 'setupAllSheets でもマニュアルが一番右に作成されること');
+    assert.strictEqual(ssSetup.getActiveSheet().getName(), santeConfig.SHEETS.INPUT, 'setupAllSheets でマニュアル作成しても開いているタブを切り替えないこと');
+    const setupToast = (ssSetup.toasts[ssSetup.toasts.length - 1] || {}).msg || '';
+    assert(setupToast.includes('使い方マニュアル'), `setupAllSheets 完了通知に「使い方マニュアル」が含まれること: ${setupToast}`);
+
+    recordPass(
+      'マニュアル① 未作成時の作成・一番右配置・タブ非切替・書式・数式ゼロ・onOpen/onEdit非作成',
+      '専用メニューと setupAllSheets の双方で未作成時のみ一番右に表示タブとして作成され、setupAllSheets では確認画面なし・タブ非切替となり、onOpen/onEdit では自動作成されず、1〜2行固定・折り返し上揃え・@書式・数式ゼロであること'
+    );
+  }
+
+  // ② 既存タブ保護（ダミー書き足し・メモ・書式・空同名タブの非上書き・既存表示通知）
+  {
+    const ss = new MockSpreadsheet();
+    const inputSheet = ss.insertSheet(santeConfig.SHEETS.INPUT);
+    const existingManual = ss.insertSheet(manualSheetName);
+    existingManual.getRange(1, 1).setValue('ダミー独自タイトル').setBackground('#CCFFCC').setFontWeight('bold');
+    existingManual.getRange(5, 3).setValue('祐介さんダミー追記メモ').setNote('ダミー重要セルメモ').setBackground('#FFE599');
+    ss.setActiveSheet(inputSheet);
+    state.activeSpreadsheet = ss;
+    state.uiAlerts = [];
+
+    // 専用メニュー: 内容・メモ・書式を変えずアクティブ化し「既存のマニュアルをそのまま表示しています」と通知
+    ss.toasts.length = 0;
+    const resMenu = sandbox.openOrCreateManualSheetMenu({ dummyEvent: true });
+    assert.strictEqual(resMenu.created, false);
+    assert.strictEqual(state.uiAlerts.length, 0);
+    assert.strictEqual(ss.getActiveSheet().getName(), manualSheetName, '既存マニュアルタブが表示されること');
+    assert.strictEqual(existingManual.getRange(1, 1).getValue(), 'ダミー独自タイトル');
+    assert.strictEqual(existingManual.getRange(1, 1).getBackground(), '#CCFFCC');
+    assert.strictEqual(existingManual.getRange(5, 3).getValue(), '祐介さんダミー追記メモ');
+    assert.strictEqual(existingManual.getRange(5, 3).getNote(), 'ダミー重要セルメモ');
+    assert.strictEqual(existingManual.getRange(5, 3).getBackground(), '#FFE599');
+    const lastToast = (ss.toasts[ss.toasts.length - 1] || {}).msg || '';
+    assert.strictEqual(lastToast, '既存のマニュアルをそのまま表示しています', '既存表示通知文言が仕様どおりであること');
+
+    // setupAllSheets: 既存マニュアルの内容・メモ・書式を上書きせず、開いているタブも切り替えないこと
+    ss.setActiveSheet(inputSheet);
+    sandbox.setupAllSheets();
+    assert.strictEqual(existingManual.getRange(1, 1).getValue(), 'ダミー独自タイトル');
+    assert.strictEqual(existingManual.getRange(1, 1).getBackground(), '#CCFFCC');
+    assert.strictEqual(existingManual.getRange(5, 3).getValue(), '祐介さんダミー追記メモ');
+    assert.strictEqual(existingManual.getRange(5, 3).getNote(), 'ダミー重要セルメモ');
+    assert.strictEqual(existingManual.getRange(5, 3).getBackground(), '#FFE599');
+
+    // 空の同名タブがある場合も上書きしないこと
+    const ssEmpty = new MockSpreadsheet();
+    const emptyInput = ssEmpty.insertSheet(santeConfig.SHEETS.INPUT);
+    const emptyManual = ssEmpty.insertSheet(manualSheetName);
+    ssEmpty.setActiveSheet(emptyInput);
+    state.activeSpreadsheet = ssEmpty;
+    sandbox.openOrCreateManualSheetMenu();
+    assert.strictEqual(emptyManual.getLastRow(), 0, '空の同名タブが専用メニューで上書きされないこと');
+    sandbox.setupAllSheets();
+    assert.strictEqual(emptyManual.getLastRow(), 0, '空の同名タブが setupAllSheets で上書きされないこと');
+
+    recordPass(
+      'マニュアル② 既存タブ保護（ダミー書き足し・メモ・書式・空同名タブの非上書き）',
+      '既存のマニュアルタブ（空の同名タブを含む）が専用メニューでも setupAllSheets でも一切上書きされず、ダミー書き足し・メモ・書式が完全に残り、専用メニューでは既存表示通知が出ること'
+    );
+  }
+
+  // ③ 最新版再作成（YES時の copyTo 控え作成・Asia/Tokyo 命名・同分重複 -2/-3・末尾旧内容除去・未存在時新規作成）
+  {
+    const ss = new MockSpreadsheet();
+    ss.insertSheet(santeConfig.SHEETS.INPUT);
+    const oldManual = ss.insertSheet(manualSheetName);
+    oldManual.getRange(1, 1).setValue('旧マニュアル見出し').setBackground('#D9EAD3');
+    oldManual.getRange(2, 2).setValue('旧マニュアルの大切なメモ').setNote('旧セルメモ');
+    // 新マニュアルより後ろの行・右の列に古いデータとメモを置く
+    oldManual.getRange(250, 5).setValue('古い末尾残骸データ').setNote('古い末尾メモ').setBackground('#F4CCCC');
+    state.activeSpreadsheet = ss;
+    state.uiAlerts = [];
+    state.uiAlertResponse = 'YES';
+
+    // 2026-10-31 00:15:00 UTC === 2026-10-31 09:15 Asia/Tokyo
+    const fixedDate1 = new Date('2026-10-31T00:15:00Z');
+    const r1 = sandbox.recreateManualSheetWithBackup(ss, fixedDate1);
+    assert.strictEqual(r1.recreated, true);
+    assert.strictEqual(r1.createdNew, false);
+    assert.strictEqual(r1.backupSheetName, `${manualBackupPrefix}20261031-0915`);
+    assert.strictEqual(state.uiAlerts.length, 1);
+    assert.strictEqual(state.uiAlerts[0].buttonSet, 'YES_NO');
+    assert(
+      state.uiAlerts[0].prompt.includes('控え') && state.uiAlerts[0].prompt.includes('最新版'),
+      '再作成確認文に控え保存と最新版書き換えの説明があること'
+    );
+
+    // 控えタブに元の内容・メモ・書式・末尾行が完全に残っていること
+    const backup1 = ss.getSheetByName(`${manualBackupPrefix}20261031-0915`);
+    assert(backup1, '1回目の控えタブが作成されていること');
+    assert.strictEqual(backup1.getRange(1, 1).getValue(), '旧マニュアル見出し');
+    assert.strictEqual(backup1.getRange(1, 1).getBackground(), '#D9EAD3');
+    assert.strictEqual(backup1.getRange(2, 2).getValue(), '旧マニュアルの大切なメモ');
+    assert.strictEqual(backup1.getRange(2, 2).getNote(), '旧セルメモ');
+    assert.strictEqual(backup1.getRange(250, 5).getValue(), '古い末尾残骸データ');
+    assert.strictEqual(backup1.getRange(250, 5).getNote(), '古い末尾メモ');
+
+    // 元のタブが最新版になり、後ろの古い内容・メモ・背景色が残っていないこと
+    assert(String(oldManual.getRange(1, 1).getValue()).includes(manualSheetName), '元タブが最新版タイトルに書き換わっていること');
+    assert.strictEqual(oldManual.getRange(250, 5).getValue(), '', '新内容より後ろの古い値が残っていないこと');
+    assert.strictEqual(oldManual.getRange(250, 5).getNote(), '', '新内容より後ろの古いメモが残っていないこと');
+    assert.strictEqual(oldManual.getRange(250, 5).getBackground(), '', '新内容より後ろの古い背景色が残っていないこと');
+    assert.strictEqual(oldManual.getLastColumn(), 2, '再作成後に余分な右列データが残っていないこと');
+
+    // 同じ分（09:15）に2回目・3回目を再実行しても控え名が -2, -3 になり既存控えを上書きしないこと
+    oldManual.getRange(1, 1).setValue('2回目直前の識別文');
+    const r2 = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T00:15:30Z'));
+    assert.strictEqual(r2.recreated, true);
+    assert.strictEqual(r2.backupSheetName, `${manualBackupPrefix}20261031-0915-2`);
+    const backup2 = ss.getSheetByName(`${manualBackupPrefix}20261031-0915-2`);
+    assert(backup2, '同分2回目の控えタブ(-2)が作成されること');
+    assert.strictEqual(backup2.getRange(1, 1).getValue(), '2回目直前の識別文');
+    assert.strictEqual(backup1.getRange(1, 1).getValue(), '旧マニュアル見出し', '1回目の控えタブが上書きされず残ること');
+
+    const r3 = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T00:15:55Z'));
+    assert.strictEqual(r3.recreated, true);
+    assert.strictEqual(r3.backupSheetName, `${manualBackupPrefix}20261031-0915-3`);
+    assert(ss.getSheetByName(`${manualBackupPrefix}20261031-0915-3`), '同分3回目の控えタブ(-3)が作成されること');
+
+    // マニュアルタブがない状態で再作成を YES で実行した場合は控えなしで新規作成されること
+    const ssFresh = new MockSpreadsheet();
+    ssFresh.insertSheet(santeConfig.SHEETS.INPUT);
+    state.activeSpreadsheet = ssFresh;
+    state.uiAlertResponse = 'YES';
+    const rNew = sandbox.recreateManualSheetMenu({ dummyEvent: true });
+    assert.strictEqual(rNew.recreated, true);
+    assert.strictEqual(rNew.createdNew, true);
+    assert.strictEqual(rNew.backupSheetName, '', '未存在時は控えタブを作らないこと');
+    assert(ssFresh.getSheetByName(manualSheetName), '未存在時の再作成確認 YES で新規作成されること');
+    assert.strictEqual(
+      ssFresh.getSheets().filter((sh) => sh.getName().startsWith(manualBackupPrefix)).length,
+      0,
+      '未存在時に控えタブが増えないこと'
+    );
+
+    recordPass(
+      'マニュアル③ 最新版再作成（YES時のcopyTo控え・Asia/Tokyo命名・同分-2/-3・旧末尾除去・未存在時新規作成）',
+      '再作成で YES を選ぶと Asia/Tokyo の控えタブに旧内容/メモ/書式が残り、元タブが最新版へ書き換わり旧末尾データが残らず、同分再実行では -2/-3 が付与され既存控えを上書きせず、未存在時は控えなしで新規作成されること'
+    );
+  }
+
+  // ④ 再作成キャンセル・非YES・UI不可・控え作成失敗時の完全保護
+  {
+    const ss = new MockSpreadsheet();
+    ss.insertSheet(santeConfig.SHEETS.INPUT);
+    const manual = ss.insertSheet(manualSheetName);
+    manual.getRange(1, 1).setValue('保護対象マニュアル本文').setNote('保護メモ').setBackground('#D9EAD3');
+    state.activeSpreadsheet = ss;
+
+    const assertUntouched = (label) => {
+      assert.strictEqual(manual.getRange(1, 1).getValue(), '保護対象マニュアル本文', `${label}: 元タブの値が変更されないこと`);
+      assert.strictEqual(manual.getRange(1, 1).getNote(), '保護メモ', `${label}: 元タブのメモが変更されないこと`);
+      assert.strictEqual(manual.getRange(1, 1).getBackground(), '#D9EAD3', `${label}: 元タブの背景色が変更されないこと`);
+      assert.strictEqual(
+        ss.getSheets().filter((sh) => sh.getName().startsWith(manualBackupPrefix)).length,
+        0,
+        `${label}: 控えタブが作成されないこと`
+      );
+    };
+
+    // NO / CLOSE / OK / undefined のすべてで変更なし・控えなし
+    ['NO', 'CLOSE', 'OK', undefined].forEach((resp) => {
+      state.uiAlertResponse = resp;
+      const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+      assert.strictEqual(res.recreated, false, `返答 ${String(resp)} で再作成されないこと`);
+      assert.strictEqual(res.reason, 'CANCELLED');
+      assertUntouched(`返答=${String(resp)}`);
+    });
+
+    // UI が使えないとき（getUi が例外）は続行せず変更なし・控えなし
+    state.throwOnGetUi = true;
+    try {
+      const resNoUi = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+      assert.strictEqual(resNoUi.recreated, false);
+      assert.strictEqual(resNoUi.reason, 'UI_UNAVAILABLE');
+      assertUntouched('UI不可');
+    } finally {
+      state.throwOnGetUi = false;
+    }
+
+    // copyTo 失敗時に元タブが一切書き換えられないこと
+    state.uiAlertResponse = 'YES';
+    state.failCopyTo = true;
+    try {
+      const resCopyFail = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+      assert.strictEqual(resCopyFail.recreated, false);
+      assert.strictEqual(resCopyFail.reason, 'BACKUP_FAILED');
+      assertUntouched('copyTo失敗');
+    } finally {
+      state.failCopyTo = false;
+    }
+
+    // setName 失敗時にも元タブが一切書き換えられないこと
+    state.uiAlertResponse = 'YES';
+    state.failSetName = true;
+    try {
+      const resRenameFail = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+      assert.strictEqual(resRenameFail.recreated, false);
+      assert.strictEqual(resRenameFail.reason, 'BACKUP_FAILED');
+      assert.strictEqual(manual.getRange(1, 1).getValue(), '保護対象マニュアル本文', 'setName失敗時も元タブ値が書き換えられないこと');
+      assert.strictEqual(manual.getRange(1, 1).getNote(), '保護メモ', 'setName失敗時も元タブメモが書き換えられないこと');
+    } finally {
+      state.failSetName = false;
+    }
+
+    recordPass(
+      'マニュアル④ 再作成キャンセル・非YES・UI不可・控え作成失敗時の完全保護',
+      'NO/CLOSE/OK/undefined・UI不可・copyTo失敗・setName失敗のいずれでも元のマニュアルタブが一切変更されず、キャンセルやUI不可では控えも作られないこと'
+    );
+  }
+
+  // ⑤ 実シート書き込み内容と onOpen メニュー・COLUMN_SYNC_STATUS 全19項目・入力4〜20行・台帳A〜S列の厳密照合
+  {
+    const ss = new MockSpreadsheet();
+    ss.insertSheet(santeConfig.SHEETS.INPUT);
+    state.activeSpreadsheet = ss;
+    const createdRes = sandbox.setupManualSheet(ss);
+    const manualSheet = createdRes.sheet;
+    const rows2D = manualSheet.getRange(1, 1, manualSheet.getLastRow(), 2).getValues();
+    const fullText = rows2D.map((r) => `${r[0]}\t${r[1]}`).join('\n');
+
+    // (a) onOpen の実際の表示名を取得し、SANTE_MANUAL_MENU_LABELS と完全一致すること
+    state.menuItems = [];
+    state.subMenus = [];
+    state.menuEntries = [];
+    sandbox.onOpen();
+
+    const onOpenMenuTitles = new Set([
+      ...state.menuItems.map((m) => m.menu),
+      ...state.subMenus.map((s) => s.parentMenu),
+      ...state.subMenus.map((s) => s.subMenu),
+    ]);
+    const onOpenItemLabels = state.menuItems.map((m) => m.label);
+    const onOpenAllDisplayNames = new Set([...onOpenMenuTitles, ...onOpenItemLabels]);
+    const manualLabelValues = Object.values(manualMenuLabels);
+
+    manualLabelValues.forEach((lbl) => {
+      assert(onOpenAllDisplayNames.has(lbl), `SANTE_MANUAL_MENU_LABELS の「${lbl}」が onOpen に存在すること`);
+    });
+    onOpenAllDisplayNames.forEach((lbl) => {
+      assert(manualLabelValues.includes(lbl), `onOpen の「${lbl}」が SANTE_MANUAL_MENU_LABELS に漏れなく含まれること`);
+    });
+
+    // (b) onOpen の全メニュー項目（26項目）＋3メニュータイトルすべてが実際のマニュアルシートに書き込まれていること
+    onOpenAllDisplayNames.forEach((lbl) => {
+      assert(fullText.includes(lbl), `実シート内容に onOpen 表示名「${lbl}」が含まれること`);
+    });
+
+    // (c) メンテナンス一覧セクション（実シートの行から抽出）と onOpen のメンテ16項目＋移行4項目が完全一致すること
+    const maintSectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('13. メンテナンスメニューの一覧'));
+    const faqSectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('14. よくある質問'));
+    assert(maintSectionIdx >= 0 && faqSectionIdx > maintSectionIdx, '第13章・第14章が実シートに存在すること');
+    const writtenMaintAndMigColA = rows2D
+      .slice(maintSectionIdx + 1, faqSectionIdx)
+      .map((r) => String(r[0]).trim())
+      .filter((a) => !a.endsWith('の項目') && !a.endsWith('の項目（管理作業用）'));
+    const expectedMaintAndMigLabels = [
+      ...state.menuItems.filter((m) => m.menu === '⚙️ 初期設定・メンテナンス').map((m) => m.label),
+      ...state.menuItems.filter((m) => m.menu === '🛠️ 返書管理・過去データ移行').map((m) => m.label),
+    ];
+    assert.deepStrictEqual(
+      writtenMaintAndMigColA,
+      expectedMaintAndMigLabels,
+      '実シート第13章のA列メニュー一覧が onOpen のメンテ16項目＋移行4項目と完全一致すること'
+    );
+
+    // (d) 実シート全セルから絵文字始まりの「...」引用を全件抽出し、コード定数／onOpen表示名と照合（短縮・誤記メニュー名ゼロ）
+    const allowedEmojiQuotedTokens = new Set([
+      ...onOpenAllDisplayNames,
+      ...Object.values(santeConfig.SHEETS),
+      ...Object.values(santeConfig.COLUMN_SYNC_STATUS),
+      ...santeConfig.INPUT_ROW_LABELS,
+      '🔄 連携ステータス',
+      '📌 消込先なし',
+      '⚠ 要確認項目あり',
+      '⚠ 同一読込内（〜列）に対応する未登録の前方紹介があります',
+    ]);
+    const emojiStartPattern = /「([^\n」]+)」/g;
+    const startsWithUiSymbol = /^(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[1-4]\uFE0F?\u20E3|↕|⏰|⏳|✅|⏭|⚠|🔓|📌|⛔)/u;
+    const foundQuotedMenus = new Set();
+    rows2D.forEach((row, rIdx) => {
+      row.forEach((cellVal, cIdx) => {
+        const text = String(cellVal || '');
+        let m;
+        while ((m = emojiStartPattern.exec(text)) !== null) {
+          const token = m[1];
+          if (!startsWithUiSymbol.test(token)) continue;
+          assert(
+            allowedEmojiQuotedTokens.has(token),
+            `実シート (${rIdx + 1},${cIdx + 1}) の引用「${token}」が onOpen 表示名またはコード定数と一致すること`
+          );
+          if (onOpenAllDisplayNames.has(token)) {
+            foundQuotedMenus.add(token);
+          }
+        }
+      });
+    });
+    // トップレベル6項目すべてが本文中で「...」形式で正確に引用されていること
+    state.menuItems
+      .filter((m) => m.menu === '🏥 SANTE-BRIDGE 連携メニュー')
+      .forEach((m) => {
+        assert(foundQuotedMenus.has(m.label), `トップレベルメニュー「${m.label}」が本文中に完全表記で引用されていること`);
+      });
+
+    // (e) 第5章ステータス一覧セクション（実シートから抽出）が SANTE_CONFIG.COLUMN_SYNC_STATUS 全19項目と完全一致すること
+    const statusSectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('5. 4行目のステータス一覧'));
+    const dailySectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('6. 毎日の操作'));
+    assert(statusSectionIdx >= 0 && dailySectionIdx > statusSectionIdx, '第5章・第6章が実シートに存在すること');
+    const statusSubheadIdx = rows2D.findIndex(
+      (r, idx) => idx > statusSectionIdx && idx < dailySectionIdx && String(r[0]) === '4行目のステータス表示'
+    );
+    assert(statusSubheadIdx > statusSectionIdx, '第5章のステータス表見出しが存在すること');
+    const writtenStatusRows = rows2D.slice(statusSubheadIdx + 1, dailySectionIdx);
+    const writtenStatusValues = writtenStatusRows.map((r) => String(r[0]).trim());
+    const configStatusValues = Object.values(santeConfig.COLUMN_SYNC_STATUS);
+    assert.strictEqual(writtenStatusValues.length, 19, '実シートのステータス一覧が19項目すべて載っていること');
+    assert.deepStrictEqual(
+      writtenStatusValues,
+      configStatusValues,
+      '実シートのステータス一覧が src/Config.js の SANTE_CONFIG.COLUMN_SYNC_STATUS 全19項目と完全一致すること'
+    );
+    writtenStatusRows.forEach((r) => {
+      assert(
+        String(r[1]).includes('【意味】') && String(r[1]).includes('【次にすること】'),
+        `ステータス「${r[0]}」に意味と次にすることが書かれていること`
+      );
+    });
+    // _PREFIX 6項目すべてに先頭一致表示の注記があること
+    Object.keys(santeConfig.COLUMN_SYNC_STATUS)
+      .filter((k) => k.endsWith('_PREFIX'))
+      .forEach((k) => {
+        const val = santeConfig.COLUMN_SYNC_STATUS[k];
+        const row = writtenStatusRows.find((r) => r[0] === val);
+        assert(row && String(row[1]).includes('先頭一致表示'), `_PREFIX 項目「${val}」に後ろに詳細が続く説明があること`);
+      });
+
+    // (f) 第3章（入力シート4〜20行目）がコード定数（STATUS_ROW + SANTE_INPUT_ROW_LABELS 16項目）と完全一致すること
+    const inputSectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('3. 入力シート'));
+    const ledgerSectionIdx = rows2D.findIndex((r) => String(r[0]).startsWith('4. 年度別連携台帳'));
+    assert(inputSectionIdx >= 0 && ledgerSectionIdx > inputSectionIdx);
+    const writtenInputRows = rows2D.slice(inputSectionIdx + 2, ledgerSectionIdx).map((r) => String(r[0]).trim());
+    const expectedInputRows = [
+      `${santeConfig.INPUT_LAYOUT.STATUS_ROW}行目: 🔄 連携ステータス`,
+      ...santeConfig.INPUT_ROW_LABELS.map((lbl, i) => `${santeConfig.INPUT_LAYOUT.ROW_START + i}行目: ${lbl}`),
+    ];
+    assert.deepStrictEqual(
+      writtenInputRows,
+      expectedInputRows,
+      '実シート第3章の4〜20行目一覧が SANTE_INPUT_ROWS / SANTE_INPUT_ROW_LABELS と完全一致すること'
+    );
+
+    // (g) 第4章（年度別連携台帳A〜S列）が SANTE_CONFIG.LEDGER_COLUMNS.HEADERS 19列と完全一致すること
+    const writtenLedgerCols = rows2D.slice(ledgerSectionIdx + 2, statusSectionIdx).map((r) => String(r[0]).trim());
+    const expectedLedgerCols = Array.from(santeConfig.LEDGER_COLUMNS.HEADERS, (h, i) =>
+      `${sandbox.columnNumberToLetter(i + 1)}列: ${h}`
+    );
+    assert.deepStrictEqual(
+      writtenLedgerCols,
+      expectedLedgerCols,
+      '実シート第4章のA〜S列(19列)一覧が SANTE_CONFIG.LEDGER_COLUMNS.HEADERS と完全一致すること'
+    );
+
+    // (h) 重要業務ルール（9de69ac・同時貼付3手順と途中クリア禁止・送信結果未確認・ダッシュボード手書きメモ・PHI・控え復元）の記載確認
+    [
+      '9de69ac',
+      'ファイル → 変更履歴',
+      '1回目の',
+      '2回目の',
+      '絶対に押さないでください',
+      '手書きメモ',
+      '共有範囲を広げない',
+      'Google AI Studio',
+      'テスト目的でも実行しないでください',
+    ].forEach((kw) => {
+      assert(fullText.includes(kw), `実シート内容に必須説明キーワード「${kw}」が含まれること`);
+    });
+
+    recordPass(
+      'マニュアル⑤ 実シート書き込み内容と onOpen・COLUMN_SYNC_STATUS全19項目・入力4〜20行・台帳A〜S列の厳密照合',
+      '実際に書き込まれたマニュアルシートの全セルからメニュー名・ステータス19項目(_PREFIX説明含む)・入力4〜20行・台帳A〜S列・重要業務ルールを照合し、漏れや表記ゆれがゼロであること'
+    );
+  }
+
+  // ⑥ 過去移行除外（A1:D5「来院日」不在・意図的汚染時でも除外・既存月次タブ維持）＆ヘルスチェック不変確認
+  {
+    const ss = new MockSpreadsheet();
+    ss.insertSheet(santeConfig.SHEETS.INPUT);
+    ss.insertSheet(santeConfig.SHEETS.FACILITY_MASTER);
+    const createdManual = sandbox.setupManualSheet(ss).sheet;
+
+    // A1:D5 に「来院日」が（部分一致含め）一切存在しないこと
+    const topA1D5 = createdManual.getRange(1, 1, 5, 4).getValues();
+    topA1D5.forEach((row, rIdx) => {
+      row.forEach((val, cIdx) => {
+        assert(
+          !String(val || '').includes('来院日'),
+          `マニュアルの A1:D5 (${rIdx + 1},${cIdx + 1}) に「来院日」が含まれないこと`
+        );
+      });
+    });
+
+    // isExcludedFromPastMigration 判定
+    assert.strictEqual(sandbox.isExcludedFromPastMigration(manualSheetName), true, 'マニュアルタブが過去移行から除外されること');
+    assert.strictEqual(sandbox.isExcludedFromPastMigration(`${manualBackupPrefix}20261031-0915`), true, '控えタブが過去移行から除外されること');
+    assert.strictEqual(sandbox.isExcludedFromPastMigration(`${manualBackupPrefix}20261031-0915-2`), true, '連番控えタブが過去移行から除外されること');
+    assert.strictEqual(sandbox.isExcludedFromPastMigration('2026年10月'), false, '既存月次タブは除外されないこと');
+
+    // 仮にマニュアルタブ・控えタブの A1:D5 に「来院日」とダミーデータを入れても buildPastDataMigrationSheet に読み取られず、既存月次タブは読み取られること
+    const ssMig = new MockSpreadsheet();
+    ssMig.insertSheet(santeConfig.SHEETS.INPUT);
+    const masterMig = ssMig.insertSheet(santeConfig.SHEETS.FACILITY_MASTER);
+    masterMig.getRange(1, 1, 2, 7).setValues([
+      santeConfig.FACILITY_MASTER_COLUMNS.HEADERS,
+      ['FAC-M01', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+    ]);
+    const poisonedManual = ssMig.insertSheet(manualSheetName);
+    poisonedManual.getRange(1, 1, 2, 14).setValues([
+      ['来院日', '患者ID', '患者氏名', '紹介元病院名', '紹介元診療科', '紹介元医師名', '形態', '当院診療科', '担当医師', '返書日', '済/未', '', '問い合わせ', '備考'],
+      ['2026-10-01', '88001', 'ダミー誤読込禁止患者A', '○○中央病院', '内科', 'ダミー医師', '外来', '内科', '大江健介', '', '', '', '', ''],
+    ]);
+    const poisonedBackup = ssMig.insertSheet(`${manualBackupPrefix}20261031-0915`);
+    poisonedBackup.getRange(1, 1, 2, 14).setValues([
+      ['来院日', '患者ID', '患者氏名', '紹介元病院名', '紹介元診療科', '紹介元医師名', '形態', '当院診療科', '担当医師', '返書日', '済/未', '', '問い合わせ', '備考'],
+      ['2026-10-02', '88002', 'ダミー誤読込禁止患者B', '○○中央病院', '内科', 'ダミー医師', '外来', '内科', '大江健介', '', '', '', '', ''],
+    ]);
+    const monthlySheet = ssMig.insertSheet('2026年10月');
+    monthlySheet.getRange(1, 1, 2, 14).setValues([
+      ['来院日', '患者ID', '患者氏名', '紹介元病院名', '紹介元診療科', '紹介元医師名', '形態', '当院診療科', '担当医師', '返書日', '済/未', '', '問い合わせ', '備考'],
+      ['2026-10-05', '88003', 'ダミー正常月次患者C', '○○中央病院', '内科', 'ダミー医師', '外来', '内科', '大江健介', '', '', '', '', ''],
+    ]);
+    state.activeSpreadsheet = ssMig;
+    state.uiAlertResponse = 'OK';
+    const migRes = sandbox.buildPastDataMigrationSheet(ssMig);
+    assert.deepStrictEqual(Array.from(migRes.processedSheets), ['2026年10月'], 'マニュアル・控えタブは「来院日」があっても除外され、月次タブのみ読み取られること');
+    assert.strictEqual(migRes.totalCount, 1, '月次タブの1件のみ抽出されること');
+    const outMigSheet = ssMig.getSheetByName(santeConfig.SHEETS.PAST_MIGRATION);
+    assert.strictEqual(outMigSheet.getRange(2, 3).getValue(), 'ダミー正常月次患者C');
+
+    // ヘルスチェック: マニュアルなし / マニュアルあり / マニュアル＋控えあり のすべてで ✅ 正常（全項目クリア）のまま不変であること
+    const savedProps = { ...state.props };
+    const savedTriggers = (state.triggers || []).slice();
+    try {
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic.cybozu.com',
+        KINTONE_APP_ID: '195',
+        KINTONE_MASTER_APP_ID: '175',
+        KINTONE_API_TOKEN: 'dummy-token-195',
+        KINTONE_API_TOKEN_MASTER: 'dummy-token-175',
+        REPORT_TEMPLATE_DOC_ID: 'dummy-tpl-001',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-001',
+        SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T000/B000/DUMMY',
+        LW_CLIENT_ID: 'dummy-lw-id',
+        LW_CLIENT_SECRET: 'dummy-lw-sec',
+        LW_SERVICE_ACCOUNT: 'dummy@example.com',
+        LW_PRIVATE_KEY: 'dummy-key',
+        LW_BOT_ID: '12345',
+        LW_REMINDER_TARGET_ID: 'dummy-channel',
+      };
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+
+      // (1) マニュアルタブなし
+      const ssHealthNoManual = new MockSpreadsheet();
+      state.activeSpreadsheet = ssHealthNoManual;
+      sandbox.setupAllSheets();
+      // setupAllSheets で作られたマニュアルを除外した状態の別スプレッドシートで「なし」を検証
+      ssHealthNoManual.sheets.delete(manualSheetName);
+      const hcWithoutManual = sandbox.runSystemHealthCheck(ssHealthNoManual);
+      assert.strictEqual(hcWithoutManual.ok, true);
+      assert(hcWithoutManual.reportText.includes('✅ 正常（全項目クリア）'));
+
+      // (2) マニュアルタブあり
+      sandbox.setupManualSheet(ssHealthNoManual);
+      const hcWithManual = sandbox.runSystemHealthCheck(ssHealthNoManual);
+      assert.strictEqual(hcWithManual.ok, true);
+      assert(hcWithManual.reportText.includes('✅ 正常（全項目クリア）'));
+      assert.strictEqual(hcWithManual.reportText, hcWithoutManual.reportText, 'マニュアルタブ有無でヘルスチェック結果が変わらないこと');
+
+      // (3) マニュアルタブ＋控えタブあり
+      state.uiAlertResponse = 'YES';
+      sandbox.recreateManualSheetWithBackup(ssHealthNoManual, new Date('2026-10-31T02:00:00Z'));
+      const hcWithBackup = sandbox.runSystemHealthCheck(ssHealthNoManual);
+      assert.strictEqual(hcWithBackup.ok, true);
+      assert(hcWithBackup.reportText.includes('✅ 正常（全項目クリア）'));
+      assert.strictEqual(hcWithBackup.reportText, hcWithoutManual.reportText, '控えタブが増えてもヘルスチェック結果が変わらないこと');
+    } finally {
+      state.props = savedProps;
+      state.triggers = savedTriggers;
+    }
+
+    recordPass(
+      'マニュアル⑥ 過去移行除外（A1:D5「来院日」不在・汚染時除外・既存月次タブ維持）＆ヘルスチェック不変確認',
+      'マニュアルの A1:D5 に「来院日」がなく、仮にマニュアルや控えの A1:D5 に「来院日」を入れても過去移行から除外され既存月次タブのみ読み取られ、マニュアル・控えの有無によらずヘルスチェックが ✅ 正常（全項目クリア）のままであること'
+    );
+  }
+
+  // ⑦ 副作用ゼロ（他既存シート不変・外部通信ゼロ・プロパティ/トリガー不変）＆全メニュー位置厳密一致＆appsscript.json無変更
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    ss.sheets.delete(manualSheetName);
+
+    const inputSheet = ss.getSheetByName(santeConfig.SHEETS.INPUT);
+    const bulkSheet = ss.getSheetByName(santeConfig.SHEETS.BULK_JSON_INPUT);
+    const masterSheet = ss.getSheetByName(santeConfig.SHEETS.FACILITY_MASTER);
+    const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName());
+    const dashSheet = ss.getSheetByName(santeConfig.SHEETS.UNREPLIED_DASHBOARD);
+
+    // 各既存シートにダミーデータを置いてスナップショットを取る
+    inputSheet.getRange(7, 3).setValue('ダミー入力保護患者').setNote('入力保護メモ');
+    bulkSheet.getRange(6, 1).setValue('[{"ダミー":"貼付保持確認"}]');
+    masterSheet.getRange(2, 1, 1, 2).setValues([['FAC-P01', 'ダミー保護病院']]);
+    ledgerSheet.getRange(2, 1, 1, 5).setValues([['5001', '2026-10-01 09:00:00', '2026-10-01', '89001', 'ダミー台帳保護患者']]);
+    dashSheet.getRange(25, 1).setValue('ダミー手書きメモ保護');
+
+    const snapshotSheet = (sh) => {
+      const entries = [];
+      for (const [k, cell] of sh.cells.entries()) {
+        entries.push([k, cell.value, cell.note]);
+      }
+      return JSON.stringify(entries.sort());
+    };
+    const beforeSnapshots = {
+      input: snapshotSheet(inputSheet),
+      bulk: snapshotSheet(bulkSheet),
+      master: snapshotSheet(masterSheet),
+      ledger: snapshotSheet(ledgerSheet),
+      dash: snapshotSheet(dashSheet),
+    };
+    const beforeProps = JSON.stringify(state.props);
+    const beforeTriggers = JSON.stringify((state.triggers || []).map((t) => t.getHandlerFunction()));
+    state.httpRequests.length = 0;
+
+    // マニュアル作成（専用メニュー）＋既存表示＋最新版再作成（YES）を実行
+    sandbox.openOrCreateManualSheetMenu({ dummyEvent: true });
+    sandbox.openOrCreateManualSheetMenu({ dummyEvent: true });
+    state.uiAlertResponse = 'YES';
+    sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T03:00:00Z'));
+
+    assert.strictEqual(state.httpRequests.length, 0, 'マニュアル作成・表示・再作成で外部HTTP通信が0件であること');
+    assert.strictEqual(JSON.stringify(state.props), beforeProps, 'スクリプトプロパティが一切変更されないこと');
+    assert.strictEqual(
+      JSON.stringify((state.triggers || []).map((t) => t.getHandlerFunction())),
+      beforeTriggers,
+      'トリガーが一切変更されないこと'
+    );
+    assert.strictEqual(snapshotSheet(inputSheet), beforeSnapshots.input, '紹介・逆紹介入力シートが変わらないこと');
+    assert.strictEqual(snapshotSheet(bulkSheet), beforeSnapshots.bulk, '📥 大量JSON貼付シートが変わらないこと');
+    assert.strictEqual(snapshotSheet(masterSheet), beforeSnapshots.master, '施設マスターシートが変わらないこと');
+    assert.strictEqual(snapshotSheet(ledgerSheet), beforeSnapshots.ledger, '年度別連携台帳シートが変わらないこと');
+    assert.strictEqual(snapshotSheet(dashSheet), beforeSnapshots.dash, '📋 未返書・FAX未送信一覧シートが変わらないこと');
+
+    // onOpen の全メニュー構成・順序・区切り線位置・関数名（既存100%不変＋メンテ最後の区切り線と過去データ移行サブメニューの間の2項目のみ追加）
+    state.menuItems = [];
+    state.subMenus = [];
+    state.menuEntries = [];
+    sandbox.onOpen();
+
+    assert.deepStrictEqual(
+      state.menuEntries.filter((e) => e.menu === '🏥 SANTE-BRIDGE 連携メニュー'),
+      [
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '🚀 一括実行（第一報生成・kintone連携・台帳反映）', fnName: 'executeBatchProcess' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '🔍 全列の5重ロック再照合', fnName: 'reRunFiveLockMatchingForAllColumns' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '🧹 送信完了・処理済列のクリア整理', fnName: 'clearCompletedColumns' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'separator' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '📥 大量JSONを読み込む（月次チェック・100件超対応）', fnName: 'loadBulkJsonFromSheet' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '🧹 重複・既消込済・対象外を一括除外（漏れ分のみ残す）', fnName: 'excludeMonthlyNonMissingColumns' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'item', label: '🔓 選択列の重複ガードを解除（登録許可）', fnName: 'unlockDuplicateGuardForSelectedColumns' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'separator' },
+        { menu: '🏥 SANTE-BRIDGE 連携メニュー', kind: 'submenu', subMenu: '⚙️ 初期設定・メンテナンス' },
+      ],
+      'トップレベルメニューの表示名・並び・区切り線・呼び出し関数が完全に不変であること'
+    );
+
+    assert.deepStrictEqual(
+      state.menuEntries.filter((e) => e.menu === '⚙️ 初期設定・メンテナンス'),
+      [
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📝 第一報ドキュメントのみ先行生成', fnName: 'executeFirstReportGenerationOnly' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📌 消込先なしの返書列を処理済クリア', fnName: 'clearUnmatchedNoForwardReplyColumns' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '🩺 システム稼働ヘルスチェック', fnName: 'runSystemHealthCheck' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'separator' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📋 3タブ初期構築・フォーマット整備', fnName: 'setupAllSheets' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📋 未返書・FAX未送信一覧シートを作成・更新', fnName: 'setupUnrepliedDashboardSheet' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '↕️ 連携台帳を受診日昇順に並び替え', fnName: 'sortCurrentLedgerSheetManual' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '🔄 施設マスターをkintoneから今すぐ同期', fnName: 'syncFacilityMasterFromKintoneManual' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）', fnName: 'setupFacilityMasterSyncTrigger' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）', fnName: 'setupReminderScheduleTrigger' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📢 未返書リストを今すぐ通知（LINE WORKS / Slack）', fnName: 'sendUnrepliedRemindersManual' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'separator' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '🔄 入力シートの全リセット（未処理列も消去）', fnName: 'resetInputSheetAllColumns' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📄 第一報Googleドキュメント標準テンプレート生成', fnName: 'handleCreateDefaultTemplateMenu' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '🔑 スクリプトプロパティ初期化', fnName: 'initScriptPropertiesTemplate' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '🔔 Slack疎通テスト通知', fnName: 'testSlackWebhookConnection' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'separator' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📖 使い方マニュアルを作成・表示', fnName: 'openOrCreateManualSheetMenu' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📖 使い方マニュアルを最新版で再作成', fnName: 'recreateManualSheetMenu' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'submenu', subMenu: '🛠️ 返書管理・過去データ移行' },
+      ],
+      '⚙️ 初期設定・メンテナンス の既存14項目・区切り線が1バイトも変わらず、最後の区切り線と過去データ移行サブメニューの間に新2項目のみ追加されていること'
+    );
+
+    assert.deepStrictEqual(
+      state.menuEntries.filter((e) => e.menu === '🛠️ 返書管理・過去データ移行'),
+      [
+        { menu: '🛠️ 返書管理・過去データ移行', kind: 'item', label: '1️⃣ 全月タブ合体＆返書ステータス自動判定シート作成', fnName: 'buildPastDataMigrationSheet' },
+        { menu: '🛠️ 返書管理・過去データ移行', kind: 'item', label: '2️⃣ 移行用CSVダウンロード（BOM付UTF-8）', fnName: 'downloadMigrationCsv' },
+        { menu: '🛠️ 返書管理・過去データ移行', kind: 'item', label: '3️⃣ kintoneアプリBへ一括POST＋年度別台帳反映', fnName: 'sendPastDataToKintoneAppB' },
+        { menu: '🛠️ 返書管理・過去データ移行', kind: 'item', label: '4️⃣ 移行用シートのリセット（登録済み確認後）', fnName: 'resetPastDataMigrationSheet' },
+      ],
+      '🛠️ 返書管理・過去データ移行 の4項目が完全に不変であること'
+    );
+
+    // appsscript.json が完全に元の内容のままであること
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'appsscript.json'), 'utf8'));
+    assert.deepStrictEqual(manifest, {
+      timeZone: 'Asia/Tokyo',
+      dependencies: {},
+      exceptionLogging: 'STACKDRIVER',
+      runtimeVersion: 'V8',
+      oauthScopes: [
+        'https://www.googleapis.com/auth/spreadsheets',
+        'https://www.googleapis.com/auth/documents',
+        'https://www.googleapis.com/auth/drive',
+        'https://www.googleapis.com/auth/script.external_request',
+        'https://www.googleapis.com/auth/script.scriptapp',
+      ],
+    });
+
+    recordPass(
+      'マニュアル⑦ 副作用ゼロ（他シート・通信・プロパティ・トリガー不変）＆全メニュー位置厳密一致＆appsscript.json無変更',
+      'マニュアル作成・表示・再作成で他既存シート・外部通信・スクリプトプロパティ・トリガーが変わらず、onOpen の全メニュー構成は既存不変＋新2項目のみで、appsscript.json も無変更であること'
     );
   }
 }

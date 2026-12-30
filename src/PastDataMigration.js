@@ -35,12 +35,17 @@ function isExcludedFromPastMigration(sheetName) {
   const migrationSheetName =
     (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.PAST_MIGRATION) ||
     '【kintone一括登録用】紹介・逆紹介';
+  const manualSheetName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.MANUAL) ||
+    '📖 使い方マニュアル';
 
   if (
     name === migrationSheetName ||
     name === SANTE_CONFIG.SHEETS.INPUT ||
     name === SANTE_CONFIG.SHEETS.FACILITY_MASTER ||
     (SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD && name === SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
+    name === manualSheetName ||
+    name.startsWith(`${manualSheetName}_旧_`) ||
     name.endsWith(SANTE_CONFIG.SHEETS.LEDGER_SUFFIX)
   ) {
     return true;

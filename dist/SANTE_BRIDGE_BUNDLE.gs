@@ -62,6 +62,7 @@ const SANTE_CONFIG = Object.freeze({
     LEDGER_SUFFIX: '年度_連携台帳', // 例: 2026年度_連携台帳
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
+    MANUAL: '📖 使い方マニュアル',
   },
 
   // 大量JSON貼付シート座標定義（HtmlServiceダイアログを使わずシート上で完結させる月次チェック用）
@@ -5376,12 +5377,17 @@ function isExcludedFromPastMigration(sheetName) {
   const migrationSheetName =
     (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.PAST_MIGRATION) ||
     '【kintone一括登録用】紹介・逆紹介';
+  const manualSheetName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.MANUAL) ||
+    '📖 使い方マニュアル';
 
   if (
     name === migrationSheetName ||
     name === SANTE_CONFIG.SHEETS.INPUT ||
     name === SANTE_CONFIG.SHEETS.FACILITY_MASTER ||
     (SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD && name === SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
+    name === manualSheetName ||
+    name.startsWith(`${manualSheetName}_旧_`) ||
     name.endsWith(SANTE_CONFIG.SHEETS.LEDGER_SUFFIX)
   ) {
     return true;
@@ -6289,6 +6295,8 @@ function onOpen() {
     .addItem('🔑 スクリプトプロパティ初期化', 'initScriptPropertiesTemplate')
     .addItem('🔔 Slack疎通テスト通知', 'testSlackWebhookConnection')
     .addSeparator()
+    .addItem('📖 使い方マニュアルを作成・表示', 'openOrCreateManualSheetMenu')
+    .addItem('📖 使い方マニュアルを最新版で再作成', 'recreateManualSheetMenu')
     .addSubMenu(migrationSubMenu);
 
   ui.createMenu('🏥 SANTE-BRIDGE 連携メニュー')
@@ -10456,8 +10464,11 @@ function setupAllSheets() {
   // 5. タブ⑤: 📥 大量JSON貼付（月次漏れチェック用）
   getOrCreateBulkJsonInputSheet(ss);
 
+  // 6. タブ⑥: 📖 使い方マニュアル（ないときだけ一番右へ作成・既存時は無変更・タブ切替なし）
+  setupManualSheet(ss);
+
   ss.toast(
-    '全タブ（紹介・逆紹介入力 / 📥 大量JSON貼付 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧）の整備が完了しました。',
+    '全タブ（紹介・逆紹介入力 / 📥 大量JSON貼付 / 年度別連携台帳 / 施設マスター / 未返書・FAX未送信一覧 / 使い方マニュアル）の整備が完了しました。',
     '📋 初期構築完了',
     6
   );
@@ -10861,4 +10872,1017 @@ function setupFacilityMasterSyncTrigger() {
       6
     );
   }
+}
+
+// ============================================================================
+// 📖 使い方マニュアルタブ 作成・表示・最新版再作成モジュール
+// ============================================================================
+
+const SANTE_MANUAL_SPEC_COMMIT = '9de69ac';
+
+/**
+ * マニュアル本文内で参照するメニュー表示名定数（onOpen の表示名と完全一致させる）
+ * ※既存の onOpen のコード行は変更せず、マニュアル生成と自動テストの照合専用として定義する
+ */
+const SANTE_MANUAL_MENU_LABELS = Object.freeze({
+  TOP_MENU: '🏥 SANTE-BRIDGE 連携メニュー',
+  MAINTENANCE_SUBMENU: '⚙️ 初期設定・メンテナンス',
+  MIGRATION_SUBMENU: '🛠️ 返書管理・過去データ移行',
+  BATCH_PROCESS: '🚀 一括実行（第一報生成・kintone連携・台帳反映）',
+  RERUN_FIVE_LOCK: '🔍 全列の5重ロック再照合',
+  CLEAR_COMPLETED: '🧹 送信完了・処理済列のクリア整理',
+  LOAD_BULK_JSON: '📥 大量JSONを読み込む（月次チェック・100件超対応）',
+  EXCLUDE_MONTHLY: '🧹 重複・既消込済・対象外を一括除外（漏れ分のみ残す）',
+  UNLOCK_DUPLICATE: '🔓 選択列の重複ガードを解除（登録許可）',
+  FIRST_REPORT_ONLY: '📝 第一報ドキュメントのみ先行生成',
+  CLEAR_UNMATCHED_REPLY: '📌 消込先なしの返書列を処理済クリア',
+  HEALTH_CHECK: '🩺 システム稼働ヘルスチェック',
+  SETUP_ALL_SHEETS: '📋 3タブ初期構築・フォーマット整備',
+  SETUP_DASHBOARD: '📋 未返書・FAX未送信一覧シートを作成・更新',
+  SORT_LEDGER: '↕️ 連携台帳を受診日昇順に並び替え',
+  SYNC_FACILITY_MASTER: '🔄 施設マスターをkintoneから今すぐ同期',
+  SETUP_FACILITY_SYNC_TRIGGER: '⏰ 施設マスター自動同期トリガー設定（毎週月曜 3:00）',
+  SETUP_REMINDER_TRIGGER: '⏰ 未返書リマインド定期トリガー設定（毎週月・木 9:00）',
+  SEND_REMINDER_NOW: '📢 未返書リストを今すぐ通知（LINE WORKS / Slack）',
+  RESET_INPUT_ALL: '🔄 入力シートの全リセット（未処理列も消去）',
+  CREATE_DEFAULT_TEMPLATE: '📄 第一報Googleドキュメント標準テンプレート生成',
+  INIT_SCRIPT_PROPERTIES: '🔑 スクリプトプロパティ初期化',
+  TEST_SLACK: '🔔 Slack疎通テスト通知',
+  OPEN_OR_CREATE_MANUAL: '📖 使い方マニュアルを作成・表示',
+  RECREATE_MANUAL: '📖 使い方マニュアルを最新版で再作成',
+  MIGRATION_BUILD: '1️⃣ 全月タブ合体＆返書ステータス自動判定シート作成',
+  MIGRATION_CSV: '2️⃣ 移行用CSVダウンロード（BOM付UTF-8）',
+  MIGRATION_POST: '3️⃣ kintoneアプリBへ一括POST＋年度別台帳反映',
+  MIGRATION_RESET: '4️⃣ 移行用シートのリセット（登録済み確認後）',
+});
+
+/**
+ * マニュアルタブ名を返す
+ * @return {string}
+ */
+function getManualSheetName() {
+  return (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.MANUAL) || '📖 使い方マニュアル';
+}
+
+/**
+ * マニュアル再作成時の控えタブ名プレフィックスを返す
+ * @return {string}
+ */
+function getManualBackupSheetPrefix() {
+  return `${getManualSheetName()}_旧_`;
+}
+
+/**
+ * 引数が Spreadsheet オブジェクトかを判定し、それ以外（メニューイベント等）の場合はアクティブスプレッドシートを返す
+ * @param {*=} maybeSpreadsheet
+ * @return {GoogleAppsScript.Spreadsheet.Spreadsheet|null}
+ */
+function resolveSpreadsheetArgForManual(maybeSpreadsheet) {
+  if (
+    maybeSpreadsheet &&
+    typeof maybeSpreadsheet === 'object' &&
+    typeof maybeSpreadsheet.getSheetByName === 'function'
+  ) {
+    return maybeSpreadsheet;
+  }
+  return typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getActiveSpreadsheet === 'function'
+    ? SpreadsheetApp.getActiveSpreadsheet()
+    : null;
+}
+
+/**
+ * Asia/Tokyo の現在日時から重複しない控えタブ名（📖 使い方マニュアル_旧_YYYYMMDD-HHMM、重複時は -2, -3...）を生成する
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet
+ * @param {Date=} nowDate
+ * @return {string}
+ */
+function buildUniqueManualBackupSheetName(spreadsheet, nowDate) {
+  const dt = nowDate instanceof Date && !isNaN(nowDate.getTime()) ? nowDate : new Date();
+  const stamp = Utilities.formatDate(dt, 'Asia/Tokyo', 'yyyyMMdd-HHmm');
+  const baseName = `${getManualBackupSheetPrefix()}${stamp}`;
+  if (!spreadsheet.getSheetByName(baseName)) {
+    return baseName;
+  }
+  let seq = 2;
+  while (spreadsheet.getSheetByName(`${baseName}-${seq}`)) {
+    seq++;
+  }
+  return `${baseName}-${seq}`;
+}
+
+/**
+ * マニュアルのセル文字列が数式（=, +, -, @ 始まり）として解釈されないように安全化する
+ * @param {string} raw
+ * @return {string}
+ */
+function sanitizeManualPlainText(raw) {
+  const text = String(raw !== undefined && raw !== null ? raw : '');
+  const trimmed = text.trim();
+  if (/^[=+\-@]/.test(trimmed)) {
+    return `（記号）${trimmed}`;
+  }
+  return text;
+}
+
+/**
+ * 現在の業務仕様（9de69ac）に完全対応した「📖 使い方マニュアル」タブの行データを構築する
+ * @return {Array<{type: 'title'|'notice'|'section'|'subhead'|'warn'|'danger'|'row', colA: string, colB: string}>}
+ */
+function buildManualSheetRows() {
+  const M = SANTE_MANUAL_MENU_LABELS;
+  const SH = SANTE_CONFIG.SHEETS;
+  const PH = SANTE_CONFIG.PHASES;
+  const S = SANTE_CONFIG.COLUMN_SYNC_STATUS;
+  const RS = SANTE_CONFIG.REPLY_STATUS;
+  const FS = SANTE_CONFIG.FAX_STATUS;
+  const VT = SANTE_CONFIG.VISIT_TYPES;
+  const IN = SANTE_CONFIG.INPUT_LAYOUT;
+  const ROWS = SANTE_INPUT_ROWS;
+  const LABELS = SANTE_INPUT_ROW_LABELS;
+  const LEDGER_HEADERS = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS;
+  const BULK = SANTE_CONFIG.BULK_JSON_LAYOUT;
+  const K = SANTE_CONFIG.KINTONE;
+  const manualName = getManualSheetName();
+  const backupExample = `${getManualBackupSheetPrefix()}YYYYMMDD-HHMM`;
+  const timeBudgetSec = Math.round((SANTE_CONFIG.BATCH_LIMITS.TIME_BUDGET_MS || 270000) / 1000);
+
+  const rows = [];
+  const pushRow = (type, colA, colB) => {
+    rows.push({
+      type: type,
+      colA: sanitizeManualPlainText(colA),
+      colB: sanitizeManualPlainText(colB),
+    });
+  };
+
+  // 1〜2行目（固定表示。A1:D5に特定見出し語を置かない）
+  pushRow(
+    'title',
+    `${manualName}（サンテ溝上病院 地域連携室）`,
+    `対応バージョン: v${SANTE_CONFIG.VERSION}（仕様基準: ${SANTE_MANUAL_SPEC_COMMIT}） / このタブは操作説明書です`
+  );
+  pushRow(
+    'notice',
+    '更新と控えのルール（必読）',
+    `このマニュアルは現在の業務仕様（${SANTE_MANUAL_SPEC_COMMIT}）に対応しています。すでに「${manualName}」タブがある場合、自動では書き換わりません（メモを書き足しても残ります）。最新版に更新するときはメニュー「${M.TOP_MENU}」→「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行してください。書き換え前に日付付きの控えタブ（${backupExample}）を自動保存します。元に戻したいときは「ファイル → 変更履歴」または控えタブを確認してください。`
+  );
+
+  // =========================================================================
+  // 1. 目的とシステム全体の流れ・対応バージョン
+  // =========================================================================
+  pushRow(
+    'section',
+    '1. 目的とシステム全体の流れ・対応バージョン',
+    'このシステムでできること、処理の順番、用語の意味をまとめています。'
+  );
+  pushRow(
+    'row',
+    '対応バージョン・更新の仕組み',
+    `対応仕様: ${SANTE_MANUAL_SPEC_COMMIT}（SANTE-BRIDGE v${SANTE_CONFIG.VERSION}）。「${M.SETUP_ALL_SHEETS}」や「${M.OPEN_OR_CREATE_MANUAL}」は、このタブがまだないときだけ新しく作ります。すでにある場合は上書きしないため、最新版へ切り替えるときは「${M.RECREATE_MANUAL}」を使ってください。`
+  );
+  pushRow(
+    'row',
+    '全体の流れ',
+    `① 病院の Google Workspace の Gemini（Gem）で診療情報提供書 PDF を読み取り、JSON を作ります。\n② JSON を「${SH.INPUT}」の ${IN.PASTE_CELL} セル（100件超の月次チェック等は「${SH.BULK_JSON_INPUT}」の A${BULK.PASTE_START_ROW} 以降）へ貼り付けて展開します。\n③ 展開時に自動で、施設マスター名寄せ・担当医師チェック・重複チェック・返書と後方の「5重ロック照合」が走ります。\n④ 職員が目視確認と必要な修正を行ったあと、「${M.BATCH_PROCESS}」を実行します。\n⑤ 処理結果が kintone（App ${K.DEFAULT_APP_ID}）、年度別連携台帳、第一報の Google ドキュメントに反映され、完了件数（患者情報なし）が Slack に通知されます。未返書と第一報FAX未送信は定期トリガー等で LINE WORKS（詳細）と Slack（件数のみ）にリマインド通知されます。`
+  );
+  pushRow(
+    'row',
+    '一括実行の処理順序と範囲',
+    `「${M.BATCH_PROCESS}」は次の順番で動きます。\n① 事前確認: 未確定・対象外・重複・同一消込先ID競合・送信結果未確認・解除ハッシュを判定します。\n② 第一報 Google ドキュメント生成: すべてのデータで作るわけではありません。15行目「${LABELS[ROWS.NEED_FIRST_REPORT - IN.ROW_START]}」が ON かつ 16行目「${LABELS[ROWS.REPORT_DOC_URL - IN.ROW_START]}」が空欄の有効列だけ生成します（初期ONになるのは「${PH.FORWARD}」かつ受診日確定かつ「${VT.INPATIENT}」の列のみ。手動で ON/OFF 変更できます）。院内備考（19行目）は外部FAX誤露出防止のため第一報に出力されません。\n③ kintone App ${K.DEFAULT_APP_ID} へ新規登録（POST）→ 年度別連携台帳へ追記 → 入力列へ反映済記録（対象は「${PH.FORWARD}」と「${PH.BACKWARD}」のみ、100件区切りで実行）。\n④ kintone App ${K.DEFAULT_APP_ID} へ返書消込（PUT）→ 年度別連携台帳の返書更新 → 入力列へ完了記録（対象は18行目に消込先IDが入った「${PH.REPLY}」と「${PH.BACKWARD}」、100件区切りで実行）。\n⑤ 完走時のみ完了列（施設マスター部分一致列を除く）と ${IN.PASTE_RANGE} を自動クリアして左詰めし、画面通知と Slack 通知（1件以上処理時、患者情報なし）を行います。`
+  );
+  pushRow(
+    'row',
+    '主な専門用語の説明',
+    `・JSON（ジェイソン）: Gemini（Gem）が出力する、患者ごとの項目が整理されたテキストデータのことです。\n・消込（けしこみ）: 返書や逆紹介を元の前方紹介記録に対応づけて、返書ステータスを「${RS.COMPLETED}」にし、返書日を記録する処理です。\n・名寄せ（なよせ）: 施設名の表記ゆれ（医療法人〇〇会、略称など）を「${SH.FACILITY_MASTER}」と照合して正式名称と更新用キーにそろえる処理です。\n・チャンク: kintone へ送るときの最大100件ずつのまとまりです。`
+  );
+  pushRow(
+    'row',
+    `連携フェーズ6分類（8行目）`,
+    `入力シートの8行目は次の6分類です（kintone App ${K.DEFAULT_APP_ID} 側は従来の4択を維持し、登録対象外の3分類は送信しません）。\n・${PH.FORWARD}: 他院からの紹介。kintone・台帳へ新規登録。初期返書ステータスは通常「${RS.UNCREATED}」（備考に「返書不要」「書かない」「返書なし」「記載不要」がある場合は「${RS.NOT_REQUIRED}」）。\n・${PH.BACKWARD}: 当院から他院への逆紹介。kintone・台帳へ新規登録（形態の「${VT.EXAM}」は自動で「${VT.OUTPATIENT}」に補正、20行目の紹介先診療科は空欄、返書ステータスは「${RS.NOT_APPLICABLE}」）。該当する未返書前方が1件見つかれば返書消込も同時に行います。\n・${PH.REPLY}: 紹介元への返書。新規レコードは作らず、5重ロックで特定した元の前方紹介レコードの返書日と返書ステータス（「${RS.COMPLETED}」）を更新します。\n・${PH.REPORT_LETTER} / ${PH.INQUIRY} / ${PH.OTHER}: シート上の分類専用です。kintone・台帳への登録も返書消込も行わず、一括実行で「${S.EXCLUDED_DONE}」としてクリアされます。`
+  );
+  pushRow(
+    'row',
+    '5重ロック照合の条件と複数候補時の動作',
+    `「${PH.REPLY}」または「${PH.BACKWARD}」で受診日（返書日）が有効な列に対し、受診日の会計年度と前年度の台帳から次の5条件で元の前方紹介を探します。\n・ロック1（患者特定）: 双方に患者IDがある場合は患者ID一致（先頭の0の有無は吸収）。どちらかが空欄の場合は空白を除いた患者氏名一致。\n・ロック2（施設特定）: 名寄せ後の更新用キー一致、または法人格・法人名・空白を除いた施設名（コア名）の完全一致（単なる部分一致は別施設の取り違え防止のため一致としません）。\n・ロック3（医師名一致）: 連携先医師名から空白・敬称（先生・医師・Dr.等）を除き連名分割したうえで、いずれかの医師名が部分一致すること（片方が空欄なら不一致）。\n・ロック4（未返書状態）: 台帳側が「${PH.FORWARD}」で、返書日が空欄、かつ返書ステータスが「${RS.UNCREATED}」または空欄であること（「${RS.COMPLETED}」「${RS.NOT_REQUIRED}」「${RS.NOT_APPLICABLE}」は除外）。\n・ロック5（単一候補のみ自動設定）: 条件を満たす候補を「返書日≧前方受診日」優先→「最新受診日」順で並べます。候補がちょうど1件のときだけ18行目へ自動入力します。候補が複数あるときは誤消込を防ぐため自動では消し込まず、18行目を空欄（薄黄色）にしてメモへ候補一覧を表示し、「${S.REPLY_CANDIDATE_REVIEW}」で停止します。`
+  );
+
+  // =========================================================================
+  // 2. シートの一覧と役割
+  // =========================================================================
+  pushRow('section', '2. シートの一覧と役割', 'このスプレッドシートにある全タブの用途です。');
+  pushRow('subhead', 'シート名', '役割・主な使い方');
+  pushRow(
+    'row',
+    SH.INPUT,
+    `日々のメイン作業タブです。${IN.PASTE_CELL} セルへ JSON を貼るとC列以降に1件＝1列で横展開され、内容確認・再照合・一括実行・整理を行います。`
+  );
+  pushRow(
+    'row',
+    SH.BULK_JSON_INPUT,
+    `月次チェックなど100件超の大量JSON読込用タブです。A${BULK.PASTE_START_ROW} 以降に分けて貼り付け、${BULK.APPEND_MODE_CELL} チェックボックスを確認してから「${M.LOAD_BULK_JSON}」を実行します。`
+  );
+  pushRow(
+    'row',
+    SH.FACILITY_MASTER,
+    `医療機関の正式名称・更新用キー・住所・FAX番号・別名の辞書です。kintone App ${K.DEFAULT_MASTER_APP_ID}（医療機関・施設等データベース）から手動（「${M.SYNC_FACILITY_MASTER}」）または毎週月曜 3:00 の自動トリガーで同期されます。改称時は旧名称が別名列（E〜G列）へ自動退避され、更新用キー空欄の手動仮登録行は末尾に残ります。`
+  );
+  pushRow(
+    'row',
+    `（会計年度）${SH.LEDGER_SUFFIX}（例: 2026${SH.LEDGER_SUFFIX}）`,
+    `日本の会計年度（4月1日〜翌3月31日）ごとの蓄積台帳です。kintone App ${K.DEFAULT_APP_ID} への新規登録・返書消込の結果が自動記録され、追記時に受診日昇順で自動並び替えされます。5重ロック照合・重複チェック・未返書リマインド・ダッシュボードの参照元です。`
+  );
+  pushRow(
+    'row',
+    SH.PAST_MIGRATION,
+    `過去の月別シートを合体して kintone App ${K.DEFAULT_APP_ID} へ一括移行するための作業タブです。「${M.MIGRATION_SUBMENU}」のメニューで使用します。`
+  );
+  pushRow(
+    'row',
+    SH.UNREPLIED_DASHBOARD,
+    `当年度（＋存在すれば前年度）の連携台帳から数式で自動集計する一覧タブです。KPIサマリー、担当医師別の未返書内訳、未返書一覧（A〜M列）、第一報FAX未送信一覧（O〜W列）を表示します。自動集計専用のため、ステータス変更は年度別連携台帳タブで行ってください。`
+  );
+  pushRow(
+    'row',
+    manualName,
+    `この操作マニュアルタブです。一度作られたあとは自動上書きされません。最新版に更新するときは「${M.RECREATE_MANUAL}」を実行します。`
+  );
+  pushRow(
+    'row',
+    backupExample,
+    `「${M.RECREATE_MANUAL}」を実行したときに、書き換え前のマニュアルを保存する自動控えタブです（同じ分に再実行すると末尾に -2、-3 が付きます）。自動削除はされません。`
+  );
+
+  // =========================================================================
+  // 3. 入力シート「紹介・逆紹介入力」の4〜20行目
+  // =========================================================================
+  pushRow(
+    'section',
+    `3. 入力シート「${SH.INPUT}」の4〜20行目`,
+    `C列以降は1件につき1列で横展開されます（${IN.PASTE_RANGE} は日常の JSON 貼付枠、1〜4行目とA〜B列は固定表示）。`
+  );
+  pushRow('subhead', '行番号・B列ラベル', '入る内容と自動処理のポイント');
+
+  const inputRowDescriptions = {
+    [ROWS.VISIT_DATE]: `YYYY-MM-DD 形式の文字列（@書式）。「${PH.REPLY}」のときは返書日を入れます。空欄や読めない日付は当日補完せず保留になります。kintone 登録後はセルのメモにレコードIDと日時が記録されます。`,
+    [ROWS.PATIENT_ID]: '当院の患者ID（先頭の0が消えないよう文字列書式 @ を適用）。',
+    [ROWS.PATIENT_NAME]: '患者の氏名。',
+    [ROWS.PHASE]: `6分類プルダウン（${PH.FORWARD} / ${PH.BACKWARD} / ${PH.REPLY} / ${PH.REPORT_LETTER} / ${PH.INQUIRY} / ${PH.OTHER}）。空欄や未知値は保留になります。`,
+    [ROWS.VISIT_TYPE]: `3択プルダウン（${VT.OUTPATIENT} / ${VT.INPATIENT} / ${VT.EXAM}）。「${PH.BACKWARD}」では「${VT.EXAM}」が自動で「${VT.OUTPATIENT}」に補正されます。`,
+    [ROWS.FACILITY_NAME]: `「${SH.FACILITY_MASTER}」と照合し、完全一致・コア一致なら正式名称へ自動変換します。部分一致や未一致時は上書きせずセルのメモに警告を出します（部分一致の列は確認のため一括実行後もシートに残ります）。`,
+    [ROWS.FACILITY_DEPT]: '相手先医療機関の診療科（自由記述）。重複・同日別科の比較時は表記ゆれを統一して比べます。',
+    [ROWS.FACILITY_DOCTOR]: '相手先の医師名（連名表記にも対応）。5重ロックのロック3と重複チェックに使います。',
+    [ROWS.OUR_DEPT]: `5択プルダウン（${K.OUR_DEPT_OPTIONS.join(' / ')}）。`,
+    [ROWS.OUR_DOCTOR]: `現役${K.OUR_DOCTOR_OPTIONS.length}名（常勤7名＋非常勤6名）のプルダウン。登録外の医師名が入ると薄黄色背景と警告メモが付き、そのまま一括実行すると kintone・台帳の担当医師は空欄になって備考欄へ退避されます。`,
+    [ROWS.NEED_FIRST_REPORT]: `チェックボックス。「${PH.FORWARD}」かつ受診日確定かつ「${VT.INPATIENT}」のときだけ初期 ON（手動で ON/OFF 変更可）。ON で16行目が空欄の列に対して第一報ドキュメントを作ります。`,
+    [ROWS.REPORT_DOC_URL]: '生成された第一報 Google ドキュメントの URL が自動入力されます。すでに URL がある列は再作成されません。',
+    [ROWS.FAX_SENT]: `チェックボックス。一括実行時に ON なら FAX送信状況が「${FS.SENT}」（OFF かつ第一報作成 ON なら「${FS.UNSENT}」、両方 OFF なら「${FS.NOT_REQUIRED}」）。処理後の列整理の判定にも使います。`,
+    [ROWS.TARGET_RECORD_INFO]: '返書・後方で5重ロックが1件に確定すると「kintone#<ID> (<受診日>受診分)」が入ります。複数候補や要確認時は空欄（薄黄色）＋メモに候補一覧が出るので、確認して手入力します。消込後はメモに [消込完了] が付きます。',
+    [ROWS.REMARKS]: `院内向けの備考・連絡事項。前方で「返書不要」「書かない」「返書なし」「記載不要」を含むと初期返書ステータスが「${RS.NOT_REQUIRED}」になります。外部誤露出防止のため第一報ドキュメントには出力されません。`,
+    [ROWS.REFERRAL_DEPT]: `7択プルダウン（${K.REFERRAL_DEPT_OPTIONS.join(' / ')}）。「${PH.FORWARD}」の宛先科専用で、「${PH.BACKWARD}」など前方以外では自動的に空欄になります。`,
+  };
+
+  pushRow(
+    'row',
+    `${IN.STATUS_ROW}行目: 🔄 連携ステータス`,
+    `各列の処理状況・重複警告・保留・完了を表示します。全${Object.keys(S).length}種類の意味と対処法は「5. ${IN.STATUS_ROW}行目のステータス一覧」を参照してください。`
+  );
+  LABELS.forEach((label, idx) => {
+    const rowNum = IN.ROW_START + idx;
+    pushRow('row', `${rowNum}行目: ${label}`, inputRowDescriptions[rowNum] || '');
+  });
+
+  // =========================================================================
+  // 4. 年度別連携台帳のA〜S列
+  // =========================================================================
+  pushRow(
+    'section',
+    `4. 年度別連携台帳（例: 2026${SH.LEDGER_SUFFIX}）のA〜S列`,
+    `全${LEDGER_HEADERS.length}列の構成です（1行目ヘッダーとA〜E列はスクロール固定）。`
+  );
+  pushRow('subhead', '列・見出し名', '格納される内容とルール');
+
+  const ledgerColDescriptions = [
+    `kintone App ${K.DEFAULT_APP_ID} への新規登録（POST）時に発番されたレコードID。返書消込時の更新行特定にも使います。`,
+    '台帳へ追記された日時（YYYY-MM-DD HH:mm:ss）。',
+    '受診日・紹介日（YYYY-MM-DD）。追記時に受診日昇順→kintoneレコードID昇順で自動並び替えされます。',
+    '当院の患者ID。',
+    '患者の氏名（A〜E列まで横スクロール固定）。',
+    `2択プルダウン（${PH.FORWARD} / ${PH.BACKWARD}）。`,
+    `3択プルダウン（${VT.OUTPATIENT} / ${VT.INPATIENT} / ${VT.EXAM}。後方は ${VT.OUTPATIENT} または ${VT.INPATIENT}）。`,
+    `「${SH.FACILITY_MASTER}」から取得した kintone ルックアップ用の更新用キー。`,
+    '名寄せ後の正式な医療機関名（マスター未一致時は入力された施設名）。',
+    '相手先医療機関の診療科。',
+    '相手先の医師名。',
+    `正規化後の当院担当診療科（5択プルダウン: ${K.OUR_DEPT_OPTIONS.join(' / ')}）。`,
+    `正規化後の当院担当医師（現役${K.OUR_DOCTOR_OPTIONS.length}名プルダウン。未登録医・退職医は空欄になりR列備考へ退避）。`,
+    `4択プルダウン（${RS.UNCREATED}〔薄赤〕 / ${RS.COMPLETED}〔薄緑〕 / ${RS.NOT_REQUIRED}〔灰〕 / ${RS.NOT_APPLICABLE}）。返書消込で「${RS.COMPLETED}」へ自動更新されます。`,
+    '返書消込で記録された返書日（YYYY-MM-DD）。',
+    '生成された第一報 Google ドキュメントの URL。',
+    `3択プルダウン（${FS.UNSENT}〔薄黄〕 / ${FS.SENT} / ${FS.NOT_REQUIRED}）。第一報FAX送信後に台帳で「${FS.SENT}」へ更新します。`,
+    '備考・連絡事項（選択肢外の診療科・担当医の退避メモも含みます）。',
+    `前方紹介の宛先科（7択プルダウン）。「${PH.BACKWARD}」では必ず空欄になります。`,
+  ];
+
+  LEDGER_HEADERS.forEach((header, idx) => {
+    const colLetter = columnNumberToLetter(idx + 1);
+    pushRow('row', `${colLetter}列: ${header}`, ledgerColDescriptions[idx] || '');
+  });
+
+  // =========================================================================
+  // 5. 4行目のステータス一覧（COLUMN_SYNC_STATUS 全19項目）
+  // =========================================================================
+  pushRow(
+    'section',
+    `5. ${IN.STATUS_ROW}行目のステータス一覧（全${Object.keys(S).length}項目）`,
+    `「${SH.INPUT}」の${IN.STATUS_ROW}行目に出るすべての表示の意味と、職員が次にすることです。`
+  );
+  pushRow(
+    'warn',
+    '後ろに詳細が続く表示（6項目）の見分け方',
+    `一覧のうち「${S.DUPLICATE_PREFIX}」「${S.SAME_DAY_OTHER_DEPT_PREFIX}」「${S.BATCH_DUPLICATE_PREFIX}」「${S.BATCH_OTHER_DEPT_PREFIX}」「${S.ALREADY_REPLIED_PREFIX}」「${S.TARGET_ID_CONFLICT_PREFIX}」の6項目（コード定数末尾が _PREFIX）は、画面上では後ろに括弧で詳細が続いて表示されます。\n・既存台帳との一致: 「（既存: kintone#1234）」や「（kintone#1234）」のように kintone 番号が付きます。\n・同じシート左側列との一致・競合: 「（C列と重複）」「（C列）」「（C列と競合）」のように列記号が付きます。\n・既消込済: 「（既存: kintone#1234 / 返書日:2026-10-12）」のように番号と返書日が付きます（要確認の「${S.ALREADY_REPLIED_REVIEW}」とは別表示です）。\n・さらに「${S.DUPLICATE_PREFIX}」「${S.BATCH_DUPLICATE_PREFIX}」でも4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} がある場合は比較項目の片方が空欄の要確認候補のため、月次一括除外では消えません。`
+  );
+  pushRow('subhead', '4行目のステータス表示', '意味 ／ 次にすること');
+
+  const statusExplanations = {
+    PENDING: `【意味】まだ kintone・台帳へ反映されていない通常の未処理状態です。\n【次にすること】5〜20行目と警告メモを確認し、「${M.BATCH_PROCESS}」を実行します。`,
+    SYNCED: `【意味】kintone と年度別連携台帳への登録・返書消込が完了した状態です。通常は一括実行の完了時に自動クリアされますが、施設マスター部分一致列や${timeBudgetSec}秒中断時の処理済列は残ります。\n【次にすること】${timeBudgetSec}秒中断で残った場合はそのまま再度「${M.BATCH_PROCESS}」を実行します。部分一致で残った列は施設名やFAX確認のうえ「${M.CLEAR_COMPLETED}」で整理します。`,
+    DOC_READY: `【意味】第一報ドキュメントの作成だけ完了し、kintone・台帳への反映がまだの状態です（第一報生成中に${timeBudgetSec}秒中断した場合など）。\n【次にすること】そのまま「${M.BATCH_PROCESS}」を再実行します（作成済みの第一報は作り直されず、kintone・台帳反映へ進みます）。`,
+    POSTED_AWAITING_REPLY_PUT: `【意味】消込先IDがある「${PH.BACKWARD}」列で、新規登録（POST）と台帳追記は終わったが、返書消込（PUT）がまだ終わっていない状態です（${timeBudgetSec}秒中断時など）。\n【次にすること】列を消さず、そのまま「${M.BATCH_PROCESS}」を再実行して返書消込を完了させます（新規登録は再送されません）。`,
+    EXCLUDED_PENDING: `【意味】8行目が登録対象外の3分類（${PH.REPORT_LETTER} / ${PH.INQUIRY} / ${PH.OTHER}）になっている状態です。\n【次にすること】分類が正しければ「${M.BATCH_PROCESS}」で完了クリア、または月次チェックなら「${M.EXCLUDE_MONTHLY}」で除外します。登録が必要な書類だった場合は8行目を修正し、「${M.RERUN_FIVE_LOCK}」を実行します。`,
+    EXCLUDED_DONE: `【意味】登録対象外の3分類として確認完了した状態です（kintone・台帳には登録されません）。通常は完走時に自動クリアされます。\n【次にすること】${timeBudgetSec}秒中断で残っている場合は、再開完走時に自動でクリアされます（手動で整理する場合は「${M.CLEAR_COMPLETED}」を使えます）。`,
+    PHASE_UNRESOLVED: `【意味】8行目の連携フェーズが空欄、または6分類に当てはまらないため保留になっています。\n【次にすること】8行目のプルダウンから正しい連携フェーズを選び、「${M.RERUN_FIVE_LOCK}」を実行したあとで「${M.BATCH_PROCESS}」を実行します。`,
+    VISIT_DATE_UNRESOLVED: `【意味】5行目の受診日（返書時は返書日）が空欄、または日付として読み取れないため保留になっています（今日の日付で自動補完はしません）。\n【次にすること】5行目に YYYY-MM-DD 形式で正しい日付を入力し、「${M.RERUN_FIVE_LOCK}」を実行したあとで「${M.BATCH_PROCESS}」を実行します。`,
+    REPLY_CANDIDATE_REVIEW: `【意味】返書・後方の5重ロック照合で、①未返書の前方候補が複数件あり自動消込を停止した、または②患者は一致したが施設名・医師名が一致しない候補がある状態です（18行目が空欄・薄黄色になり、メモに候補一覧が出ます）。\n【次にすること】18行目のメモを確認します。誤記があれば10行目（施設名）や12行目（医師名）を直して「${M.RERUN_FIVE_LOCK}」を実行します。複数候補の場合は正しい「kintone#<ID> (<受診日>受診分)」を18行目へ手入力してから「${M.BATCH_PROCESS}」を実行します。`,
+    REPLY_NO_FORWARD: `【意味】返書について、当年度・前年度の台帳に該当する未返書の前方紹介が見つかりませんでした。\n【次にすること】必ず18行目のメモを確認してください。「同一読込内（〜列）に対応する未登録の前方紹介があります」と出ている場合は第11章の順番（一括実行→再照合→一括実行）で処理します。本当に単独報告・過去分で消込先がないことを人が確認した場合のみ、「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」で整理します。`,
+    DUPLICATE_PREFIX: `【先頭一致表示（例: ${S.DUPLICATE_PREFIX}（既存: kintone#1234））】\n【意味】当年度・前年度の台帳に、同じ「患者×受診日×連携フェーズ×施設名」の既存記録があり、詳細項目にも違いがないため自動停止しました（比較項目の片方が空欄のときは4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} が付きます）。\n【次にすること】重複で間違いなければ月次チェックの「${M.EXCLUDE_MONTHLY}」で除外できます（${PARTIAL_BLANK_REVIEW_MARKER} 付きは除外されないため目視確認）。別件として新規登録が必要な場合は列を選択して「${M.UNLOCK_DUPLICATE}」を実行します。`,
+    SAME_DAY_OTHER_DEPT_PREFIX: `【先頭一致表示（例: ${S.SAME_DAY_OTHER_DEPT_PREFIX}（kintone#1234））】\n【意味】台帳に同じ「患者×受診日×連携フェーズ×施設名」の既存記録がありますが、連携先診療科・連携先医師名・紹介先診療科（前方のみ）・当院担当診療科のいずれかが異なるため、同日別科の候補として停止しました（月次一括除外では消えません）。\n【次にすること】4行目メモの相違項目と台帳を確認し、別件として登録してよい場合のみ列を選択して「${M.UNLOCK_DUPLICATE}」を実行してから「${M.BATCH_PROCESS}」を実行します。`,
+    BATCH_DUPLICATE_PREFIX: `【先頭一致表示（例: ${S.BATCH_DUPLICATE_PREFIX}（C列と重複））】\n【意味】同じ入力シートの左側にある列と「患者×受診日×連携フェーズ×施設名」および詳細項目が一致するため自動停止しました（片方空欄時は4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} が付きます）。\n【次にすること】重複なら「${M.EXCLUDE_MONTHLY}」で除外できます（${PARTIAL_BLANK_REVIEW_MARKER} 付きは目視確認）。別件として登録が必要なら列を選択して「${M.UNLOCK_DUPLICATE}」を実行します。`,
+    BATCH_OTHER_DEPT_PREFIX: `【先頭一致表示（例: ${S.BATCH_OTHER_DEPT_PREFIX}（C列））】\n【意味】同じ入力シートの左側にある列と基本キーは同じですが、診療科や医師名が異なるため同日別科候補として停止しました（月次一括除外では消えません）。\n【次にすること】左側列と見比べ、別件として登録してよい場合のみ列を選択して「${M.UNLOCK_DUPLICATE}」を実行してから「${M.BATCH_PROCESS}」を実行します。`,
+    DUPLICATE_UNLOCKED: `【意味】職員が確認のうえ「${M.UNLOCK_DUPLICATE}」で重複ガードを解除し、新規登録を許可した状態です（再照合・一括実行・左詰めでも維持されますが、列の内容を編集すると解除が自動無効になり再チェックされます）。\n【次にすること】内容に問題がなければ「${M.BATCH_PROCESS}」を実行します。`,
+    ALREADY_REPLIED_PREFIX: `【先頭一致表示（例: ${S.ALREADY_REPLIED_PREFIX}（既存: kintone#1234 / 返書日:2026-10-12））】\n【意味】返書について、台帳の対応する前方記録が「候補1件のみ」「${RS.COMPLETED}」「返書日が今回の日付と完全一致」の厳格3条件をすべて満たしているため、すでに消込済みと判定しました（一括実行では送信・自動クリアされません）。\n【次にすること】月次チェックでは「${M.EXCLUDE_MONTHLY}」で安全に除外できます。`,
+    ALREADY_REPLIED_REVIEW: `【意味】返書について、台帳に完了済または「${RS.NOT_REQUIRED}」の前方記録がありますが、返書日不一致・候補が複数件・「${RS.NOT_REQUIRED}」のため、2回目紹介の返書を守る目的で自動除外せず停止しました（月次一括除外では消えません）。\n【次にすること】18行目メモと台帳を確認し、別の未返書前方紹介に消し込むべきなら18行目へ正しい「kintone#<ID>」を手入力して「${M.BATCH_PROCESS}」を実行します。`,
+    TARGET_ID_CONFLICT_PREFIX: `【先頭一致表示（例: ${S.TARGET_ID_CONFLICT_PREFIX}（C列と競合））】\n【意味】同じ入力シート内で左側の別の返書・後方列と同じ消込先ID（kintone#<ID>）を指しているため、後の返書日で上書きされる事故を防ぐ目的で停止しました。「${M.UNLOCK_DUPLICATE}」では絶対に解除できません。\n【次にすること】競合している両方の列と台帳を確認し、正しい消込先IDへ修正するか不要な列を整理したあと、「${M.RERUN_FIVE_LOCK}」を実行します。`,
+    TRANSMISSION_UNCERTAIN: `【意味】通信エラー・5xxエラー・応答解析失敗、または kintone 送信成功後の台帳・入力列への反映失敗により結果が未確認となったため、二重登録防止で自動再送を止めています。\n【次にすること】自動では再送されません。ステータスを手書きで戻して再実行せず、必ず kintone App ${K.DEFAULT_APP_ID} と年度別連携台帳の両方を目視確認し、管理者（祐介さん）へ相談してください（第12章参照）。`,
+  };
+
+  Object.keys(S).forEach((key) => {
+    pushRow('row', S[key], statusExplanations[key] || '');
+  });
+
+  // =========================================================================
+  // 6. 毎日の操作
+  // =========================================================================
+  pushRow('section', '6. 毎日の操作（日常の登録・返書消込）', 'ふだんの業務で1件〜数十件を処理する基本手順です。');
+  pushRow(
+    'row',
+    'ステップ1: JSON を貼って自動展開する',
+    `病院の Google Workspace の Gemini（Gem）で作った JSON をコピーし、「${SH.INPUT}」タブの ${IN.PASTE_CELL} セルへ貼り付けます。\n・貼り付けると編集トリガー（onEdit）が自動で動き、C列以降（すでに未処理列がある場合はその右側）へ1件＝1列で展開され、展開成功後に ${IN.PASTE_RANGE} は自動で空になります。\n・読み込みに失敗した場合は1件も展開されずエラー通知が出ます。件数が多い・複数ブロック貼付の場合は「${SH.BULK_JSON_INPUT}」を使ってください。`
+  );
+  pushRow(
+    'row',
+    'ステップ2: 4行目と各セルを確認・修正する',
+    `展開された各列について、4行目のステータス、5〜20行目の内容、セル右上のメモ（10行目の施設名未一致・部分一致、14行目の未登録担当医師、18行目の消込先・複数候補など）を目視確認します。\n・内容を修正した列がある場合は、「${M.TOP_MENU}」→「${M.RERUN_FIVE_LOCK}」を実行してステータスと18行目を最新にします。\n・第一報を作りたい列は15行目「${LABELS[ROWS.NEED_FIRST_REPORT - IN.ROW_START]}」のチェックを確認します。`
+  );
+  pushRow(
+    'row',
+    'ステップ3: 一括実行で反映する',
+    `内容確認が終わったら、メニュー「${M.TOP_MENU}」→「${M.BATCH_PROCESS}」を実行します。\n・完走すると、反映済の列（施設マスター部分一致の列を除く）と登録対象外（完了）の列、${IN.PASTE_RANGE} が自動でクリアされ、未処理・要確認の列だけが C列から左詰めされます。\n・生成された第一報の URL は年度別連携台帳の P列にも記録されます。第一報の FAX を送信したら、台帳の Q列を「${FS.SENT}」へ更新します。`
+  );
+  pushRow(
+    'row',
+    'ステップ4: 残った処理済列を整理する',
+    `施設マスター部分一致で確認のため残った「${S.SYNCED}」列や、第一報を FAX 送信して17行目「${LABELS[ROWS.FAX_SENT - IN.ROW_START]}」にチェックを入れた処理済列を片づけたいときは、「${M.TOP_MENU}」→「${M.CLEAR_COMPLETED}」を実行します。\n・クリア対象になるのは「${S.SYNCED}」または「${S.EXCLUDED_DONE}」で、かつ「17行目が ON」または「15行目が OFF」の列（および登録対象外フェーズで17行目が ON の列）です。`
+  );
+
+  // =========================================================================
+  // 7. 月次チェック（大量JSON読込）
+  // =========================================================================
+  pushRow('section', '7. 月次チェック（100件超の大量JSON読込）', `「${SH.BULK_JSON_INPUT}」タブを使った月次漏れチェックの手順です。`);
+  pushRow(
+    'row',
+    '貼り付けと追加展開チェックボックス',
+    `① 「${SH.BULK_JSON_INPUT}」タブを開きます（なければメニュー実行時に自動作成されます）。\n② A${BULK.PASTE_START_ROW} セル以降（A6, A7, A8...）に、Gemini（Gem）が出力した JSON を1セル文字数上限に収まるよう分けて貼り付けます。上から順に改行で自動連結され、複数のコードブロック（\`\`\`json [...] \`\`\`）や備考内の [ID要確認]・\\" にも対応しています。\n③ ${BULK.APPEND_MODE_CELL} セルのチェックボックスを確認します。\n  ・ON（初期値 TRUE）: 「${SH.INPUT}」に未処理列があっても、その右側に追加展開します。\n  ・OFF（FALSE）: 未処理列（値またはメモがある列）が1列でも残っていると、上書きを防ぐため停止します。\n④ メニュー「${M.TOP_MENU}」→「${M.LOAD_BULK_JSON}」を実行します。`
+  );
+  pushRow(
+    'row',
+    '成功時・失敗時の動きと、読み取れない文字の扱い',
+    `・成功時: すべての JSON ブロックの解析と入力シートへの展開・照合が完了したあとだけ、A${BULK.PASTE_START_ROW} 以降の貼り付け欄が自動で消去されます。\n・失敗時: 入力シートへは1セルも展開されず、A${BULK.PASTE_START_ROW} 以降の貼り付け内容はそのまま残ります。何番目のブロックで止まったかだけが通知されます（患者情報や JSON 本文は出ません）。\n・読み取れない文字があるとき: JSON ブロック（[...] / {...}）の外側に許されるのは空白とコードフェンス（\`\`\` / \`\`\`json）だけです。ブロックの間にメモ文・途中切れ・ERROR などの文字が1文字でもあると安全のため全体が止まります。余計な文字を取り除いたり、切れたブロックを貼り直してから再実行してください。`
+  );
+
+  // =========================================================================
+  // 8. 270秒での中断と再開
+  // =========================================================================
+  pushRow('section', `8. ${timeBudgetSec}秒での中断と再開`, '大量件数を処理するときの自動中断と安全な再開方法です。');
+  pushRow(
+    'row',
+    '中断するタイミング',
+    `Google Apps Script の実行時間上限（6分）で途中停止する事故を防ぐため、「${M.BATCH_PROCESS}」は ${timeBudgetSec}秒（4分30秒）を安全上限としています。\n・第一報生成: 1件作るごとに経過時間を確認し、超えていれば次の作成前に中断します（作成済 URL は16行目に残るため再開時に作り直しません）。\n・新規登録（POST）／返書消込（PUT）: 最大${K.BATCH_LIMIT}件ごとのチャンクで「kintone 反映 → 台帳反映 → 入力列へ反映済記録」まで完結させた区切りで ${timeBudgetSec}秒 を確認して中断します。`
+  );
+  pushRow(
+    'row',
+    '再開の手順と二重登録防止',
+    `・中断時は「今回処理済件数」と「残り件数」が通知され、完了列の自動クリアは行われません。\n・シートを触らず、そのままもう一度「${M.BATCH_PROCESS}」を実行すると続きから再開します。\n・すでに「${S.SYNCED}」「${S.EXCLUDED_DONE}」になっている列はスキップされ再送されません。「${S.POSTED_AWAITING_REPLY_PUT}」の後方列も再 POST せず、残りの返書消込 PUT だけを実行します。\n・最後まで完走した時点で、前回完了分も含めた完了列がまとめて自動クリアされます。`
+  );
+
+  // =========================================================================
+  // 9. 重複・既消込済・「🔓 選択列の重複ガードを解除（登録許可）」
+  // =========================================================================
+  pushRow(
+    'section',
+    `9. 重複・既消込済・「${M.UNLOCK_DUPLICATE}」`,
+    '重複ガードの種類と、解除してよいケース・解除できないケースのルールです。'
+  );
+  pushRow(
+    'row',
+    '重複・同日別科・既消込済の違い',
+    `・新規登録（前方・後方）の重複判定キー: 「患者（ID優先、片方空欄時は氏名） × 受診日 × 連携フェーズ × 正規化施設名」。さらに詳細項目（前方: 連携先診療科・連携先医師名・紹介先診療科・当院担当診療科の4項目、後方: 紹介先診療科を除く3項目）を比較します。\n・${S.DUPLICATE_PREFIX} / ${S.BATCH_DUPLICATE_PREFIX}: 基本キーも詳細項目も一致する重複です。ただし比較項目の片方だけ空欄の場合は4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} が付き、月次一括除外の対象外になります。\n・${S.SAME_DAY_OTHER_DEPT_PREFIX} / ${S.BATCH_OTHER_DEPT_PREFIX}: 基本キーは同じですが、診療科や医師名が異なるため同日別科の候補として停止します（月次一括除外の対象外）。\n・${S.ALREADY_REPLIED_PREFIX}: 返書について、台帳の前方記録が「候補1件のみ」「${RS.COMPLETED}」「返書日が完全一致」の3条件をすべて満たす場合のみ既消込済になります。1つでも外れる場合（2回目紹介の返書や「${RS.NOT_REQUIRED}」等）は「${S.ALREADY_REPLIED_REVIEW}」として保護します。`
+  );
+  pushRow(
+    'row',
+    '重複ガード解除の使い方・解除できる条件・できない条件',
+    `・操作手順: 「${SH.INPUT}」上で解除したい列（C列以降、複数列同時選択可）を選び、メニュー「${M.TOP_MENU}」→「${M.UNLOCK_DUPLICATE}」を実行します。\n・解除できる対象（4種類のみ）: 「${S.DUPLICATE_PREFIX}」「${S.SAME_DAY_OTHER_DEPT_PREFIX}」「${S.BATCH_DUPLICATE_PREFIX}」「${S.BATCH_OTHER_DEPT_PREFIX}」。同日別科や別件紹介であることを人が確認した場合のみ使ってください。\n・解除できないもの: 「${S.TARGET_ID_CONFLICT_PREFIX}」は後の返書日で上書きされる事故を防ぐため、絶対に解除できません。そのほかの保留系・候補あり・送信結果未確認なども解除対象外です。\n・解除後の動き: 4行目が「${S.DUPLICATE_UNLOCKED}」になり、メモに改変検知ハッシュ（患者情報なし）が保存されます。再照合・一括実行・左詰めでも維持されますが、解除後にその列の内容を修正すると解除は自動で無効になり、再び重複チェックが行われます。`
+  );
+
+  // =========================================================================
+  // 10. 月次の一括除外
+  // =========================================================================
+  pushRow(
+    'section',
+    `10. 月次の一括除外（「${M.EXCLUDE_MONTHLY}」）`,
+    '月次チェックで大量に展開したあと、漏れ分と要確認分だけを残す操作です。'
+  );
+  pushRow(
+    'row',
+    '除外される列（すべて施設マスター部分一致でない列に限る）',
+    `① 「${S.DUPLICATE_PREFIX}」（台帳との完全重複。4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} がある列は除外しません）\n② 「${S.BATCH_DUPLICATE_PREFIX}」（シート左側列との完全重複。${PARTIAL_BLANK_REVIEW_MARKER} がある列は除外しません）\n③ 「${S.ALREADY_REPLIED_PREFIX}」（厳格3条件一致かつ同一シート内に未登録の前方紹介がない返書のみ）\n④ 「${S.EXCLUDED_PENDING}」「${S.EXCLUDED_DONE}」（現在の8行目の連携フェーズも登録対象外3分類のままである列のみ。8行目を前方・後方・返書・空欄へ修正済みなら再照合前でも保護されます）`
+  );
+  pushRow(
+    'row',
+    '残る列・確認画面・キャンセルの扱い',
+    `・残る列: 新規の登録漏れ（「${S.PENDING}」「${S.DOC_READY}」「${S.DUPLICATE_UNLOCKED}」「${S.POSTED_AWAITING_REPLY_PUT}」）、および要確認列すべて（同日別科、${PARTIAL_BLANK_REVIEW_MARKER} 付き重複、施設マスター部分一致、「${S.REPLY_CANDIDATE_REVIEW}」「${S.ALREADY_REPLIED_REVIEW}」「${S.TARGET_ID_CONFLICT_PREFIX}」「${S.TRANSMISSION_UNCERTAIN}」「${S.REPLY_NO_FORWARD}」「${S.PHASE_UNRESOLVED}」「${S.VISIT_DATE_UNRESOLVED}」）。\n・確認画面: 実行前に種類別の除外件数・除外合計・シートに残す列数が表示されます（患者情報は表示されません）。「はい」のときだけ除外して残る列をC列から左詰めします。\n・キャンセル時: 「いいえ」や閉じるを選ぶと1列も消えず、シートは一切変更されません。なお、このメニューは kintone と年度別連携台帳には一切変更を加えません。`
+  );
+
+  // =========================================================================
+  // 11. 紹介状（前方）と返書を同時に貼り付けたとき
+  // =========================================================================
+  pushRow(
+    'section',
+    '11. 紹介状（前方）と返書を同時に貼り付けたとき【重要】',
+    '同じ読み込み内に未登録の前方紹介と対応する返書が混在しているときの必須手順です。'
+  );
+  pushRow(
+    'row',
+    '読み込んだ直後の表示',
+    `展開時点では元の前方紹介がまだ台帳にないため、返書列の4行目は「${S.REPLY_NO_FORWARD}」になります。ただし18行目が薄黄色になり、メモに「⚠ 同一読込内（〜列）に対応する未登録の前方紹介があります」と区別表示されます。`
+  );
+  pushRow(
+    'danger',
+    '必ずこの3ステップの順番で実行してください',
+    `① 1回目の「${M.BATCH_PROCESS}」を実行して、前方紹介を kintone と台帳へ登録します（返書列は消されずにシートへ残ります）。\n② 「${M.RERUN_FIVE_LOCK}」を実行し、返書列の18行目に消込先（kintone#<ID>）が入り、4行目が「${S.PENDING}」になったことを確認します。\n③ 2回目の「${M.BATCH_PROCESS}」を実行して、返書の消込を完了します。`
+  );
+  pushRow(
+    'danger',
+    '途中で絶対に押してはいけないクリア系メニュー',
+    `・①〜③の途中で「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」を絶対に押さないでください。このメニューは4行目が「📌 消込先なし」で始まる返書列をすべて消去対象にし（同一読込内に前方紹介があるメモ付きの列も含みます）、kintone と台帳への登録・更新は一切行いません。本当に消込先がない単独報告・過去分の返書だけを、人が18行目メモと台帳を確認してから整理するときに使ってください。\n・「${M.RESET_INPUT_ALL}」も未処理の前方・返書列をすべて消去するため途中で押さないでください。\n・「${M.CLEAR_COMPLETED}」は完了列のみ対象ですが、途中で左詰め整理が入ると18行目メモ内の列記号案内と位置がずれるため、混乱防止のため①〜③が終わるまでクリア系メニューは実行しないでください。`
+  );
+
+  // =========================================================================
+  // 12. ⚠ 送信結果未確認（kintone/台帳要確認）が出たとき
+  // =========================================================================
+  pushRow(
+    'section',
+    `12. 「${S.TRANSMISSION_UNCERTAIN}」が出たとき`,
+    '通信障害や送信後の反映失敗が起きたときの安全な対処手順です。'
+  );
+  pushRow(
+    'danger',
+    '絶対にやってはいけないこと・必ず確認すること',
+    `・このステータスが付いた列は、二重登録・重複更新を防ぐため「${M.BATCH_PROCESS}」を再実行しても自動では再送されません。\n・再実行する前に、必ず kintone App ${K.DEFAULT_APP_ID} と年度別連携台帳の両方を開いて、その患者のレコードが登録・更新されているか目視確認してください。\n・確認せずに4行目のステータスを「${S.PENDING}」などへ書き換えて再送しないでください（二重登録の原因になります）。\n・現在のシステムには、この状態から自動で整合を修復する機能はありません。kintone と台帳の内容を確認し、片方だけ反映されている等のズレがある場合は、列を消さずに管理者（祐介さん）に相談してください。`
+  );
+
+  // =========================================================================
+  // 13. メンテナンスメニューの一覧
+  // =========================================================================
+  pushRow(
+    'section',
+    '13. メンテナンスメニューの一覧',
+    `「${M.MAINTENANCE_SUBMENU}」（全16項目）と「${M.MIGRATION_SUBMENU}」（全4項目）の説明です。外部通知・トリガー変更・データ消去を伴う項目には注意を付けています。`
+  );
+  pushRow('subhead', `${M.MAINTENANCE_SUBMENU} の項目`, '動作内容と注意事項');
+  pushRow(
+    'row',
+    M.FIRST_REPORT_ONLY,
+    '15行目が ON かつ 16行目が空欄の有効列（未確定・対象外・重複・競合・送信結果未確認・候補ありを除く）について、kintone 登録をせず第一報 Google ドキュメントだけ先に生成して16行目へ URL を記録します。'
+  );
+  pushRow(
+    'warn',
+    M.CLEAR_UNMATCHED_REPLY,
+    '【⚠ データ消去】確認画面で YES のとき、4行目が「📌 消込先なし」で始まる返書列をすべて入力シートから消去し残りを左詰めします（kintone・台帳の登録更新は一切しません）。前方紹介と同時貼付した返書の処理途中には絶対に押さないでください。'
+  );
+  pushRow(
+    'row',
+    M.HEALTH_CHECK,
+    `秘匿値や患者情報を一切出さずに次の3点を診断して表示します。\n① スクリプトプロパティ${Object.keys(SANTE_CONFIG.PROPERTY_KEYS).length}項目の設定有無（初期仮値 your-subdomain.cybozu.com の検知含む。KINTONE_APP_ID / KINTONE_MASTER_APP_ID は未設定時既定値使用）。\n② 定期トリガー登録件数（施設マスター同期: ちょうど1件、未返書リマインド: ちょうど2件。不足・重複を警告 ※曜日は GAS 仕様上取得不可）。\n③ 必須シート整合（${SH.INPUT} の5・20行目ラベル、当年度台帳${LEDGER_HEADERS.length}列ヘッダー、前年度台帳の有無〔任意〕、${SH.FACILITY_MASTER} ${SANTE_CONFIG.FACILITY_MASTER_COLUMNS.HEADERS.length}列以上ヘッダー、${SH.UNREPLIED_DASHBOARD} の基準年度整合）。\n※「⚠ 要確認項目あり」が出た場合は、不足しているトリガー再設定・初期構築・プロパティ設定を管理者と確認してください。`
+  );
+  pushRow(
+    'warn',
+    M.SETUP_ALL_SHEETS,
+    `【⚠ 一覧シート再作成あり】「${SH.INPUT}」（既存データ列の値・メモ・チェックは保持してラベルとプルダウン整備）、当年度（＋存在すれば前年度）の連携台帳、「${SH.FACILITY_MASTER}」（未作成時のみ）、「${SH.UNREPLIED_DASHBOARD}」、「${SH.BULK_JSON_INPUT}」、「${manualName}」（未作成時のみ・既存時は無変更）を整備します。\n※注意: 「${SH.UNREPLIED_DASHBOARD}」は内容を一度すべて消去してから台帳をもとに作り直すため、手書きメモがある場合は実行前に必ず控えてください。`
+  );
+  pushRow(
+    'warn',
+    M.SETUP_DASHBOARD,
+    `【⚠ 一覧シート再作成あり】当年度（＋存在すれば前年度）の連携台帳から「${SH.UNREPLIED_DASHBOARD}」を作成・更新します。\n※注意: 既存シートの内容を一度すべて消去してから作り直すため、手書きメモがある場合は実行前に必ず控えてください。`
+  );
+  pushRow(
+    'row',
+    M.SORT_LEDGER,
+    '現在年度の連携台帳のデータ行を、C列（受診日）昇順 → A列（kintoneレコードID）昇順に並び替えます。'
+  );
+  pushRow(
+    'row',
+    M.SYNC_FACILITY_MASTER,
+    `kintone App ${K.DEFAULT_MASTER_APP_ID} から施設一覧を取得し、「${SH.FACILITY_MASTER}」を同期します（取得0件やエラー時は既存シートを書き換えずに中断。改称時の旧名称は別名列へ自動退避、更新用キー空欄の手動仮登録行は温存）。`
+  );
+  pushRow(
+    'warn',
+    M.SETUP_FACILITY_SYNC_TRIGGER,
+    '【⚠ トリガー変更】既存の施設マスター同期トリガーを削除したうえで、毎週月曜 3:00 台の自動同期トリガーを1件登録します。'
+  );
+  pushRow(
+    'warn',
+    M.SETUP_REMINDER_TRIGGER,
+    '【⚠ トリガー変更】既存の未返書リマインドトリガーを削除したうえで、毎週月曜・木曜 9:00 台の自動通知トリガーを2件登録します。'
+  );
+  pushRow(
+    'warn',
+    M.SEND_REMINDER_NOW,
+    '【⚠ 外部通知送信】実行すると即座に未返書リストと第一報FAX未送信件数を抽出し、LINE WORKS（詳細一覧）と Slack（件数サマリーのみ・患者情報なし）へ実際に通知を送信します。テスト目的で押さないでください。'
+  );
+  pushRow(
+    'danger',
+    M.RESET_INPUT_ALL,
+    `【⚠ データ消去】確認画面で YES を選ぶと、未処理・保留の列も含めて「${SH.INPUT}」の ${IN.PASTE_RANGE} と全データ列を消去します（C〜L列は空の入力テンプレート、M列以降は完全白紙に戻します。kintone・台帳は変わりません）。取り消せないためご注意ください。`
+  );
+  pushRow(
+    'warn',
+    M.CREATE_DEFAULT_TEMPLATE,
+    '【⚠ 設定上書き】第一報の標準 Google ドキュメントテンプレートを新規作成し、スクリプトプロパティ REPORT_TEMPLATE_DOC_ID を新しいIDへ上書きします。運用中のテンプレートがある場合は実行前に管理者へ確認してください。'
+  );
+  pushRow(
+    'row',
+    M.INIT_SCRIPT_PROPERTIES,
+    '未登録のスクリプトプロパティキーに初期プレースホルダーを追加します（すでに登録済みの値は上書きしません）。'
+  );
+  pushRow(
+    'warn',
+    M.TEST_SLACK,
+    '【⚠ 外部通知送信】設定済みの Slack チャンネルへ疎通テスト通知を実際に送信します。'
+  );
+  pushRow(
+    'row',
+    M.OPEN_OR_CREATE_MANUAL,
+    `「${manualName}」タブがなければ一番右に作成して表示します。すでにあれば内容・メモ・書式を変えずにそのタブを表示し、既存表示の案内を出します。`
+  );
+  pushRow(
+    'row',
+    M.RECREATE_MANUAL,
+    `確認画面で YES のときだけ、現在の「${manualName}」を日付付きの控え（${backupExample}）として保存してから、元のタブを最新版に書き換えます（控え作成に失敗した場合や NO / キャンセル時は元のタブを書き換えません）。`
+  );
+
+  pushRow('subhead', `${M.MIGRATION_SUBMENU} の項目（管理作業用）`, '動作内容と注意事項');
+  pushRow(
+    'row',
+    M.MIGRATION_BUILD,
+    `過去の月別タブ（先頭5行以内のA〜D列に「来院日」見出しがあるシート。システムシート・マニュアルタブ・控えタブは自動除外）を読み込み、返書ステータス4段階判定と医師13名正規化を行って「${SH.PAST_MIGRATION}」を作成します（既存同シートがある場合は上書き）。`
+  );
+  pushRow(
+    'danger',
+    M.MIGRATION_CSV,
+    `【⚠ 患者情報CSVダウンロード】「${SH.PAST_MIGRATION}」のデータを患者情報（PHI）付きの CSV（BOM付UTF-8）として端末へダウンロードする画面を開きます。必要な移行作業時以外は絶対に実行しないでください（テスト目的でも実行禁止）。`
+  );
+  pushRow(
+    'warn',
+    M.MIGRATION_POST,
+    `【⚠ 本番一括登録】「${SH.PAST_MIGRATION}」の未移行行（17列目「移行済レコードID」が空で受診日有効な行）を100件単位で kintone App ${K.DEFAULT_APP_ID} へ一括登録し、年度別連携台帳へも反映します。全件完了後にシートクリア確認が出ます。`
+  );
+  pushRow(
+    'warn',
+    M.MIGRATION_RESET,
+    `【⚠ データ消去】すべての対象行に「移行済レコードID」が入っているときだけ、確認画面のうえで「${SH.PAST_MIGRATION}」の2行目以降をクリアします（未送信行が1行でもある場合は拒否して消しません）。`
+  );
+
+  // =========================================================================
+  // 14. よくある質問・困ったとき
+  // =========================================================================
+  pushRow('section', '14. よくある質問・困ったとき', 'つまずきやすい場面の原因と対処方法です。');
+  pushRow(
+    'row',
+    `Q. メニュー「${M.TOP_MENU}」が表示されない`,
+    'スプレッドシートを開いた直後はメニューの読み込みに数秒かかることがあります。少し待つかブラウザを再読み込みしてください。それでも表示されない場合は、スクリプトの権限承認や反映状況の確認が必要なため管理者に連絡してください。'
+  );
+  pushRow(
+    'row',
+    `Q. ${IN.PASTE_CELL} セルに JSON を貼っても読み込めない`,
+    `・${IN.PASTE_CELL} セルの自動展開は「{」または「[」を含む文字を貼り付けたときに動きます。\n・エラーになった場合は、JSON ブロックの外側に余計な文章がないか、途中で切れていないか確認してください。\n・件数が多い場合や複数回の出力をまとめて貼る場合は、「${SH.BULK_JSON_INPUT}」の A${BULK.PASTE_START_ROW} 以降に分けて貼り付け、「${M.LOAD_BULK_JSON}」を使ってください。`
+  );
+  pushRow(
+    'row',
+    'Q. 「入力シートに未処理のデータ列が残っているため上書き展開を中止しました」と出た',
+    `「${SH.BULK_JSON_INPUT}」シートの ${BULK.APPEND_MODE_CELL} チェックボックスが OFF になっていて、「${SH.INPUT}」に未処理列が残っている状態です。既存列の右側に追加したい場合は ${BULK.APPEND_MODE_CELL} を ON にしてから「${M.LOAD_BULK_JSON}」を再実行してください。`
+  );
+  pushRow(
+    'row',
+    `Q. 「${S.REPLY_CANDIDATE_REVIEW}」が出て18行目が空欄・薄黄色になった`,
+    `18行目セルのメモ（右上の三角）を確認してください。\n・未返書の前方候補が複数ある場合: メモの候補一覧から該当する1件を確認し、「kintone#<ID> (<受診日>受診分)」を18行目へ手入力してから「${M.BATCH_PROCESS}」を実行します。\n・施設名や医師名が不一致の場合: 10行目や12行目の表記を直して「${M.RERUN_FIVE_LOCK}」を実行します。`
+  );
+  pushRow(
+    'row',
+    `Q. 「${M.BATCH_PROCESS}」が途中で止まった`,
+    `・${timeBudgetSec}秒の安全中断メッセージが出た場合: 正常な中断です。そのままもう一度「${M.BATCH_PROCESS}」を実行すれば続きから再開します（反映済みの列は再送されません）。\n・「${S.TRANSMISSION_UNCERTAIN}」が出た場合: 自動再送はされません。ステータスを書き換えて再実行せず、第12章の手順で kintone と台帳を確認して管理者に相談してください。`
+  );
+  pushRow(
+    'row',
+    'Q. 10行目（施設名）や14行目（担当医師）に警告メモや薄黄色が付いた',
+    `・10行目メモ: 「${SH.FACILITY_MASTER}」に部分一致または未一致です。誤FAX防止のため第一報のFAX番号欄は「（要確認: 施設マスター未一致）」になります。正式名称に直すか、施設マスターの別名列へ追加してから「${M.RERUN_FIVE_LOCK}」を実行します。\n・14行目薄黄色＋メモ: 現役${K.OUR_DOCTOR_OPTIONS.length}名リストにない医師名です。誤記ならプルダウンから選び直してください。そのまま一括実行すると kintone・台帳の担当医師は空欄になり、備考欄へ退避されます。`
+  );
+  pushRow(
+    'row',
+    'Q. マニュアルを最新版にしたい／前のマニュアルに戻したい',
+    `・最新版にする: メニュー「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行し、確認画面で YES を選びます。書き換え前に日付付きの控えタブ（${backupExample}）が自動保存されます。\n・元に戻す／前のメモを見る: 自動保存された控えタブを見るか、スプレッドシート上部の「ファイル → 変更履歴」から以前の版を確認してください。`
+  );
+
+  // =========================================================================
+  // 15. 患者情報（PHI）の取り扱い
+  // =========================================================================
+  pushRow(
+    'section',
+    '15. 患者情報（PHI）の取り扱い【厳守】',
+    '医療情報の安全管理のため、全職員が必ず守るルールです。'
+  );
+  pushRow(
+    'danger',
+    'スプレッドシートの共有範囲を広げない',
+    `「${SH.INPUT}」「${SH.BULK_JSON_INPUT}」、年度別連携台帳、「${SH.UNREPLIED_DASHBOARD}」「${SH.PAST_MIGRATION}」には患者情報（PHI）が含まれます。病院で許可された関係者以外に共有しないでください。`
+  );
+  pushRow(
+    'danger',
+    `「${M.MIGRATION_CSV}」を安易に実行しない`,
+    `このメニューは患者情報を含む CSV ファイルが端末にダウンロードされることがあるため、必要な移行作業時以外は実行しないでください。テスト目的でも実行しないでください。`
+  );
+  pushRow(
+    'danger',
+    '外部AI・Slack・ログに患者情報を貼り付けない',
+    '患者氏名・患者ID・紹介状本文などの患者情報を、外部の AI（Google AI Studio、Gemini API など）や Slack、メモログに貼り付けないでください。PDF の読み取りは必ず病院の Google Workspace の Gemini（Gem）を使ってください。'
+  );
+  pushRow(
+    'danger',
+    'マニュアルタブと控えタブに患者情報を書き込まない',
+    `「${manualName}」および控えタブ（${backupExample}）には、実在する患者の氏名・ID・診療情報などを絶対に書き込まないでください。メモや例を書く場合も架空のダミー表記のみを使ってください。`
+  );
+
+  return rows;
+}
+
+/**
+ * マニュアルシートに説明文と書式を一括書き込みする
+ * （新しい内容より後ろに古い内容・メモ・書式が残らないようにクリアし、行や列の削除は行わない）
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} sheet
+ * @param {Array<{type: string, colA: string, colB: string}>=} rowEntriesArg
+ */
+function writeManualSheetContent(sheet, rowEntriesArg) {
+  if (!sheet) return;
+  const rowEntries = Array.isArray(rowEntriesArg) && rowEntriesArg.length > 0
+    ? rowEntriesArg
+    : buildManualSheetRows();
+  const numRows = rowEntries.length;
+  const numCols = 2;
+
+  const prevLastRow = typeof sheet.getLastRow === 'function' ? sheet.getLastRow() : 0;
+  const prevLastCol = typeof sheet.getLastColumn === 'function' ? sheet.getLastColumn() : 0;
+
+  if (typeof ensureSheetMinColumns === 'function') {
+    ensureSheetMinColumns(sheet, Math.max(numCols, prevLastCol));
+  }
+  if (typeof sheet.getMaxRows === 'function' && typeof sheet.insertRowsAfter === 'function') {
+    const maxRows = sheet.getMaxRows();
+    if (maxRows < numRows && maxRows >= 1) {
+      sheet.insertRowsAfter(maxRows, numRows - maxRows);
+    }
+  }
+
+  // 古い内容・メモ・書式・入力規則・条件付き書式をクリア（行や列の削除は行わない）
+  if (typeof sheet.clear === 'function') {
+    sheet.clear();
+  }
+  if (typeof sheet.clearNotes === 'function') {
+    sheet.clearNotes();
+  }
+  if (typeof sheet.setConditionalFormatRules === 'function') {
+    sheet.setConditionalFormatRules([]);
+  }
+  const resetRowSpan = Math.max(prevLastRow, numRows);
+  const resetColSpan = Math.max(prevLastCol, numCols);
+  if (resetRowSpan > 0 && resetColSpan > 0) {
+    const resetRange = sheet.getRange(1, 1, resetRowSpan, resetColSpan);
+    if (typeof resetRange.breakApart === 'function') {
+      resetRange.breakApart();
+    }
+    resetRange.clearContent();
+    resetRange.clearNote();
+    resetRange.clearDataValidations();
+    resetRange.setBackground(null);
+    resetRange.setBorder(false, false, false, false, false, false);
+    resetRange.setNumberFormat('');
+    if (typeof resetRange.setFontColor === 'function') resetRange.setFontColor(null);
+    if (typeof resetRange.setFontWeight === 'function') resetRange.setFontWeight('normal');
+  }
+
+  const values2D = [];
+  const backgrounds2D = [];
+  const fontWeights2D = [];
+  const fontColors2D = [];
+
+  rowEntries.forEach((entry) => {
+    values2D.push([entry.colA, entry.colB]);
+    if (entry.type === 'title') {
+      backgrounds2D.push(['#0F4C5C', '#0F4C5C']);
+      fontWeights2D.push(['bold', 'bold']);
+      fontColors2D.push(['#FFFFFF', '#E0F2F1']);
+    } else if (entry.type === 'notice') {
+      backgrounds2D.push(['#E8F0FE', '#E8F0FE']);
+      fontWeights2D.push(['bold', 'normal']);
+      fontColors2D.push(['#1F4E78', '#1F4E78']);
+    } else if (entry.type === 'section') {
+      backgrounds2D.push(['#1F4E78', '#1F4E78']);
+      fontWeights2D.push(['bold', 'bold']);
+      fontColors2D.push(['#FFFFFF', '#E8F0FE']);
+    } else if (entry.type === 'subhead') {
+      backgrounds2D.push(['#D9E1F2', '#D9E1F2']);
+      fontWeights2D.push(['bold', 'bold']);
+      fontColors2D.push(['#1F4E78', '#1F4E78']);
+    } else if (entry.type === 'warn') {
+      backgrounds2D.push(['#FFF2CC', '#FFF2CC']);
+      fontWeights2D.push(['bold', 'normal']);
+      fontColors2D.push(['#7F6000', '#333333']);
+    } else if (entry.type === 'danger') {
+      backgrounds2D.push(['#FCE8E6', '#FCE8E6']);
+      fontWeights2D.push(['bold', 'normal']);
+      fontColors2D.push(['#A50E0E', '#333333']);
+    } else {
+      backgrounds2D.push(['#F8F9FA', '#FFFFFF']);
+      fontWeights2D.push(['bold', 'normal']);
+      fontColors2D.push(['#202124', '#202124']);
+    }
+  });
+
+  const writeRange = sheet.getRange(1, 1, numRows, numCols);
+  // 数式として誤解釈されないよう、書き込み前にテキスト書式（@）を設定する
+  writeRange.setNumberFormat('@');
+  writeRange.setValues(values2D);
+
+  if (typeof writeRange.setBackgrounds === 'function') {
+    writeRange.setBackgrounds(backgrounds2D);
+  }
+  if (typeof writeRange.setFontWeights === 'function') {
+    writeRange.setFontWeights(fontWeights2D);
+  }
+  if (typeof writeRange.setFontColors === 'function') {
+    writeRange.setFontColors(fontColors2D);
+  }
+  writeRange.setHorizontalAlignment('left');
+  writeRange.setVerticalAlignment('top');
+  if (typeof writeRange.setWrap === 'function') {
+    writeRange.setWrap(true);
+  }
+  writeRange.setBorder(true, true, true, true, true, true, '#D9D9D9', SpreadsheetApp.BorderStyle.SOLID);
+
+  sheet.getRange(1, 1, 1, numCols).setFontSize(12);
+  sheet.setColumnWidth(1, 360);
+  sheet.setColumnWidth(2, 760);
+  sheet.setFrozenRows(2);
+  if (typeof sheet.setFrozenColumns === 'function') {
+    sheet.setFrozenColumns(0);
+  }
+}
+
+/**
+ * 「📖 使い方マニュアル」タブがないときだけ一番右へ表示タブとして作成し、説明文を書き込む。
+ * すでにある場合（空の同名タブを含む）は一切書き込まず、既存の内容・メモ・書式をそのまま保持する。
+ * 確認画面を出さず、現在開いているタブも切り替えない（setupAllSheets から安全に呼び出せる）。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @return {{created: boolean, sheet: GoogleAppsScript.Spreadsheet.Sheet|null}}
+ */
+function setupManualSheet(ssArg) {
+  const spreadsheet = resolveSpreadsheetArgForManual(ssArg);
+  if (!spreadsheet) {
+    return { created: false, sheet: null };
+  }
+
+  const manualSheetName = getManualSheetName();
+  const existing = spreadsheet.getSheetByName(manualSheetName);
+  if (existing) {
+    return { created: false, sheet: existing };
+  }
+
+  const prevActiveSheet =
+    typeof spreadsheet.getActiveSheet === 'function' ? spreadsheet.getActiveSheet() : null;
+  const rightmostIndex =
+    typeof spreadsheet.getSheets === 'function' ? spreadsheet.getSheets().length : undefined;
+  const sheet =
+    rightmostIndex !== undefined
+      ? spreadsheet.insertSheet(manualSheetName, rightmostIndex)
+      : spreadsheet.insertSheet(manualSheetName);
+
+  if (typeof sheet.showSheet === 'function') {
+    sheet.showSheet();
+  }
+  writeManualSheetContent(sheet);
+
+  // setupAllSheets 等から呼ばれた際に開いているタブを切り替えないよう元のアクティブタブへ戻す
+  if (prevActiveSheet && typeof spreadsheet.setActiveSheet === 'function') {
+    spreadsheet.setActiveSheet(prevActiveSheet);
+  }
+
+  return { created: true, sheet: sheet };
+}
+
+/**
+ * 「📖 使い方マニュアル」を作成（未作成時のみ）または既存のまま表示する本体関数
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @return {{created: boolean, sheet: GoogleAppsScript.Spreadsheet.Sheet|null}}
+ */
+function openOrCreateManualSheet(ssArg) {
+  const spreadsheet = resolveSpreadsheetArgForManual(ssArg);
+  if (!spreadsheet) {
+    return { created: false, sheet: null };
+  }
+
+  const manualSheetName = getManualSheetName();
+  const existing = spreadsheet.getSheetByName(manualSheetName);
+  if (existing) {
+    if (
+      typeof existing.isSheetHidden === 'function' &&
+      existing.isSheetHidden() &&
+      typeof existing.showSheet === 'function'
+    ) {
+      existing.showSheet();
+    }
+    if (typeof spreadsheet.setActiveSheet === 'function') {
+      spreadsheet.setActiveSheet(existing);
+    }
+    spreadsheet.toast('既存のマニュアルをそのまま表示しています', manualSheetName, 6);
+    return { created: false, sheet: existing };
+  }
+
+  const res = setupManualSheet(spreadsheet);
+  if (res.sheet) {
+    if (typeof res.sheet.showSheet === 'function') {
+      res.sheet.showSheet();
+    }
+    if (typeof spreadsheet.setActiveSheet === 'function') {
+      spreadsheet.setActiveSheet(res.sheet);
+    }
+  }
+  spreadsheet.toast(`「${manualSheetName}」を新しく作成して表示しました。`, manualSheetName, 6);
+  return res;
+}
+
+/**
+ * メニュー「⚙️ 初期設定・メンテナンス ＞ 📖 使い方マニュアルを作成・表示」用エントリポイント
+ * （GAS がイベント引数を渡してもスプレッドシート引数と取り違えない専用ラッパー）
+ */
+function openOrCreateManualSheetMenu() {
+  return openOrCreateManualSheet();
+}
+
+/**
+ * 確認画面（YES/NO）を出したうえで、既存の「📖 使い方マニュアル」を日付付き控えタブへコピーしてから
+ * 最新版の内容に書き換える本体関数。
+ * UI が使えない場合・YES 以外の返答・控え作成失敗時は元のタブを一切変更しない。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ssArg
+ * @param {Date=} nowDateArg テスト用日時（省略時は現在日時）
+ * @return {{
+ *   recreated: boolean,
+ *   createdNew: boolean,
+ *   backupSheetName: string,
+ *   reason: string
+ * }}
+ */
+function recreateManualSheetWithBackup(ssArg, nowDateArg) {
+  const spreadsheet = resolveSpreadsheetArgForManual(ssArg);
+  if (!spreadsheet) {
+    return { recreated: false, createdNew: false, backupSheetName: '', reason: 'NO_SPREADSHEET' };
+  }
+
+  // 確認画面（SpreadsheetApp.getUi().alert）が使えない場合は一切変更せず停止
+  let ui = null;
+  try {
+    if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getUi === 'function') {
+      ui = SpreadsheetApp.getUi();
+    }
+  } catch (_) {
+    ui = null;
+  }
+  if (!ui || typeof ui.alert !== 'function' || !ui.ButtonSet || !ui.Button) {
+    spreadsheet.toast(
+      '確認画面を表示できないため、マニュアルの再作成を中止しました（シートは変更していません）。',
+      '⚠️ マニュアル再作成中止',
+      6
+    );
+    return { recreated: false, createdNew: false, backupSheetName: '', reason: 'UI_UNAVAILABLE' };
+  }
+
+  const manualSheetName = getManualSheetName();
+  const existingSheet = spreadsheet.getSheetByName(manualSheetName);
+  const promptText = existingSheet
+    ? `現在の「${manualSheetName}」を日付付きの控えタブ（${getManualBackupSheetPrefix()}YYYYMMDD-HHMM）として保存してから、元のタブを最新版に書き換えます。\n\n実行してもよろしいですか？（控えタブは自動で削除されません）`
+    : `「${manualSheetName}」タブが見つかりません。最新版の内容で新しく作成しますか？（既存タブがないため控えタブは作成されません）`;
+
+  const response = ui.alert(
+    '📖 使い方マニュアルの最新版再作成確認',
+    promptText,
+    ui.ButtonSet.YES_NO
+  );
+  if (response !== ui.Button.YES) {
+    spreadsheet.toast(
+      'マニュアルの再作成をキャンセルしました（シートは変更していません）。',
+      'ℹ️ キャンセル',
+      5
+    );
+    return { recreated: false, createdNew: false, backupSheetName: '', reason: 'CANCELLED' };
+  }
+
+  // 既存タブがある場合は、書き換える前に必ず copyTo で控えを保存し、失敗時は元タブを一切変更せず停止する
+  let backupSheetName = '';
+  if (existingSheet) {
+    try {
+      if (typeof existingSheet.copyTo !== 'function') {
+        throw new Error('シートのコピー機能（copyTo）を利用できません。');
+      }
+      backupSheetName = buildUniqueManualBackupSheetName(spreadsheet, nowDateArg);
+      const backupSheet = existingSheet.copyTo(spreadsheet);
+      if (!backupSheet || typeof backupSheet.setName !== 'function') {
+        throw new Error('控えタブの作成結果を取得できませんでした。');
+      }
+      backupSheet.setName(backupSheetName);
+      if (!spreadsheet.getSheetByName(backupSheetName)) {
+        throw new Error('控えタブの保存確認に失敗しました。');
+      }
+    } catch (backupErr) {
+      const safeMsg =
+        backupErr && backupErr.message ? String(backupErr.message) : '控えタブの保存に失敗しました。';
+      Logger.log(`[マニュアル再作成中止] 控え保存失敗: ${safeMsg}`);
+      spreadsheet.toast(
+        `現在のマニュアルの控え保存に失敗したため、「${manualSheetName}」は書き換えずに停止しました。`,
+        '🚨 マニュアル再作成中止',
+        10
+      );
+      return { recreated: false, createdNew: false, backupSheetName: '', reason: 'BACKUP_FAILED' };
+    }
+  }
+
+  let targetSheet = existingSheet;
+  let createdNew = false;
+  if (!targetSheet) {
+    const rightmostIndex =
+      typeof spreadsheet.getSheets === 'function' ? spreadsheet.getSheets().length : undefined;
+    targetSheet =
+      rightmostIndex !== undefined
+        ? spreadsheet.insertSheet(manualSheetName, rightmostIndex)
+        : spreadsheet.insertSheet(manualSheetName);
+    createdNew = true;
+  }
+
+  if (typeof targetSheet.showSheet === 'function') {
+    targetSheet.showSheet();
+  }
+  writeManualSheetContent(targetSheet);
+
+  if (typeof spreadsheet.setActiveSheet === 'function') {
+    spreadsheet.setActiveSheet(targetSheet);
+  }
+
+  const doneMsg = backupSheetName
+    ? `控えタブ「${backupSheetName}」を保存したうえで、「${manualSheetName}」を最新版に再作成しました。`
+    : `「${manualSheetName}」を最新版で新しく作成しました。`;
+  spreadsheet.toast(doneMsg, '📖 マニュアル再作成完了', 8);
+
+  return {
+    recreated: true,
+    createdNew: createdNew,
+    backupSheetName: backupSheetName,
+    reason: 'OK',
+  };
+}
+
+/**
+ * メニュー「⚙️ 初期設定・メンテナンス ＞ 📖 使い方マニュアルを最新版で再作成」用エントリポイント
+ * （GAS がイベント引数を渡しても引数を取り違えない専用ラッパー）
+ */
+function recreateManualSheetMenu() {
+  return recreateManualSheetWithBackup();
 }
