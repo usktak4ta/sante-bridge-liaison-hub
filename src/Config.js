@@ -53,6 +53,7 @@ const SANTE_CONFIG = Object.freeze({
     LEDGER_SUFFIX: '年度_連携台帳', // 例: 2026年度_連携台帳
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
+    MANUAL: '📖 使い方マニュアル',
   },
 
   // 大量JSON貼付シート座標定義（HtmlServiceダイアログを使わずシート上で完結させる月次チェック用）
