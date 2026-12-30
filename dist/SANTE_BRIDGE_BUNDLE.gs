@@ -12350,7 +12350,7 @@ function buildManualSheetRows() {
   pushRow(
     'warn',
     '保留になるルールとA列の見分け方',
-    `・N列（返書ステータス）で自動同期してよいのは、変更前・変更後とも「${RS.UNCREATED}」「${RS.NOT_REQUIRED}」または空欄の間の変更だけです。「${RS.COMPLETED}」や「${RS.NOT_APPLICABLE}」が関係する変更はすべて保留になります（ただし台帳と kintone の両方が同じ値に変わっていた場合は競合にせず基準を更新します）。\n・M列（担当医師）が退職医・一覧にない医師名で正規化後に空欄＋退避メモになる場合や、kintone 側も変わっていた場合（競合）、選択肢にない値の場合は送信せず保留になります。\n・保留になった行は、年度別連携台帳の A列セルが薄黄色（#FFF2CC）になり、セルのメモに理由が付きます（メモに値は書きません。A列にもともとメモや背景色がある場合は上書きせず、「${SH.SYNC_META}」と「${SH.SYNC_PREVIEW}」だけに記録します）。保留が解消すると、この同期が付けた薄黄色とメモだけが自動で元に戻ります。`
+    `・N列（返書ステータス）で自動同期してよいのは、変更前・変更後とも「${RS.UNCREATED}」「${RS.NOT_REQUIRED}」または空欄の間の変更だけです。「${RS.COMPLETED}」や「${RS.NOT_APPLICABLE}」が関係する変更はすべて保留になります（ただし台帳と kintone の両方が同じ値に変わっていた場合は競合にせず基準を更新します）。\n・M列（担当医師）が退職医・一覧にない医師名で正規化後に空欄＋退避メモになる場合や、kintone 側も変わっていた場合（競合）、選択肢にない値の場合は送信せず保留になります。\n・送信結果未確認（UNVERIFIED）から保留になった行は、台帳と kintone の L・M・N・R を同じ値にそろえて基準を作り直すまで送られません。\n・保留になった行は、年度別連携台帳の A列セルが薄黄色（#FFF2CC）になり、セルのメモに理由が付きます（メモに値は書きません。A列にもともとメモや背景色がある場合は上書きせず、「${SH.SYNC_META}」と「${SH.SYNC_PREVIEW}」だけに記録します）。保留が解消すると、この同期が付けた薄黄色とメモだけが自動で元に戻ります。`
   );
   pushRow(
     'danger',
@@ -12826,6 +12826,28 @@ const LEDGER_SYNC_AUDIT_OP = Object.freeze({
   HOLD_RESOLVED: '保留解消',
   OPTION_ERROR: '選択肢エラー',
 });
+
+// UNVERIFIED 由来の保留を他の保留と区別するための定型短文（値は一切含めない）
+const LEDGER_SYNC_UNVERIFIED_HOLD_REASON = '送信結果未確認（要確認）';
+const LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON = '送信結果未確認（レコード確認不可・要確認）';
+
+/**
+ * 同期メタの行が「UNVERIFIED（送信結果未確認）から移行した保留」かを判定する
+ * @param {Object|null} metaEntry
+ * @return {boolean}
+ */
+function isUnverifiedDerivedHoldMeta(metaEntry) {
+  if (!metaEntry || metaEntry.status !== LEDGER_SYNC_META_STATUS.HELD) {
+    return false;
+  }
+  const reason = String(metaEntry.holdReason || '').trim();
+  return (
+    reason === LEDGER_SYNC_UNVERIFIED_HOLD_REASON ||
+    reason === LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON ||
+    reason.startsWith('送信結果未確認') ||
+    reason.startsWith('前回送信結果未確認')
+  );
+}
 
 /**
  * メニューイベント引数とテスト用引数（Spreadsheet または options オブジェクト）を安全に判別する
@@ -13482,6 +13504,41 @@ function evaluateLedgerSyncRow(rowEntry, metaEntry, kintoneRec) {
     };
   }
 
+  // 3.5. UNVERIFIED 由来の保留（台帳と kintone の L・M・N・R が4項目すべて一致し基準を作り直せるまで送信しない）
+  if (isUnverifiedDerivedHoldMeta(metaEntry)) {
+    const diffCodes = [];
+    if (ledgerNorm.ourDept !== kintoneNorm.ourDept) diffCodes.push(fc.OUR_DEPT);
+    if (ledgerNorm.ourDoctor !== kintoneNorm.ourDoctor) diffCodes.push(fc.OUR_DOCTOR);
+    if (ledgerNorm.replyStatus !== kintoneNorm.replyStatus) diffCodes.push(fc.REPLY_STATUS);
+    if (ledgerNorm.remarks !== kintoneNorm.remarks) diffCodes.push(fc.REMARKS);
+
+    if (diffCodes.length === 0) {
+      return {
+        category: CAT.BASELINE_UPDATE_CANDIDATE,
+        reason: '送信結果未確認保留の解消候補（4項目一致により基準更新可）',
+        fieldCodes: allFourCodes,
+        sendLmr: false,
+        sendReplyStatus: false,
+        kintoneNorm: kintoneNorm,
+        ledgerNorm: ledgerNorm,
+        convergedAll: true,
+        wasPreviouslyHeld: true,
+      };
+    }
+
+    return {
+      category: CAT.HOLD_RULE,
+      reason: LEDGER_SYNC_UNVERIFIED_HOLD_REASON,
+      fieldCodes: diffCodes,
+      sendLmr: false,
+      sendReplyStatus: false,
+      kintoneNorm: kintoneNorm,
+      ledgerNorm: ledgerNorm,
+      convergedAll: false,
+      wasPreviouslyHeld: true,
+    };
+  }
+
   // 4. 基準未作成
   if (!metaEntry) {
     const diffCodes = [];
@@ -13804,6 +13861,11 @@ function checkKintoneFormFieldsManual(arg) {
     };
   }
 
+  const phaseOptions = Object.values(PH);
+  const replyStatusOptions = Object.values(RS);
+  const visitTypeOptions = Object.values(VT);
+  const faxStatusOptions = Object.values(FS);
+
   const expectedSpecs = [
     {
       code: fc.OUR_DEPT,
@@ -13818,7 +13880,7 @@ function checkKintoneFormFieldsManual(arg) {
     {
       code: fc.REPLY_STATUS,
       types: ['DROP_DOWN', 'RADIO_BUTTON'],
-      options: [RS.UNCREATED, RS.COMPLETED, RS.NOT_REQUIRED, RS.NOT_APPLICABLE],
+      options: replyStatusOptions,
     },
     {
       code: fc.REMARKS,
@@ -13831,17 +13893,17 @@ function checkKintoneFormFieldsManual(arg) {
     {
       code: fc.PHASE,
       types: ['DROP_DOWN', 'RADIO_BUTTON'],
-      options: [PH.FORWARD, PH.BACKWARD, PH.REPLY, PH.OTHER],
+      options: phaseOptions,
     },
     {
       code: fc.DIRECTION,
       types: ['DROP_DOWN', 'RADIO_BUTTON'],
-      options: [PH.FORWARD, PH.BACKWARD, PH.REPLY, PH.OTHER],
+      options: phaseOptions,
     },
     {
       code: fc.VISIT_TYPE,
       types: ['DROP_DOWN', 'RADIO_BUTTON'],
-      options: [VT.OUTPATIENT, VT.INPATIENT, VT.EXAM],
+      options: visitTypeOptions,
     },
     { code: fc.LOOKUP_KEY, types: ['SINGLE_LINE_TEXT', 'NUMBER'], options: null },
     { code: fc.FACILITY_NAME, types: ['SINGLE_LINE_TEXT'], options: null },
@@ -13857,7 +13919,7 @@ function checkKintoneFormFieldsManual(arg) {
     {
       code: fc.FAX_STATUS,
       types: ['DROP_DOWN', 'RADIO_BUTTON'],
-      options: [FS.UNSENT, FS.SENT, FS.NOT_REQUIRED],
+      options: faxStatusOptions,
     },
   ];
 
@@ -14162,127 +14224,142 @@ function createLedgerSyncBaselineManual(arg) {
   if (!ss) {
     return { created: false, createdCount: 0, mismatchCount: 0, reason: 'NO_SPREADSHEET' };
   }
-  const ui = getLedgerSyncUiSafe();
-  if (!ui) {
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
     ss.toast(
-      '確認画面を表示できないため、同期の基準作成を中止しました（シートは変更していません）。',
-      '⚠️ 基準作成中止',
-      6
+      '現在別のプロセスが一括処理または同期を実行中です。しばらく待ってから再実行してください。',
+      '⏳ 処理中',
+      5
     );
-    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'UI_UNAVAILABLE' };
+    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'LOCK_BUSY' };
   }
 
-  const analysis = runLedgerSyncAnalysisReadOnly(ss);
-  if (!analysis.ok) {
-    const errMsg = `kintone の読み取りに失敗したため、同期の基準作成を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。シートは変更していません。`;
-    Logger.log(`[台帳同期基準作成中止] HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
-    ui.alert('📌 同期の基準を作成', errMsg, ui.ButtonSet.OK);
-    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'KINTONE_READ_ERROR' };
-  }
-
-  const CAT = LEDGER_SYNC_CATEGORY;
-  const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
-  const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
-  const candidates = analysis.evaluations.filter(
-    (e) => e.evalResult.category === CAT.NO_BASELINE_MATCH
-  );
-  const mismatchRows = analysis.evaluations.filter(
-    (e) => e.evalResult.category === CAT.NO_BASELINE_DIFF
-  );
-
-  if (candidates.length === 0) {
-    const noMsg =
-      `基準登録候補（基準未作成かつ4項目一致）の行はありませんでした。\n` +
-      `（基準未作成・不一致の要確認行: ${mismatchRows.length}件）\n` +
-      '※kintone・台帳の値は変更していません。';
-    ui.alert('📌 同期の基準を作成', noMsg, ui.ButtonSet.OK);
-    return {
-      created: false,
-      createdCount: 0,
-      mismatchCount: mismatchRows.length,
-      reason: 'NO_CANDIDATES',
-    };
-  }
-
-  const promptText = [
-    `基準登録候補（基準未作成かつ L・M・N・R の4項目が一致している行）: ${candidates.length}件`,
-    `基準未作成（不一致→要確認・今回登録しない行）: ${mismatchRows.length}件`,
-    '',
-    `一致している ${candidates.length}件 を非表示シート「${SANTE_CONFIG.SHEETS.SYNC_META}」へ同期の基準として登録しますか？`,
-    '※すでに基準がある行は書き換えません。',
-    '※不一致の行は登録せず、送信もしません。',
-    '※kintone と年度別連携台帳の値は一切変更しません。',
-  ].join('\n');
-
-  let response;
   try {
-    response = ui.alert('📌 同期の基準作成確認', promptText, ui.ButtonSet.YES_NO);
-  } catch (_) {
-    Logger.log('[台帳同期基準作成中止] 確認画面の表示中に例外が発生しました。');
-    ss.toast('確認画面の表示に失敗したため、基準作成を中止しました。', '⚠️ 基準作成中止', 6);
-    return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'ALERT_ERROR' };
-  }
+    const ui = getLedgerSyncUiSafe();
+    if (!ui) {
+      ss.toast(
+        '確認画面を表示できないため、同期の基準作成を中止しました（シートは変更していません）。',
+        '⚠️ 基準作成中止',
+        6
+      );
+      return { created: false, createdCount: 0, mismatchCount: 0, reason: 'UI_UNAVAILABLE' };
+    }
 
-  if (response !== ui.Button.YES) {
-    ss.toast('同期の基準作成をキャンセルしました（シートは変更していません）。', 'ℹ️ キャンセル', 5);
-    return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'CANCELLED' };
-  }
+    const analysis = runLedgerSyncAnalysisReadOnly(ss);
+    if (!analysis.ok) {
+      const errMsg = `kintone の読み取りに失敗したため、同期の基準作成を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。シートは変更していません。`;
+      Logger.log(`[台帳同期基準作成中止] HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
+      ui.alert('📌 同期の基準を作成', errMsg, ui.ButtonSet.OK);
+      return { created: false, createdCount: 0, mismatchCount: 0, reason: 'KINTONE_READ_ERROR' };
+    }
 
-  const runAt = formatLedgerSyncTimestampJst(nowFn());
-  const nextMetaMap = new Map(analysis.metaState.metaMap);
-  const auditLogs = [];
-  let createdCount = 0;
+    const CAT = LEDGER_SYNC_CATEGORY;
+    const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
+    const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
+    const candidates = analysis.evaluations.filter(
+      (e) => e.evalResult.category === CAT.NO_BASELINE_MATCH
+    );
+    const mismatchRows = analysis.evaluations.filter(
+      (e) => e.evalResult.category === CAT.NO_BASELINE_DIFF
+    );
 
-  candidates.forEach(({ rowEntry, kintoneRec, evalResult }) => {
-    if (nextMetaMap.has(rowEntry.recordId)) return; // 既存基準は上書きしない
-    nextMetaMap.set(rowEntry.recordId, {
-      recordId: rowEntry.recordId,
-      ledgerSheetName: rowEntry.sheetName,
-      ourDept: evalResult.ledgerNorm.ourDept,
-      ourDoctor: evalResult.ledgerNorm.ourDoctor,
-      replyStatus: evalResult.ledgerNorm.replyStatus,
-      remarks: evalResult.ledgerNorm.remarks,
-      revision: kintoneRec ? String(kintoneRec.revision || '') : '',
-      syncedAt: runAt,
-      status: LEDGER_SYNC_META_STATUS.SYNCED,
-      holdReason: '',
+    if (candidates.length === 0) {
+      const noMsg =
+        `基準登録候補（基準未作成かつ4項目一致）の行はありませんでした。\n` +
+        `（基準未作成・不一致の要確認行: ${mismatchRows.length}件）\n` +
+        '※kintone・台帳の値は変更していません。';
+      ui.alert('📌 同期の基準を作成', noMsg, ui.ButtonSet.OK);
+      return {
+        created: false,
+        createdCount: 0,
+        mismatchCount: mismatchRows.length,
+        reason: 'NO_CANDIDATES',
+      };
+    }
+
+    const promptText = [
+      `基準登録候補（基準未作成かつ L・M・N・R の4項目が一致している行）: ${candidates.length}件`,
+      `基準未作成（不一致→要確認・今回登録しない行）: ${mismatchRows.length}件`,
+      '',
+      `一致している ${candidates.length}件 を非表示シート「${SANTE_CONFIG.SHEETS.SYNC_META}」へ同期の基準として登録しますか？`,
+      '※すでに基準がある行は書き換えません。',
+      '※不一致の行は登録せず、送信もしません。',
+      '※kintone と年度別連携台帳の値は一切変更しません。',
+    ].join('\n');
+
+    let response;
+    try {
+      response = ui.alert('📌 同期の基準作成確認', promptText, ui.ButtonSet.YES_NO);
+    } catch (_) {
+      Logger.log('[台帳同期基準作成中止] 確認画面の表示中に例外が発生しました。');
+      ss.toast('確認画面の表示に失敗したため、基準作成を中止しました。', '⚠️ 基準作成中止', 6);
+      return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'ALERT_ERROR' };
+    }
+
+    if (response !== ui.Button.YES) {
+      ss.toast('同期の基準作成をキャンセルしました（シートは変更していません）。', 'ℹ️ キャンセル', 5);
+      return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'CANCELLED' };
+    }
+
+    const runAt = formatLedgerSyncTimestampJst(nowFn());
+    const nextMetaMap = new Map(analysis.metaState.metaMap);
+    const auditLogs = [];
+    let createdCount = 0;
+
+    candidates.forEach(({ rowEntry, kintoneRec, evalResult }) => {
+      if (nextMetaMap.has(rowEntry.recordId)) return; // 既存基準は上書きしない
+      nextMetaMap.set(rowEntry.recordId, {
+        recordId: rowEntry.recordId,
+        ledgerSheetName: rowEntry.sheetName,
+        ourDept: evalResult.ledgerNorm.ourDept,
+        ourDoctor: evalResult.ledgerNorm.ourDoctor,
+        replyStatus: evalResult.ledgerNorm.replyStatus,
+        remarks: evalResult.ledgerNorm.remarks,
+        revision: kintoneRec ? String(kintoneRec.revision || '') : '',
+        syncedAt: runAt,
+        status: LEDGER_SYNC_META_STATUS.SYNCED,
+        holdReason: '',
+      });
+      auditLogs.push({
+        timestamp: runAt,
+        recordId: rowEntry.recordId,
+        fieldCodes: allFourCodesStr,
+        operation: LEDGER_SYNC_AUDIT_OP.BASELINE_CREATE,
+        method: '手動',
+      });
+      createdCount++;
     });
-    auditLogs.push({
-      timestamp: runAt,
-      recordId: rowEntry.recordId,
-      fieldCodes: allFourCodesStr,
-      operation: LEDGER_SYNC_AUDIT_OP.BASELINE_CREATE,
-      method: '手動',
-    });
-    createdCount++;
-  });
 
-  writeSyncMetaRecordsAndCursor(
-    ss,
-    nextMetaMap,
-    analysis.metaState.resumeAfterId,
-    analysis.metaState.resumeTimestamp
-  );
-  appendSyncAuditLogRows(ss, auditLogs);
+    writeSyncMetaRecordsAndCursor(
+      ss,
+      nextMetaMap,
+      analysis.metaState.resumeAfterId,
+      analysis.metaState.resumeTimestamp
+    );
+    appendSyncAuditLogRows(ss, auditLogs);
 
-  // 分類5（不一致）などの残存対象をプレビュー一覧へ残す（基準作成済みの分類4は除外）
-  const remainingForPreview = analysis.evaluations.filter(
-    (e) => e.evalResult.category !== CAT.NO_BASELINE_MATCH
-  );
-  writeSyncPreviewSheet(ss, buildSyncPreviewRowMatrix(runAt, remainingForPreview));
+    // 分類5（不一致）などの残存対象をプレビュー一覧へ残す（基準作成済みの分類4は除外）
+    const remainingForPreview = analysis.evaluations.filter(
+      (e) => e.evalResult.category !== CAT.NO_BASELINE_MATCH
+    );
+    writeSyncPreviewSheet(ss, buildSyncPreviewRowMatrix(runAt, remainingForPreview));
 
-  ss.toast(
-    `同期の基準を ${createdCount}件 登録しました（不一致の要確認 ${mismatchRows.length}件 は未登録のままプレビューへ残しました）。`,
-    '📌 基準作成完了',
-    8
-  );
+    ss.toast(
+      `同期の基準を ${createdCount}件 登録しました（不一致の要確認 ${mismatchRows.length}件 は未登録のままプレビューへ残しました）。`,
+      '📌 基準作成完了',
+      8
+    );
 
-  return {
-    created: true,
-    createdCount: createdCount,
-    mismatchCount: mismatchRows.length,
-    reason: 'OK',
-  };
+    return {
+      created: true,
+      createdCount: createdCount,
+      mismatchCount: mismatchRows.length,
+      reason: 'OK',
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
@@ -14485,13 +14562,13 @@ function runLedgerSyncManual(arg) {
             ...curMeta,
             syncedAt: ts,
             status: LEDGER_SYNC_META_STATUS.HELD,
-            holdReason: '前回送信結果未確認（レコード確認不可）',
+            holdReason: LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON,
           });
           if (freshRow) {
             applyLedgerSyncHoldWarningToCellA(
               freshRow.sheet,
               freshRow.rowNumber,
-              '前回送信結果未確認（レコード確認不可）'
+              LEDGER_SYNC_UNVERIFIED_MISSING_HOLD_REASON
             );
           }
           auditLogs.push({
@@ -14553,7 +14630,7 @@ function runLedgerSyncManual(arg) {
           baselineUpdatedCount++;
           metaDirty = true;
         } else {
-          const reason = '前回送信結果未確認（kintone値不一致のため要確認）';
+          const reason = LEDGER_SYNC_UNVERIFIED_HOLD_REASON;
           metaMap.set(recId, {
             ...curMeta,
             syncedAt: ts,
