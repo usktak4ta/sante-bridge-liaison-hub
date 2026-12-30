@@ -463,9 +463,12 @@ class MockRange {
   }
 }
 
+let nextMockSheetId = 1;
+
 class MockSheet {
   constructor(name, parent, opts) {
     const options = opts || {};
+    this._sheetId = nextMockSheetId++;
     this.name = name;
     this.parent = parent;
     this.cells = new Map();
@@ -475,6 +478,9 @@ class MockSheet {
     this._maxRows = options.maxRows || 500;
     this._maxCols = options.maxCols || 26;
     this._strictBounds = Boolean(options.strictBounds);
+  }
+  getSheetId() {
+    return this._sheetId;
   }
   getName() {
     return this.name;
@@ -575,14 +581,33 @@ class MockSheet {
   }
   setActiveRange(range) {
     this._activeRange = range;
+    this._activeRangeList = null;
     if (this.parent) {
       this.parent._activeSheet = this;
       this.parent._activeRange = range;
+      this.parent._activeRangeList = null;
     }
     return range;
   }
   getActiveRange() {
     return this._activeRange || null;
+  }
+  setActiveRangeList(ranges) {
+    const list = Array.isArray(ranges) ? ranges.slice() : [];
+    const rangeListObj = {
+      getRanges: () => list.slice(),
+    };
+    this._activeRangeList = rangeListObj;
+    this._activeRange = list.length > 0 ? list[0] : null;
+    if (this.parent) {
+      this.parent._activeSheet = this;
+      this.parent._activeRangeList = rangeListObj;
+      this.parent._activeRange = this._activeRange;
+    }
+    return rangeListObj;
+  }
+  getActiveRangeList() {
+    return this._activeRangeList || null;
   }
   setFrozenRows(n) {
     this._frozenRows = Number(n) || 0;
@@ -696,6 +721,8 @@ class MockSpreadsheet {
     this.toasts = [];
     this._activeSheet = null;
     this._activeRange = null;
+    this._activeRangeList = null;
+    this._deletedSheetNames = [];
   }
   getSheets() {
     return Array.from(this.sheets.values());
@@ -708,10 +735,48 @@ class MockSpreadsheet {
   }
   setActiveSheet(sheet) {
     this._activeSheet = sheet;
+    this._activeRange = sheet && typeof sheet.getActiveRange === 'function' ? sheet.getActiveRange() : null;
+    this._activeRangeList =
+      sheet && typeof sheet.getActiveRangeList === 'function' ? sheet.getActiveRangeList() : null;
     return sheet;
   }
   getActiveRange() {
     return this._activeRange || (this._activeSheet ? this._activeSheet.getActiveRange() : null);
+  }
+  getActiveRangeList() {
+    return (
+      this._activeRangeList ||
+      (this._activeSheet && typeof this._activeSheet.getActiveRangeList === 'function'
+        ? this._activeSheet.getActiveRangeList()
+        : null)
+    );
+  }
+  deleteSheet(sheet) {
+    if (state.failDeleteSheet) {
+      throw new Error('Simulated deleteSheet failure');
+    }
+    if (!sheet) {
+      throw new Error('Cannot delete null sheet');
+    }
+    let foundKey = null;
+    const targetId = typeof sheet.getSheetId === 'function' ? sheet.getSheetId() : null;
+    for (const [k, v] of this.sheets.entries()) {
+      if (v === sheet || (targetId !== null && typeof v.getSheetId === 'function' && v.getSheetId() === targetId)) {
+        foundKey = k;
+        break;
+      }
+    }
+    if (foundKey === null) {
+      throw new Error('Sheet not found in spreadsheet');
+    }
+    const deleted = this.sheets.get(foundKey);
+    this.sheets.delete(foundKey);
+    this._deletedSheetNames.push(deleted.getName());
+    if (this._activeSheet === deleted) {
+      this._activeSheet = this.sheets.values().next().value || null;
+      this._activeRange = this._activeSheet ? this._activeSheet.getActiveRange() : null;
+      this._activeRangeList = this._activeSheet ? this._activeSheet.getActiveRangeList() : null;
+    }
   }
   insertSheet(name, indexOrOpts, maybeOpts) {
     const opts =
@@ -1042,6 +1107,9 @@ const sandbox = {
       if (state.throwOnGetUi) {
         throw new Error('Cannot call SpreadsheetApp.getUi() from this context.');
       }
+      if (state.uiUnavailable) {
+        return null;
+      }
       return {
       ButtonSet: { OK: 'OK', YES_NO: 'YES_NO' },
       Button: { OK: 'OK', YES: 'YES', NO: 'NO', CLOSE: 'CLOSE' },
@@ -1052,6 +1120,12 @@ const sandbox = {
           prompt: String(prompt || ''),
           buttonSet: String(buttonSet || ''),
         });
+        if (state.throwOnUiAlert) {
+          throw new Error('Simulated ui.alert failure');
+        }
+        if (typeof state.onUiAlert === 'function') {
+          state.onUiAlert({ title, prompt, buttonSet });
+        }
         return state.uiAlertResponse !== undefined ? state.uiAlertResponse : 'NO';
       },
       showModalDialog: (htmlOutput, title) => {
@@ -8534,9 +8608,9 @@ function recordPass(category, description) {
       '実シート第4章のA〜S列(19列)一覧が SANTE_CONFIG.LEDGER_COLUMNS.HEADERS と完全一致すること'
     );
 
-    // (h) 重要業務ルール（9de69ac・同時貼付3手順と途中クリア禁止・送信結果未確認・ダッシュボード手書きメモ・PHI・控え復元）の記載確認
+    // (h) 重要業務ルール（a65a73f・同時貼付3手順と途中クリア禁止・送信結果未確認・ダッシュボード手書きメモ・PHI・控え復元）の記載確認
     [
-      '9de69ac',
+      'a65a73f',
       'ファイル → 変更履歴',
       '1回目の',
       '2回目の',
@@ -8807,6 +8881,883 @@ function recordPass(category, description) {
     recordPass(
       'マニュアル⑦ 副作用ゼロ（他シート・通信・プロパティ・トリガー不変）＆全メニュー位置厳密一致＆appsscript.json無変更',
       'マニュアル作成・表示・再作成で他既存シート・外部通信・スクリプトプロパティ・トリガーが変わらず、onOpen の全メニュー構成は既存不変＋新2項目のみで、appsscript.json も無変更であること'
+    );
+  }
+}
+
+// ============================================================================
+// 4.6 「📌 消込先なし」誤クリア防止・控えコピー後始末・マニュアル文章改訂テスト
+// ============================================================================
+{
+  const santeConfig = vm.runInContext('SANTE_CONFIG', sandbox);
+  const S = santeConfig.COLUMN_SYNC_STATUS;
+  const manualSheetName = santeConfig.SHEETS.MANUAL;
+  const manualBackupPrefix = `${manualSheetName}_旧_`;
+
+  // テスト用ヘルパー: 入力シートの指定列へダミー列データを書き込む
+  const writeDummyInputCol = (sheet, colNum, opts) => {
+    const o = opts || {};
+    const vals = [
+      [o.status !== undefined ? o.status : S.REPLY_NO_FORWARD],          // 4行目
+      [o.visitDate !== undefined ? o.visitDate : '2026-10-15'],          // 5行目
+      [o.patientId !== undefined ? o.patientId : `0099${String(colNum).padStart(3, '0')}`], // 6行目
+      [o.patientName !== undefined ? o.patientName : `ダミー患者_${colNum}`], // 7行目
+      [o.phase !== undefined ? o.phase : santeConfig.PHASES.REPLY],      // 8行目
+      [o.visitType !== undefined ? o.visitType : '外来'],                // 9行目
+      [o.facilityName !== undefined ? o.facilityName : '○○中央病院'],   // 10行目
+      [o.facilityDept !== undefined ? o.facilityDept : '内科'],          // 11行目
+      [o.facilityDoctor !== undefined ? o.facilityDoctor : 'ダミー医師A'], // 12行目
+      [o.ourDept !== undefined ? o.ourDept : '内科'],                    // 13行目
+      [o.ourDoctor !== undefined ? o.ourDoctor : '大江健介'],            // 14行目
+      [Boolean(o.needFirstReport)],                                      // 15行目
+      [o.reportDocUrl || ''],                                            // 16行目
+      [Boolean(o.faxSent)],                                              // 17行目
+      [o.targetRecordInfo || ''],                                        // 18行目
+      [o.remarks || ''],                                                 // 19行目
+      [o.referralDept || ''],                                            // 20行目
+    ];
+    sheet.getRange(4, colNum, 17, 1).setValues(vals);
+    if (o.row4Note) sheet.getRange(4, colNum).setNote(o.row4Note);
+    if (o.row18Note) sheet.getRange(18, colNum).setNote(o.row18Note);
+    if (o.bg) sheet.getRange(4, colNum).setBackground(o.bg);
+  };
+
+  const buildStandardInputSheet = () => {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName(santeConfig.SHEETS.INPUT);
+    return { ss, inputSheet };
+  };
+
+  // ① 選択なし・A1選択・別シート表示時の全体対象＆別シート選択列非影響
+  {
+    ['NO_SELECTION', 'SELECT_A1', 'OTHER_SHEET_COL_C'].forEach((mode) => {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      const masterSheet = ss.getSheetByName(santeConfig.SHEETS.FACILITY_MASTER);
+      // C(3): 📌, D(4): ⏳ 未連携, E(5): 📌
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー全体消去C' });
+      writeDummyInputCol(inputSheet, 4, { status: S.PENDING, patientName: 'ダミー残存D', phase: santeConfig.PHASES.FORWARD });
+      writeDummyInputCol(inputSheet, 5, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー全体消去E' });
+
+      if (mode === 'NO_SELECTION') {
+        ss.setActiveSheet(inputSheet);
+        inputSheet._activeRange = null;
+        inputSheet._activeRangeList = null;
+        ss._activeRange = null;
+        ss._activeRangeList = null;
+      } else if (mode === 'SELECT_A1') {
+        ss.setActiveSheet(inputSheet);
+        inputSheet.setActiveRange(inputSheet.getRange('A1'));
+      } else if (mode === 'OTHER_SHEET_COL_C') {
+        // 別シートで C列(col 3) を選択していても入力シートのC列のみに限定されないこと
+        masterSheet.setActiveRange(masterSheet.getRange('C5'));
+      }
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true, `${mode}: YESでクリアされること`);
+      assert.strictEqual(res.clearedCount, 2, `${mode}: 入力シート全体の📌列2件がクリアされること`);
+      assert.strictEqual(res.remainingCount, 1, `${mode}: 未連携1件が残ること`);
+      assert.strictEqual(state.uiAlerts.length, 1, `${mode}: 確認画面が1回表示されること`);
+      assert(state.uiAlerts[0].prompt.includes('入力シート全体の列'), `${mode}: 対象範囲が入力シート全体と明記されること`);
+      assert(state.uiAlerts[0].prompt.includes(`C列: ${S.REPLY_NO_FORWARD}`), `${mode}: C列が表示されること`);
+      assert(state.uiAlerts[0].prompt.includes(`E列: ${S.REPLY_NO_FORWARD}`), `${mode}: E列が表示されること`);
+      assert(!state.uiAlerts[0].prompt.includes('D列:'), `${mode}: 非対象D列は表示されないこと`);
+      // 左詰め確認: 残った D列（ダミー残存D）が C列へ移動
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー残存D', `${mode}: 残り列がC列へ左詰めされること`);
+      assert.strictEqual(inputSheet.getRange(7, 4).getValue(), '', `${mode}: D列が空になること`);
+      assert.strictEqual(inputSheet.getRange(7, 5).getValue(), '', `${mode}: E列が空になること`);
+    });
+
+    recordPass(
+      '誤クリア防止① 選択なし・A1選択・別シート表示時の全体対象＆別シート選択列非影響',
+      '選択なし・A1選択・別シート表示（C列選択中）のいずれでも入力シート全体の📌消込先なし列だけが確認表示・消去され、別シートの選択列位置が入力シートへ影響しないこと'
+    );
+  }
+
+  // ② 1セル・複数列・離れた複数範囲・AA列以降記号・対象なし非フォールバック・選択例外中止
+  {
+    // (a) 1セル選択（E10）→ E列のみ消去、C列(📌)とD列(未連携)は残る
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー範囲外ピンC' });
+      writeDummyInputCol(inputSheet, 4, { status: S.PENDING, patientName: 'ダミー未連携D' });
+      writeDummyInputCol(inputSheet, 5, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー選択対象E' });
+      inputSheet.setActiveRange(inputSheet.getRange('E10'));
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true);
+      assert.strictEqual(res.clearedCount, 1);
+      assert.strictEqual(res.remainingCount, 2);
+      assert(state.uiAlerts[0].prompt.includes('選択した範囲内の列'));
+      assert(state.uiAlerts[0].prompt.includes(`E列: ${S.REPLY_NO_FORWARD}`));
+      assert(!state.uiAlerts[0].prompt.includes('C列:'));
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー範囲外ピンC', '選択外の📌列が残ること');
+      assert.strictEqual(inputSheet.getRange(7, 4).getValue(), 'ダミー未連携D', '未連携列が残ること');
+      assert.strictEqual(inputSheet.getRange(7, 5).getValue(), '', '選択したE列のみ消去されること');
+    }
+
+    // (b) 複数列（B5:E8、B列は無視）→ C(📌)・E(📌)のみ消去、D(未連携)とF(📌範囲外)は残る
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー選択C' });
+      writeDummyInputCol(inputSheet, 4, { status: S.PENDING, patientName: 'ダミー選択内非対象D' });
+      writeDummyInputCol(inputSheet, 5, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー選択E' });
+      writeDummyInputCol(inputSheet, 6, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー範囲外F' });
+      inputSheet.setActiveRange(inputSheet.getRange('B5:E8'));
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true);
+      assert.strictEqual(res.clearedCount, 2);
+      assert.strictEqual(res.remainingCount, 2);
+      assert(state.uiAlerts[0].prompt.includes('選択した範囲内の列'));
+      assert(state.uiAlerts[0].prompt.includes(`C列: ${S.REPLY_NO_FORWARD}`));
+      assert(state.uiAlerts[0].prompt.includes(`E列: ${S.REPLY_NO_FORWARD}`));
+      assert(!state.uiAlerts[0].prompt.includes('D列:') && !state.uiAlerts[0].prompt.includes('F列:'));
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー選択内非対象D');
+      assert.strictEqual(inputSheet.getRange(7, 4).getValue(), 'ダミー範囲外F');
+    }
+
+    // (c) 離れた複数範囲（getActiveRangeList: D6 と AA5）＋ AA列(col 27)の列記号表示
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      inputSheet.insertColumnsAfter(inputSheet.getMaxColumns(), 10);
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー範囲外C' });
+      writeDummyInputCol(inputSheet, 4, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー離散選択D' });
+      writeDummyInputCol(inputSheet, 5, { status: S.PENDING, patientName: 'ダミー未連携E' });
+      writeDummyInputCol(inputSheet, 27, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー離散選択AA' });
+      writeDummyInputCol(inputSheet, 28, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー範囲外AB' });
+      inputSheet.setActiveRangeList([inputSheet.getRange('D6'), inputSheet.getRange('AA5')]);
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true);
+      assert.strictEqual(res.clearedCount, 2);
+      assert.strictEqual(res.remainingCount, 3);
+      assert(state.uiAlerts[0].prompt.includes(`D列: ${S.REPLY_NO_FORWARD}`), 'D列記号が表示されること');
+      assert(state.uiAlerts[0].prompt.includes(`AA列: ${S.REPLY_NO_FORWARD}`), 'AA列記号が正しく表示されること');
+      assert(!state.uiAlerts[0].prompt.includes('C列:') && !state.uiAlerts[0].prompt.includes('AB列:'));
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー範囲外C');
+      assert.strictEqual(inputSheet.getRange(7, 4).getValue(), 'ダミー未連携E');
+      assert.strictEqual(inputSheet.getRange(7, 5).getValue(), 'ダミー範囲外AB');
+      assert.strictEqual(inputSheet.getRange(7, 27).getValue(), '', 'AA列が消去されていること');
+    }
+
+    // (d) 選択範囲に対象列が0件の場合、全体消去に切り替えず通知して終了すること
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー保護ピンC' });
+      writeDummyInputCol(inputSheet, 4, { status: S.PENDING, patientName: 'ダミー選択未連携D' });
+      inputSheet.setActiveRange(inputSheet.getRange('D4'));
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, false, '対象なし選択では消去されないこと');
+      assert.strictEqual(res.clearedCount, 0);
+      assert.strictEqual(state.uiAlerts.length, 0, '全体消去の確認画面へ切り替わらないこと');
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー保護ピンC', '範囲外📌列が保護されること');
+      assert(
+        ss.toasts.some((t) => t.msg.includes('選択した範囲に、消込先なしの返書列はありません。')),
+        '指定メッセージで通知されること'
+      );
+    }
+
+    // (e) 選択状態の読み取りで例外が起きた場合も全体消去に切り替えず中止すること
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー例外保護C' });
+      ss.setActiveSheet(inputSheet);
+      inputSheet.getActiveRangeList = () => {
+        throw new Error('Simulated getActiveRangeList failure');
+      };
+
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, false, '選択読取例外時は中止されること');
+      assert.strictEqual(res.clearedCount, 0);
+      assert.strictEqual(state.uiAlerts.length, 0, '全体消去へ切り替わらないこと');
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー例外保護C', 'シートが一切変わらないこと');
+    }
+
+    recordPass(
+      '誤クリア防止② 1セル・複数列・離れた複数範囲・AA列以降記号・対象なし非フォールバック・選択例外中止',
+      '1セル/複数列(A・B列無視)/離れた複数範囲で選択範囲内の📌列だけが消去され、AA列記号が正しく表示され、対象なし選択や選択読取例外では全体消去に切り替わらず無変更終了すること'
+    );
+  }
+
+  // ③ 確認画面(YES_NO・全列記号/ステータス・25列省略なし・非標準表示・PHI非露出)＆中止/UI不可/例外時の完全保護
+  {
+    // (a) PHI非露出・非標準ステータスの固定化表示・固定注意文の確認
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      const dummyName = 'ダミー秘匿患者Ｘ';
+      const dummyId = '0077799';
+      const dummyNote18 = '⚠ 同一読込内（F列）に対応する未登録の前方紹介があります（ダミーメモ秘密）';
+      const nonStdExtra = '手書き秘匿追記メモ';
+      writeDummyInputCol(inputSheet, 3, {
+        status: S.REPLY_NO_FORWARD,
+        patientName: dummyName,
+        patientId: dummyId,
+        targetRecordInfo: 'kintone#99999',
+        row18Note: dummyNote18,
+        row4Note: 'ダミー4行目秘密メモ',
+      });
+      writeDummyInputCol(inputSheet, 4, {
+        status: `📌 消込先なし ${nonStdExtra}`,
+        patientName: 'ダミー秘匿患者Ｙ',
+        patientId: '0077788',
+      });
+
+      state.uiAlerts = [];
+      state.logs.length = 0;
+      ss.toasts.length = 0;
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true);
+      assert.strictEqual(res.clearedCount, 2, '標準以外の📌消込先なし列も消去対象から外れないこと');
+      assert.strictEqual(state.uiAlerts.length, 1);
+      assert.strictEqual(state.uiAlerts[0].buttonSet, 'YES_NO');
+      const alertPrompt = state.uiAlerts[0].prompt;
+      assert(alertPrompt.includes('2列'), '対象件数が表示されること');
+      assert(alertPrompt.includes(`C列: ${S.REPLY_NO_FORWARD}`), '標準ステータスがそのまま表示されること');
+      assert(alertPrompt.includes('D列: 📌 消込先なし（標準以外の表示）'), '非標準ステータスは固定表示へ置換されること');
+      assert(alertPrompt.includes('18行目のメモを確認し、前方紹介と同時に読み込んだ返書を含まないことを確かめてください'), '固定の注意文が含まれること');
+      assert(alertPrompt.includes('kintone への登録・更新および年度別連携台帳への追記は一切行いません'), '既存注意書きが残ること');
+      const allSurfaces = [alertPrompt, ...state.logs, ...ss.toasts.map((t) => t.msg)].join('\n');
+      [dummyName, 'ダミー秘匿患者Ｙ', dummyId, '0077788', 'kintone#99999', dummyNote18, 'ダミー4行目秘密メモ', nonStdExtra].forEach(
+        (secret) => {
+          assert(!allSurfaces.includes(secret), `確認画面・ログ・通知に「${secret}」が出ないこと`);
+        }
+      );
+    }
+
+    // (b) 25列の多数列でも省略されず全列記号（C列〜AA列）が表示されること
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      inputSheet.insertColumnsAfter(inputSheet.getMaxColumns(), 10);
+      for (let col = 3; col <= 27; col++) {
+        writeDummyInputCol(inputSheet, col, {
+          status: col === 27 ? '📌 消込先なし（手書き秘匿）' : S.REPLY_NO_FORWARD,
+          patientName: `ダミー多数患者_${col}`,
+        });
+      }
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'NO';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, false);
+      const p = state.uiAlerts[0].prompt;
+      assert(p.includes('25列'));
+      for (let col = 3; col <= 27; col++) {
+        const letter = `${sandbox.columnNumberToLetter(col)}列`;
+        assert(p.includes(letter), `多数列確認画面に ${letter} が省略されず含まれること`);
+      }
+      assert(p.includes('📌 消込先なし（標準以外の表示）'));
+      assert(!p.includes('手書き秘匿'));
+      assert(!p.includes('ダミー多数患者_'));
+    }
+
+    // (c) NO / CLOSE / OK / undefined・UI不可・getUi例外・ui.alert例外で値・メモ・書式が一切変わらないこと
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, {
+        status: S.REPLY_NO_FORWARD,
+        patientName: 'ダミー中止保護C',
+        row4Note: '保護メモ4',
+        row18Note: '保護メモ18',
+        bg: '#FFF2CC',
+      });
+      inputSheet.getRange(7, 3).setFontWeight('bold').setNumberFormat('@');
+
+      const assertAllIntact = (label) => {
+        assert.strictEqual(inputSheet.getRange(4, 3).getValue(), S.REPLY_NO_FORWARD, `${label}: 4行目値保持`);
+        assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー中止保護C', `${label}: 7行目値保持`);
+        assert.strictEqual(inputSheet.getRange(4, 3).getNote(), '保護メモ4', `${label}: 4行目メモ保持`);
+        assert.strictEqual(inputSheet.getRange(18, 3).getNote(), '保護メモ18', `${label}: 18行目メモ保持`);
+        assert.strictEqual(inputSheet.getRange(4, 3).getBackground(), '#FFF2CC', `${label}: 背景色保持`);
+        assert.strictEqual(inputSheet.getRange(7, 3).getFontWeight(), 'bold', `${label}: 太字保持`);
+        assert.strictEqual(inputSheet.getRange(7, 3).getNumberFormat(), '@', `${label}: 表示形式保持`);
+      };
+
+      ['NO', 'CLOSE', 'OK', undefined].forEach((resp) => {
+        state.uiAlertResponse = resp;
+        const r = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(r.cleared, false);
+        assert.strictEqual(r.clearedCount, 0);
+        assertAllIntact(`返答=${String(resp)}`);
+      });
+
+      state.uiUnavailable = true;
+      try {
+        const r = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(r.cleared, false);
+        assert.strictEqual(r.clearedCount, 0);
+        assertAllIntact('UI=null');
+      } finally {
+        state.uiUnavailable = false;
+      }
+
+      state.throwOnGetUi = true;
+      try {
+        const r = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(r.cleared, false);
+        assert.strictEqual(r.clearedCount, 0);
+        assertAllIntact('getUi例外');
+      } finally {
+        state.throwOnGetUi = false;
+      }
+
+      state.throwOnUiAlert = true;
+      try {
+        const r = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(r.cleared, false);
+        assert.strictEqual(r.clearedCount, 0);
+        assertAllIntact('ui.alert例外');
+      } finally {
+        state.throwOnUiAlert = false;
+      }
+    }
+
+    recordPass(
+      '誤クリア防止③ 確認画面(YES_NO・全列記号/ステータス・25列省略なし・非標準表示・PHI非露出)＆中止/UI不可/例外時の完全保護',
+      'YES_NO確認画面に全対象列記号と安全ステータスが省略なしで表示されPHIや非標準追記が露出せず、NO/CLOSE/OK/undefined・UI不可・getUi例外・alert例外でシート値・メモ・書式が一切変わらないこと'
+    );
+  }
+
+  // ④ 確認中の変更検知（ステータス変更・同ステータス別データ・Date時刻比較・メモ変更・新規列追加・全列変更中止・再読取失敗中止）
+  {
+    // (a) 一部列変更・同ステータス別データ・メモ変更・Date同時刻一致・新規列(非対象＆📌)追加
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      const dt1 = new Date('2026-10-15T00:00:00.000Z');
+      // C(3): そのまま（ただし Date を同時刻の別 Date インスタンスに差替 → 消去される）
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, visitDate: dt1, patientName: 'ダミー未変更C' });
+      // D(4): 確認中にステータスを ⏳ 未連携 へ変更 → 残る
+      writeDummyInputCol(inputSheet, 4, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー状態変更D' });
+      // E(5): 確認中にステータスは 📌 のまま別データ（患者名変更）へ入替 → 残る
+      writeDummyInputCol(inputSheet, 5, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー入替前E' });
+      // F(6): 確認中に18行目メモだけ変更 → 残る
+      writeDummyInputCol(inputSheet, 6, { status: S.REPLY_NO_FORWARD, patientName: 'ダミーメモ変更F', row18Note: '確認前メモ' });
+      // G(7): 確認中に Date 時刻を1日ずらす → 残る
+      writeDummyInputCol(inputSheet, 7, { status: S.REPLY_NO_FORWARD, visitDate: new Date('2026-10-16T00:00:00.000Z'), patientName: 'ダミー日付変更G' });
+
+      state.uiAlertResponse = 'YES';
+      ss.toasts.length = 0;
+      state.onUiAlert = () => {
+        // C(3): 同時刻の別 Date インスタンス（時刻値一致なら同一とみなす）
+        inputSheet.getRange(5, 3).setValue(new Date(dt1.getTime()));
+        // D(4): ステータス変更
+        inputSheet.getRange(4, 4).setValue(S.PENDING);
+        // E(5): 同ステータスだが別データに置換
+        inputSheet.getRange(7, 5).setValue('ダミー別患者E2');
+        // F(6): メモ変更
+        inputSheet.getRange(18, 6).setNote('確認中追記メモ');
+        // G(7): Date 時刻変更
+        inputSheet.getRange(5, 7).setValue(new Date('2026-10-17T00:00:00.000Z'));
+        // H(8): 確認中に新規非対象列を追加
+        writeDummyInputCol(inputSheet, 8, { status: S.PENDING, patientName: 'ダミー追加未連携H' });
+        // I(9): 確認中に新しく 📌 消込先なし 列を追加（確認画面に出ていないため消さない）
+        writeDummyInputCol(inputSheet, 9, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー追加ピンI' });
+      };
+      try {
+        const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(res.cleared, true);
+        assert.strictEqual(res.clearedCount, 1, '未変更のC列1件のみ消去されること');
+        assert.strictEqual(res.remainingCount, 6, '変更4列＋新規追加2列の計6列が残ること');
+        assert.strictEqual(res.skippedCount, 4);
+        assert.deepStrictEqual(Array.from(res.skippedColumns), [4, 5, 6, 7]);
+
+        const remainingNames = [];
+        for (let c = 3; c <= 8; c++) {
+          remainingNames.push(inputSheet.getRange(7, c).getValue());
+        }
+        assert.deepStrictEqual(remainingNames, [
+          'ダミー状態変更D',
+          'ダミー別患者E2',
+          'ダミーメモ変更F',
+          'ダミー日付変更G',
+          'ダミー追加未連携H',
+          'ダミー追加ピンI',
+        ]);
+        const doneToast = ss.toasts[ss.toasts.length - 1].msg;
+        assert(doneToast.includes('1列') && doneToast.includes('6列'), '消去列数と残存列数が通知されること');
+        assert(
+          doneToast.includes('確認前の列記号') &&
+            doneToast.includes('D列') &&
+            doneToast.includes('E列') &&
+            doneToast.includes('F列') &&
+            doneToast.includes('G列'),
+          'スキップ列数と確認前の列記号が通知されること'
+        );
+        assert(!doneToast.includes('ダミー'), '完了通知に患者氏名が含まれないこと');
+      } finally {
+        state.onUiAlert = null;
+      }
+    }
+
+    // (b) すべての対象列が確認中に変わった場合は消去も左詰めもせず一切変更しないこと
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      // C(3) は空欄のまま、D(4) に 📌、E(5) に未連携を置く（左詰めされたら D/E が動く）
+      writeDummyInputCol(inputSheet, 4, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー全変D' });
+      writeDummyInputCol(inputSheet, 5, { status: S.PENDING, patientName: 'ダミー未移動E' });
+
+      state.uiAlertResponse = 'YES';
+      state.onUiAlert = () => {
+        inputSheet.getRange(4, 4).setValue(S.PENDING);
+      };
+      try {
+        const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(res.cleared, false, '消去可能0列なら cleared: false であること');
+        assert.strictEqual(res.clearedCount, 0);
+        assert.strictEqual(inputSheet.getRange(7, 3).getValue(), '', '左詰めが走らずC列が空のままであること');
+        assert.strictEqual(inputSheet.getRange(7, 4).getValue(), 'ダミー全変D', 'D列がその場に残ること');
+        assert.strictEqual(inputSheet.getRange(7, 5).getValue(), 'ダミー未移動E', 'E列がその場に残ること');
+      } finally {
+        state.onUiAlert = null;
+      }
+    }
+
+    // (c) YES 後の再読み取りで例外が起きた場合は何も書き込まずに中止すること
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      writeDummyInputCol(inputSheet, 3, { status: S.REPLY_NO_FORWARD, patientName: 'ダミー再読取例外C' });
+      const origGetLastCol = inputSheet.getLastColumn.bind(inputSheet);
+      let failAfterAlert = false;
+      inputSheet.getLastColumn = () => {
+        if (failAfterAlert) {
+          throw new Error('Simulated post-alert read failure');
+        }
+        return origGetLastCol();
+      };
+      state.uiAlertResponse = 'YES';
+      state.onUiAlert = () => {
+        failAfterAlert = true;
+      };
+      try {
+        const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+        assert.strictEqual(res.cleared, false);
+        assert.strictEqual(res.clearedCount, 0);
+        failAfterAlert = false;
+        assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー再読取例外C', '再読取失敗時は何も書き込まないこと');
+      } finally {
+        state.onUiAlert = null;
+        failAfterAlert = false;
+        inputSheet.getLastColumn = origGetLastCol;
+      }
+    }
+
+    recordPass(
+      '誤クリア防止④ 確認中の変更検知（ステータス変更・同ステータス別データ・Date時刻比較・メモ変更・新規列追加・全列変更中止・再読取失敗中止）',
+      '確認中にステータス・内容・Date時刻・メモが変わった列や新規追加列（📌含む）は消去せず残し、Date同時刻インスタンスは正常照合し、全対象列変更時および再読取失敗時は左詰め含め無変更中止すること'
+    );
+  }
+
+  // ⑤ 他ステータス全種＆「📌」のみ別値の非消去・C2:C3/台帳/通信不変・一括実行後📌残存＆逆紹介自動消込維持
+  {
+    // (a) 📌 消込先なし 以外の全18ステータス＋「📌 別ステータス」がどの選択方法でも消去されないこと
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      inputSheet.insertColumnsAfter(inputSheet.getMaxColumns(), 15);
+      const otherStatuses = [
+        ...Object.values(S).filter((v) => v !== S.REPLY_NO_FORWARD),
+        '📌 テスト別表示',
+      ];
+      otherStatuses.forEach((st, idx) => {
+        writeDummyInputCol(inputSheet, 3 + idx, {
+          status: st,
+          patientName: `ダミー非対象_${idx}`,
+        });
+      });
+      const pinCol = 3 + otherStatuses.length;
+      writeDummyInputCol(inputSheet, pinCol, {
+        status: S.REPLY_NO_FORWARD,
+        patientName: 'ダミー唯一消去ピン',
+      });
+      // C2:C3 と台帳に保護データを置く
+      inputSheet.getRange('C2').setValue('{"dummy":"keep-c2"}');
+      const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName());
+      ledgerSheet.getRange(2, 1, 1, 5).setValues([['7001', '2026-10-01 09:00:00', '2026-10-01', '0088001', 'ダミー台帳不変']]);
+      const ledgerBefore = JSON.stringify(ledgerSheet.getRange(2, 1, 1, 5).getValues());
+
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const res = sandbox.clearUnmatchedNoForwardReplyColumns(ss);
+      assert.strictEqual(res.cleared, true);
+      assert.strictEqual(res.clearedCount, 1, '📌 消込先なし 1列だけが消去されること');
+      assert.strictEqual(res.remainingCount, otherStatuses.length, '他18ステータス＋「📌 テスト別表示」すべてが残ること');
+      assert.strictEqual(inputSheet.getRange('C2').getValue(), '{"dummy":"keep-c2"}', 'C2が変更されないこと');
+      assert.strictEqual(JSON.stringify(ledgerSheet.getRange(2, 1, 1, 5).getValues()), ledgerBefore, '台帳が変更されないこと');
+      assert.strictEqual(state.httpRequests.length, 0, '外部HTTP通信が0件であること');
+      // 残存列のステータス一致確認
+      otherStatuses.forEach((st, idx) => {
+        assert.strictEqual(inputSheet.getRange(4, 3 + idx).getValue(), st, `非対象ステータス「${st}」が保持されること`);
+      });
+    }
+
+    // (b) 一括実行終了後に 📌 消込先なし 列が残り、逆紹介による前方紹介の自動消込が従来どおり機能すること
+    {
+      const { ss, inputSheet } = buildStandardInputSheet();
+      const masterSheet = ss.getSheetByName(santeConfig.SHEETS.FACILITY_MASTER);
+      masterSheet.getRange(2, 1, 1, 7).setValues([
+        ['FAC-PIN-01', '○○中央病院', 'ダミー住所', '0952-00-0001', '', '', ''],
+      ]);
+      const ledgerSheet = ss.getSheetByName(sandbox.getLedgerSheetName());
+      ledgerSheet.getRange(2, 1, 1, 19).setValues([[
+        '8801', '2026-10-01 09:00:00', '2026-10-01', '0088100', 'ダミー逆紹介消込患者',
+        santeConfig.PHASES.FORWARD, '外来', 'FAC-PIN-01', '○○中央病院', '内科', 'ダミー紹介医',
+        '内科', '大江健介', santeConfig.REPLY_STATUS.UNCREATED, '', '', '不要', '', '内科',
+      ]]);
+      sandbox.expandJsonAndMatchLedger(
+        JSON.stringify([
+          {
+            受診日: '2026-10-15',
+            患者ID: '0088100',
+            患者氏名: 'ダミー逆紹介消込患者',
+            連携フェーズ: santeConfig.PHASES.BACKWARD,
+            受入形態: '外来',
+            連携先施設名: '○○中央病院',
+            連携先診療科: '内科',
+            連携先医師名: 'ダミー紹介医',
+            当院担当診療科: '内科',
+            担当医師: '大江健介',
+          },
+          {
+            受診日: '2026-10-15',
+            患者ID: '0088200',
+            患者氏名: 'ダミー単独返書患者',
+            連携フェーズ: santeConfig.PHASES.REPLY,
+            受入形態: '外来',
+            連携先施設名: '○○中央病院',
+            連携先診療科: '内科',
+            連携先医師名: 'ダミー別医師',
+          },
+        ]),
+        ss
+      );
+      assert.strictEqual(inputSheet.getRange(18, 3).getValue(), 'kintone#8801 (2026-10-01受診分)', '逆紹介列に前方消込先が入ること');
+      assert.strictEqual(inputSheet.getRange(4, 4).getValue(), S.REPLY_NO_FORWARD, '単独返書列が📌消込先なしになること');
+
+      state.httpRequests.length = 0;
+      const batchRes = sandbox.executeBatchProcess({ ss });
+      assert.strictEqual(batchRes.kintonePosted, 1, '逆紹介が新規POSTされること');
+      assert.strictEqual(batchRes.kintonePutUpdated, 1, '逆紹介により前方紹介が自動消込PUTされること');
+      // 台帳の元前方行（2行目）が作成・送付完了＆返書日2026-10-15へ更新されていること
+      const fwdRow = ledgerSheet.getRange(2, 1, 1, 15).getValues()[0];
+      assert.strictEqual(fwdRow[13], santeConfig.REPLY_STATUS.COMPLETED, '逆紹介で前方記録が作成・送付完了になること');
+      assert.strictEqual(fwdRow[14], '2026-10-15', '逆紹介で前方記録の返書日が更新されること');
+      // 単独返書（📌 消込先なし）列は一括実行後も消されずシートに残ること
+      assert.strictEqual(inputSheet.getRange(4, 3).getValue(), S.REPLY_NO_FORWARD, '一括実行後も📌消込先なし列がシートに残ること');
+      assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー単独返書患者');
+    }
+
+    recordPass(
+      '誤クリア防止⑤ 他ステータス全種＆「📌」のみ別値の非消去・C2:C3/台帳/通信不変・一括実行後📌残存＆逆紹介自動消込維持',
+      '📌消込先なし以外の全18ステータスと「📌 テスト別表示」は消去されず、C2:C3/台帳/外部通信が不変であり、一括実行後の📌残存と逆紹介による前方自動消込も維持されていること'
+    );
+  }
+
+  // ⑥ 控えコピー後始末①: setName失敗・copyTo失敗・保存確認失敗・setName欠如・同一シート返却保護・既存コピー/控え温存
+  {
+    const setupManualScenario = () => {
+      const ss = new MockSpreadsheet();
+      const inputSh = ss.insertSheet(santeConfig.SHEETS.INPUT);
+      const userCopy = ss.insertSheet(`${manualSheetName} のコピー`);
+      userCopy.getRange(1, 1).setValue('利用者自身のコピー控え');
+      const existingBackup = ss.insertSheet(`${manualBackupPrefix}20261030-0900`);
+      existingBackup.getRange(1, 1).setValue('既存の日付付き控え');
+      const manual = ss.insertSheet(manualSheetName);
+      manual.getRange(1, 1).setValue('元のマニュアル本文').setNote('元メモ').setBackground('#D9EAD3');
+      state.activeSpreadsheet = ss;
+      return { ss, inputSh, userCopy, existingBackup, manual };
+    };
+
+    const assertProtectedSheetsIntact = (ss, manual, userCopy, existingBackup, label) => {
+      assert.strictEqual(manual.getRange(1, 1).getValue(), '元のマニュアル本文', `${label}: 元マニュアル値保持`);
+      assert.strictEqual(manual.getRange(1, 1).getNote(), '元メモ', `${label}: 元マニュアルメモ保持`);
+      assert.strictEqual(manual.getRange(1, 1).getBackground(), '#D9EAD3', `${label}: 元マニュアル書式保持`);
+      assert(ss.getSheetByName(manualSheetName), `${label}: 元マニュアルタブ残存`);
+      assert(ss.getSheetByName(`${manualSheetName} のコピー`), `${label}: 利用者自身のコピーが残存`);
+      assert.strictEqual(userCopy.getRange(1, 1).getValue(), '利用者自身のコピー控え');
+      assert(ss.getSheetByName(`${manualBackupPrefix}20261030-0900`), `${label}: 既存日付付き控えが残存`);
+      assert.strictEqual(existingBackup.getRange(1, 1).getValue(), '既存の日付付き控え');
+      assert(ss.getSheetByName(santeConfig.SHEETS.INPUT), `${label}: 他シート残存`);
+    };
+
+    // (a) setName 失敗時: 今回作ったコピーだけ削除され、利用者コピー・既存控え・元マニュアル・他シートは残ること
+    {
+      const { ss, userCopy, existingBackup, manual } = setupManualScenario();
+      const beforeNames = ss.getSheets().map((s) => s.getName());
+      state.uiAlertResponse = 'YES';
+      state.failSetName = true;
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.deepStrictEqual(
+          ss.getSheets().map((s) => s.getName()),
+          beforeNames,
+          'setName失敗時に今回作ったコピーだけが削除されシート一覧が元どおりであること'
+        );
+        assert.strictEqual(ss._deletedSheetNames.length, 1, '削除されたのは今回作ったコピー1枚のみであること');
+        assertProtectedSheetsIntact(ss, manual, userCopy, existingBackup, 'setName失敗');
+      } finally {
+        state.failSetName = false;
+      }
+    }
+
+    // (b) copyTo 失敗時: 何も削除せず元マニュアルも書き換えないこと
+    {
+      const { ss, userCopy, existingBackup, manual } = setupManualScenario();
+      const beforeNames = ss.getSheets().map((s) => s.getName());
+      state.uiAlertResponse = 'YES';
+      state.failCopyTo = true;
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.strictEqual(ss._deletedSheetNames.length, 0, 'copyTo失敗時は1枚も削除しないこと');
+        assert.deepStrictEqual(ss.getSheets().map((s) => s.getName()), beforeNames);
+        assertProtectedSheetsIntact(ss, manual, userCopy, existingBackup, 'copyTo失敗');
+      } finally {
+        state.failCopyTo = false;
+      }
+    }
+
+    // (c) 保存確認失敗（getSheetByName が控え名を返さない）時: 今回作ったコピーだけ削除されること
+    {
+      const { ss, userCopy, existingBackup, manual } = setupManualScenario();
+      const beforeNames = ss.getSheets().map((s) => s.getName());
+      const origGetByName = ss.getSheetByName.bind(ss);
+      ss.getSheetByName = (name) => {
+        if (name === `${manualBackupPrefix}20261031-1000`) return null;
+        return origGetByName(name);
+      };
+      state.uiAlertResponse = 'YES';
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.strictEqual(ss._deletedSheetNames.length, 1, '保存確認失敗時は今回作ったコピー1枚のみ削除されること');
+        assert.deepStrictEqual(ss.getSheets().map((s) => s.getName()), beforeNames);
+        assertProtectedSheetsIntact(ss, manual, userCopy, existingBackup, '保存確認失敗');
+      } finally {
+        ss.getSheetByName = origGetByName;
+      }
+    }
+
+    // (d) 作成結果に setName がない場合: 今回作ったコピーだけ削除されること
+    {
+      const { ss, userCopy, existingBackup, manual } = setupManualScenario();
+      const beforeNames = ss.getSheets().map((s) => s.getName());
+      const origCopyTo = manual.copyTo.bind(manual);
+      manual.copyTo = (dest) => {
+        const clone = origCopyTo(dest);
+        clone.setName = undefined;
+        return clone;
+      };
+      state.uiAlertResponse = 'YES';
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.strictEqual(ss._deletedSheetNames.length, 1, 'setName欠如時も今回作ったコピー1枚のみ削除されること');
+        assert.deepStrictEqual(ss.getSheets().map((s) => s.getName()), beforeNames);
+        assertProtectedSheetsIntact(ss, manual, userCopy, existingBackup, 'setName欠如');
+      } finally {
+        manual.copyTo = origCopyTo;
+      }
+    }
+
+    // (e) 防御検証: copyTo が元シートと同一 sheetId のラッパーを返した場合は絶対に deleteSheet しないこと
+    {
+      const { ss, userCopy, existingBackup, manual } = setupManualScenario();
+      const origCopyTo = manual.copyTo.bind(manual);
+      manual.copyTo = () => ({
+        getSheetId: () => manual.getSheetId(),
+        setName: () => {
+          throw new Error('Simulated rename error on same-id wrapper');
+        },
+      });
+      state.uiAlertResponse = 'YES';
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.strictEqual(ss._deletedSheetNames.length, 0, '元シートと同一sheetIdの場合は絶対に削除しないこと');
+        assertProtectedSheetsIntact(ss, manual, userCopy, existingBackup, '同一sheetId保護');
+      } finally {
+        manual.copyTo = origCopyTo;
+      }
+    }
+
+    recordPass(
+      '控えコピー後始末① setName失敗・copyTo失敗・保存確認失敗・setName欠如・同一シート返却保護・既存コピー/控え温存',
+      'setName失敗・保存確認失敗・setName欠如時は今回作ったコピーだけを削除して利用者自身のコピー/既存控え/元マニュアル/他シートを保護し、copyTo失敗や同一sheetId返却時は何も削除しないこと'
+    );
+  }
+
+  // ⑦ 控えコピー後始末②: deleteSheet失敗時の警告通知＆PHI/スタック非出力・正常再作成/NO/新規作成維持
+  {
+    // (a) deleteSheet も失敗した場合
+    {
+      const ss = new MockSpreadsheet();
+      ss.insertSheet(santeConfig.SHEETS.INPUT);
+      const manual = ss.insertSheet(manualSheetName);
+      manual.getRange(1, 1).setValue('削除失敗保護マニュアル').setNote('保護メモ');
+      state.activeSpreadsheet = ss;
+      state.uiAlertResponse = 'YES';
+      state.logs.length = 0;
+      ss.toasts.length = 0;
+      state.failSetName = true;
+      state.failDeleteSheet = true;
+      try {
+        const res = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T01:00:00Z'));
+        assert.strictEqual(res.recreated, false);
+        assert.strictEqual(res.reason, 'BACKUP_FAILED');
+        assert.strictEqual(manual.getRange(1, 1).getValue(), '削除失敗保護マニュアル', '元マニュアルを書き換えないこと');
+        assert.strictEqual(manual.getRange(1, 1).getNote(), '保護メモ');
+        const toastMsg = ss.toasts[ss.toasts.length - 1].msg;
+        assert(
+          toastMsg.includes('作成途中のコピーのタブが残っている可能性があります。内容を確認してください'),
+          '削除失敗時の警告メッセージが通知に含まれること'
+        );
+        const logText = state.logs.join('\n');
+        assert(!logText.includes('    at '), 'ログにスタックトレースを出さないこと');
+      } finally {
+        state.failSetName = false;
+        state.failDeleteSheet = false;
+      }
+    }
+
+    // (b) 正常な再作成では控えが削除されず残り、NOでは作成も削除もせず、新規作成は最終名で作成されること
+    {
+      const ss = new MockSpreadsheet();
+      ss.insertSheet(santeConfig.SHEETS.INPUT);
+      const freshRes = sandbox.setupManualSheet(ss);
+      assert.strictEqual(freshRes.created, true);
+      assert.strictEqual(freshRes.sheet.getName(), manualSheetName, '新規作成は最終名で作成されること');
+      assert.strictEqual(ss._deletedSheetNames.length, 0);
+
+      // NO 選択
+      state.uiAlertResponse = 'NO';
+      const noRes = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T02:00:00Z'));
+      assert.strictEqual(noRes.recreated, false);
+      assert.strictEqual(ss.getSheets().length, 2, 'NOではタブが増減しないこと');
+      assert.strictEqual(ss._deletedSheetNames.length, 0);
+
+      // YES 正常再作成
+      freshRes.sheet.getRange(1, 1).setValue('正常再作成前の旧見出し');
+      state.uiAlertResponse = 'YES';
+      const yesRes = sandbox.recreateManualSheetWithBackup(ss, new Date('2026-10-31T02:00:00Z'));
+      assert.strictEqual(yesRes.recreated, true);
+      assert.strictEqual(yesRes.backupSheetName, `${manualBackupPrefix}20261031-1100`);
+      assert(ss.getSheetByName(yesRes.backupSheetName), '正常再作成の控えタブが自動削除されず残ること');
+      assert.strictEqual(ss._deletedSheetNames.length, 0, '正常再作成時は1枚も削除しないこと');
+      assert(String(freshRes.sheet.getRange(1, 1).getValue()).includes(manualSheetName), '元タブが最新版になること');
+    }
+
+    recordPass(
+      '控えコピー後始末② deleteSheet失敗時の警告通知＆PHI/スタック非出力・正常再作成/NO/新規作成維持',
+      'deleteSheet失敗時にBACKUP_FAILEDと所定警告通知を返しつつ元マニュアルを保護し、正常再作成では控えが残存、NOでは作成・削除せず、新規作成は最終名のまま維持されること'
+    );
+  }
+
+  // ⑧ マニュアル改訂①: 同一消込先ID重複の曖昧表現除去・3メニュー非消去明記・新誤クリア防止3箇所・控え後始末・onOpen不変・A1:D5来院日不在
+  {
+    const ss = new MockSpreadsheet();
+    ss.insertSheet(santeConfig.SHEETS.INPUT);
+    state.activeSpreadsheet = ss;
+    const manualSheet = sandbox.setupManualSheet(ss).sheet;
+    const rows2D = manualSheet.getRange(1, 1, manualSheet.getLastRow(), 2).getValues();
+    const fullText = rows2D.map((r) => `${r[0]}\t${r[1]}`).join('\n');
+
+    // (1) 「不要な列を整理したあと」が残っていないこと
+    assert(!fullText.includes('不要な列を整理したあと'), '曖昧な表現「不要な列を整理したあと」が残っていないこと');
+
+    // (2) ⚠ 同一消込先ID重複 の説明が要件どおりであること
+    const conflictRow = rows2D.find((r) => String(r[0]).trim() === S.TARGET_ID_CONFLICT_PREFIX);
+    assert(conflictRow, '⚠ 同一消込先ID重複 の説明行が存在すること');
+    const conflictText = String(conflictRow[1]);
+    [
+      '年度別連携台帳を確認します',
+      '正しい消込先ID（kintone#<ID>）へ修正します',
+      '列を削除せず、管理者（祐介さん）に相談してください',
+      '「🧹 送信完了・処理済列のクリア整理」',
+      '「🧹 重複・既消込済・対象外を一括除外（漏れ分のみ残す）」',
+      '「📌 消込先なしの返書列を処理済クリア」',
+      '消去されません',
+      '「🔍 全列の5重ロック再照合」',
+      '18行目が自動照合の結果で書き換わる',
+    ].forEach((kw) => {
+      assert(conflictText.includes(kw), `⚠ 同一消込先ID重複 の説明に「${kw}」が含まれること`);
+    });
+
+    // (3) 新しい誤クリア防止の説明が3箇所（ステータス一覧・第11章・第13章）に反映されていること
+    const pinStatusRow = rows2D.find((r) => String(r[0]).trim() === S.REPLY_NO_FORWARD);
+    assert(pinStatusRow, '📌 消込先なし（単独報告／過去分）のステータス説明行が存在すること');
+    const pinStatusText = String(pinStatusRow[1]);
+    ['C列以降', '選んだ範囲内', 'A1', '確認画面', '列記号', '患者情報は出ません', 'YES', '再確認', '残します', '自動消去されず'].forEach(
+      (kw) => assert(pinStatusText.includes(kw), `第5章 📌 消込先なし 説明に「${kw}」が含まれること`)
+    );
+
+    const ch11DangerRow = rows2D.find((r) => String(r[0]).trim() === '途中で絶対に押してはいけないクリア系メニュー');
+    assert(ch11DangerRow, '第11章の途中クリア禁止行が存在すること');
+    const ch11Text = String(ch11DangerRow[1]);
+    ['絶対に押さないでください', 'C列以降', '選択範囲内', 'A列・B列', '別シート', '確認画面', '列記号', 'YES', '再確認', '自動でも消去されません'].forEach(
+      (kw) => assert(ch11Text.includes(kw), `第11章の注意書きに「${kw}」が含まれること`)
+    );
+
+    const ch13PinRow = rows2D.find((r) => String(r[0]).trim() === '📌 消込先なしの返書列を処理済クリア');
+    assert(ch13PinRow, '第13章の 📌 消込先なしの返書列を処理済クリア 行が存在すること');
+    const ch13PinText = String(ch13PinRow[1]);
+    [
+      'C列以降',
+      '選んだ範囲内',
+      'A列・B列',
+      '別のシート',
+      '全体消去に切り替えず',
+      '確認画面（YES/NO）',
+      '列記号',
+      '患者情報は出ません',
+      'YES を押したときだけ',
+      '再確認',
+      '変わった列は消去せず残します',
+      '絶対に押さないでください',
+    ].forEach((kw) => assert(ch13PinText.includes(kw), `第13章 📌 クリア説明に「${kw}」が含まれること`));
+
+    // (4) 控え作成失敗時のコピー削除補足とバージョン更新（a65a73f）
+    const ch13RecreateRow = rows2D.find((r) => String(r[0]).trim() === '📖 使い方マニュアルを最新版で再作成');
+    assert(ch13RecreateRow, '第13章のマニュアル再作成行が存在すること');
+    assert(
+      String(ch13RecreateRow[1]).includes('作りかけたコピーのタブだけを削除') &&
+        String(ch13RecreateRow[1]).includes('管理者に相談'),
+      '第13章のマニュアル再作成にコピー削除補足と削除失敗時の相談案内があること'
+    );
+    assert(
+      String(rows2D[0][1]).includes('a65a73f') && String(rows2D[0][1]).includes('誤クリア防止'),
+      '1行目ヘッダーに a65a73f 基準と今回の変更内容が表示されること'
+    );
+
+    // (5) A1:D5 に「来院日」がなく、onOpen 全メニュー一致・不変であること
+    const topA1D5 = manualSheet.getRange(1, 1, 5, 4).getValues();
+    topA1D5.forEach((row) => {
+      row.forEach((val) => {
+        assert(!String(val || '').includes('来院日'), '改訂後マニュアルの A1:D5 に「来院日」がないこと');
+      });
+    });
+
+    recordPass(
+      'マニュアル改訂① 同一消込先ID重複の曖昧表現除去・3メニュー非消去明記・新誤クリア防止3箇所・控え後始末・onOpen不変・A1:D5来院日不在',
+      '実シートのマニュアル本文から「不要な列を整理したあと」が消え、同一消込先ID重複の正確な対処・新誤クリア防止3箇所・控えコピー削除補足・a65a73f基準表記・A1:D5来院日不在がすべて確認できること'
     );
   }
 }

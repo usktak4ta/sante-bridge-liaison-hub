@@ -10184,81 +10184,467 @@ function clearCompletedColumns() {
   };
 }
 
+const UNMATCHED_NO_FORWARD_STATUS_PREFIX = '📌 消込先なし';
+const UNMATCHED_NO_FORWARD_NON_STANDARD_DISPLAY = '📌 消込先なし（標準以外の表示）';
+
+/**
+ * 2つのセル値が同一かを比較する（Date は時刻ミリ秒で比較し、null/undefined は空文字とみなす）
+ * @param {*} valA
+ * @param {*} valB
+ * @return {boolean}
+ */
+function arePinClearCellValuesEqual(valA, valB) {
+  const isDateA = valA instanceof Date || Object.prototype.toString.call(valA) === '[object Date]';
+  const isDateB = valB instanceof Date || Object.prototype.toString.call(valB) === '[object Date]';
+  if (isDateA || isDateB) {
+    if (!isDateA || !isDateB) return false;
+    const tA = valA.getTime();
+    const tB = valB.getTime();
+    if (isNaN(tA) && isNaN(tB)) return true;
+    return tA === tB;
+  }
+  const normA = valA === undefined || valA === null ? '' : valA;
+  const normB = valB === undefined || valB === null ? '' : valB;
+  return normA === normB;
+}
+
+/**
+ * 「📌 消込先なしの返書列を処理済クリア」の対象スコープ（選択範囲限定 or 入力シート全体）を一度だけ読み取る。
+ * - 開いているシートが「紹介・逆紹介入力」で C列以降を含む選択範囲がある場合のみ選択範囲内に対象を限定する（A・B列は無視）。
+ * - 離れた複数範囲は getActiveRangeList() が使えれば全範囲を使い、使えなければ getActiveRange() を使う。
+ * - 選択なし・A/B列のみの選択・別シート表示時は入力シート全体を対象とする。
+ * - 選択状態の読み取りで例外が起きた場合は全体消去に切り替えず ok: false を返す。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet
+ * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
+ * @param {number} startCol
+ * @return {{ok: boolean, isSelectionScoped: boolean, selectedCols: Set<number>|null}}
+ */
+function resolvePinClearSelectionScope(spreadsheet, inputSheet, startCol) {
+  try {
+    if (typeof spreadsheet.getActiveSheet !== 'function') {
+      return { ok: true, isSelectionScoped: false, selectedCols: null };
+    }
+    const activeSheet = spreadsheet.getActiveSheet();
+    if (!activeSheet || typeof activeSheet.getName !== 'function') {
+      return { ok: true, isSelectionScoped: false, selectedCols: null };
+    }
+    if (activeSheet.getName() !== SANTE_CONFIG.SHEETS.INPUT) {
+      return { ok: true, isSelectionScoped: false, selectedCols: null };
+    }
+
+    let ranges = [];
+    let rangeList = null;
+    if (typeof activeSheet.getActiveRangeList === 'function') {
+      rangeList = activeSheet.getActiveRangeList();
+    } else if (typeof spreadsheet.getActiveRangeList === 'function') {
+      rangeList = spreadsheet.getActiveRangeList();
+    }
+    if (rangeList && typeof rangeList.getRanges === 'function') {
+      const listRanges = rangeList.getRanges();
+      if (Array.isArray(listRanges)) {
+        ranges = listRanges.filter(Boolean);
+      }
+    }
+
+    if (ranges.length === 0) {
+      let singleRange = null;
+      if (typeof activeSheet.getActiveRange === 'function') {
+        singleRange = activeSheet.getActiveRange();
+      }
+      if (!singleRange && typeof spreadsheet.getActiveRange === 'function') {
+        singleRange = spreadsheet.getActiveRange();
+      }
+      if (singleRange) {
+        ranges = [singleRange];
+      }
+    }
+
+    if (ranges.length === 0) {
+      return { ok: true, isSelectionScoped: false, selectedCols: null };
+    }
+
+    const selectedCols = new Set();
+    ranges.forEach((r) => {
+      if (!r || typeof r.getColumn !== 'function' || typeof r.getNumColumns !== 'function') {
+        return;
+      }
+      if (typeof r.getSheet === 'function') {
+        const rangeSheet = r.getSheet();
+        if (
+          rangeSheet &&
+          typeof rangeSheet.getName === 'function' &&
+          rangeSheet.getName() !== SANTE_CONFIG.SHEETS.INPUT
+        ) {
+          return;
+        }
+      }
+      const colStart = Number(r.getColumn()) || 0;
+      const colCount = Number(r.getNumColumns()) || 0;
+      for (let c = colStart; c < colStart + colCount; c++) {
+        if (c >= startCol) {
+          selectedCols.add(c);
+        }
+      }
+    });
+
+    if (selectedCols.size > 0) {
+      return { ok: true, isSelectionScoped: true, selectedCols: selectedCols };
+    }
+    return { ok: true, isSelectionScoped: false, selectedCols: null };
+  } catch (_) {
+    return { ok: false, isSelectionScoped: false, selectedCols: null };
+  }
+}
+
+/**
+ * 確認ダイアログに表示する対象列一覧行（列記号と安全な4行目ステータスのみ、PHI非出力・省略なし）を作成する
+ * @param {Array<{colNumber: number, trimmedStatus: string}>} preSnapshots
+ * @return {Array<string>}
+ */
+function buildPinClearConfirmationTargetLines(preSnapshots) {
+  const standardStatus = SANTE_CONFIG.COLUMN_SYNC_STATUS.REPLY_NO_FORWARD;
+  const items = preSnapshots.map((snap) => ({
+    letter: `${columnNumberToLetter(snap.colNumber)}列`,
+    displayStatus:
+      snap.trimmedStatus === standardStatus
+        ? standardStatus
+        : UNMATCHED_NO_FORWARD_NON_STANDARD_DISPLAY,
+  }));
+
+  if (items.length <= 20) {
+    return items.map((it) => `${it.letter}: ${it.displayStatus}`);
+  }
+
+  const grouped = new Map();
+  items.forEach((it) => {
+    if (!grouped.has(it.displayStatus)) {
+      grouped.set(it.displayStatus, []);
+    }
+    grouped.get(it.displayStatus).push(it.letter);
+  });
+  const lines = [];
+  grouped.forEach((letters, statusLabel) => {
+    lines.push(`${statusLabel}（${letters.length}列）: ${letters.join(', ')}`);
+  });
+  return lines;
+}
+
 /**
  * メニュー『📌 消込先なしの返書列を処理済クリア』:
- * 4行目が「📌 消込先なし」で始まる列のみを対象に確認ダイアログを表示し、
- * YES の場合のみ2D配列バッチ処理で残りの未処理列（一部行のみ入力・メモあり列を含む）を左詰め整理する
- * （kintone への POST/PUT・台帳追記は一切行わない）。
+ * 4行目が「📌 消込先なし」で始まる列のみを対象に、選択範囲（入力シートのC列以降選択時は選択範囲内、
+ * それ以外は入力シート全体）を判定し、対象列の列記号・ステータス一覧を確認ダイアログ（YES_NO、PHI非出力）で提示する。
+ * YES の場合のみ消去直前に4〜20行目の値・メモを再確認し、変更されていない列だけを消去して
+ * 残りの列（一部行のみ入力・メモあり列・確認中に変更/追加された列を含む）を2D配列バッチ処理で左詰め整理する
+ * （kintone への POST/PUT・台帳追記・C2:C3 の変更は一切行わない）。
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} ss
- * @return {{cleared: boolean, clearedCount: number, remainingCount: number}}
+ * @return {{
+ *   cleared: boolean,
+ *   clearedCount: number,
+ *   remainingCount: number,
+ *   skippedCount?: number,
+ *   skippedColumns?: Array<number>
+ * }}
  */
 function clearUnmatchedNoForwardReplyColumns(ss) {
-  const spreadsheet = ss || SpreadsheetApp.getActiveSpreadsheet();
+  const spreadsheet =
+    ss && typeof ss === 'object' && typeof ss.getSheetByName === 'function'
+      ? ss
+      : typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getActiveSpreadsheet === 'function'
+        ? SpreadsheetApp.getActiveSpreadsheet()
+        : null;
+  if (!spreadsheet) {
+    return { cleared: false, clearedCount: 0, remainingCount: 0, skippedCount: 0, skippedColumns: [] };
+  }
+
   const inputSheet = spreadsheet.getSheetByName(SANTE_CONFIG.SHEETS.INPUT);
   if (!inputSheet) {
-    return { cleared: false, clearedCount: 0, remainingCount: 0 };
+    return { cleared: false, clearedCount: 0, remainingCount: 0, skippedCount: 0, skippedColumns: [] };
   }
 
   const startCol = SANTE_CONFIG.INPUT_LAYOUT.DATA_START_COL;
-  const lastCol = inputSheet.getLastColumn();
-  if (lastCol < startCol) {
-    spreadsheet.toast('消込先なしの返書列（📌 消込先なし）はありません。', '📌 返書列クリア', 5);
-    return { cleared: false, clearedCount: 0, remainingCount: 0 };
+  const statusRow = SANTE_CONFIG.INPUT_LAYOUT.STATUS_ROW;
+  const totalRows = SANTE_CONFIG.INPUT_LAYOUT.ROW_END - statusRow + 1; // 4〜20行目 (17行)
+
+  const preLastCol = inputSheet.getLastColumn();
+  const columns = preLastCol >= startCol ? readAllInputColumns(inputSheet) : [];
+
+  const selectionScope = resolvePinClearSelectionScope(spreadsheet, inputSheet, startCol);
+  if (!selectionScope.ok) {
+    Logger.log('[消込先なし返書列クリア中止] 選択状態の読み取りに失敗したため中止しました。');
+    spreadsheet.toast(
+      '選択範囲の読み取りに失敗したため、消込先なし返書列のクリアを中止しました（シートは変更していません）。',
+      '⚠️ クリア中止',
+      6
+    );
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: 0,
+      skippedColumns: [],
+    };
   }
 
-  const columns = readAllInputColumns(inputSheet);
-  const targetColNumbers = [];
+  const allPinCols = columns.filter((colData) =>
+    String(colData.syncStatus || '').trim().startsWith(UNMATCHED_NO_FORWARD_STATUS_PREFIX)
+  );
+  const targetCols = selectionScope.isSelectionScoped
+    ? allPinCols.filter((colData) => selectionScope.selectedCols.has(colData.colNumber))
+    : allPinCols;
 
-  columns.forEach((colData) => {
-    if (String(colData.syncStatus || '').trim().startsWith('📌 消込先なし')) {
-      targetColNumbers.push(colData.colNumber);
+  if (targetCols.length === 0) {
+    const emptyMsg = selectionScope.isSelectionScoped
+      ? '選択した範囲に、消込先なしの返書列はありません。'
+      : '消込先なしの返書列（📌 消込先なし）はありません。';
+    spreadsheet.toast(emptyMsg, '📌 返書列クリア', 5);
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: 0,
+      skippedColumns: [],
+    };
+  }
+
+  // 確認画面を出す前に、対象列ごとの4〜20行目の値とメモをメモリ内へ控える（ログ出力しない）
+  const preNumExistingCols = preLastCol - startCol + 1;
+  const preFullRange = inputSheet.getRange(statusRow, startCol, totalRows, preNumExistingCols);
+  const preValues = preFullRange.getValues();
+  const preNotes =
+    typeof preFullRange.getNotes === 'function'
+      ? preFullRange.getNotes()
+      : Array.from({ length: totalRows }, () => new Array(preNumExistingCols).fill(''));
+
+  const preSnapshots = targetCols.map((colData) => {
+    const idx = colData.colNumber - startCol;
+    const colValues = [];
+    const colNotes = [];
+    for (let r = 0; r < totalRows; r++) {
+      colValues.push(preValues[r][idx]);
+      colNotes.push(String(preNotes[r][idx] || ''));
     }
+    const trimmedStatus = String(
+      colValues[0] !== undefined && colValues[0] !== null ? colValues[0] : ''
+    ).trim();
+    return {
+      colNumber: colData.colNumber,
+      trimmedStatus: trimmedStatus,
+      values: colValues,
+      notes: colNotes,
+    };
   });
 
-  if (targetColNumbers.length === 0) {
-    spreadsheet.toast('消込先なしの返書列（📌 消込先なし）はありません。', '📌 返書列クリア', 5);
-    return { cleared: false, clearedCount: 0, remainingCount: columns.length };
-  }
-
-  const numExistingCols = lastCol - startCol + 1;
-  const keepColNumbers = collectNonEmptyRemainingColumnIndices(
+  const previewKeepColNumbers = collectNonEmptyRemainingColumnIndices(
     inputSheet,
-    targetColNumbers,
-    numExistingCols
+    preSnapshots.map((s) => s.colNumber),
+    preNumExistingCols
   );
 
-  if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
-    const ui = SpreadsheetApp.getUi();
-    const promptText = [
-      `4行目が「📌 消込先なし」となっている返書列 ${targetColNumbers.length}列 をシートからクリアしますか？`,
-      `（残りの未処理列 ${keepColNumbers.length}列 はそのまま左詰め整理されます）`,
-      '（※kintone への登録・更新および年度別連携台帳への追記は一切行いません）',
-    ].join('\n');
-    const response = ui.alert(
+  // 確認画面を表示できない場合は消去せずに中止して通知する
+  let ui = null;
+  try {
+    if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getUi === 'function') {
+      ui = SpreadsheetApp.getUi();
+    }
+  } catch (_) {
+    ui = null;
+  }
+  if (!ui || typeof ui.alert !== 'function' || !ui.ButtonSet || !ui.Button) {
+    spreadsheet.toast(
+      '確認画面を表示できないため、消込先なし返書列のクリアを中止しました（シートは変更していません）。',
+      '⚠️ クリア中止',
+      6
+    );
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: 0,
+      skippedColumns: [],
+    };
+  }
+
+  const scopeLabel = selectionScope.isSelectionScoped
+    ? '選択した範囲内の列'
+    : '入力シート全体の列';
+  const targetListLines = buildPinClearConfirmationTargetLines(preSnapshots);
+  const promptText = [
+    `【対象範囲】${scopeLabel}`,
+    `4行目が「${UNMATCHED_NO_FORWARD_STATUS_PREFIX}」で始まる返書列 ${preSnapshots.length}列 をシートからクリアしますか？`,
+    '',
+    '【消去対象の列一覧】',
+    ...targetListLines,
+    '',
+    `（残りの未処理列 ${previewKeepColNumbers.length}列 はそのまま左詰め整理されます）`,
+    '※18行目のメモを確認し、前方紹介と同時に読み込んだ返書を含まないことを確かめてください。',
+    '（※kintone への登録・更新および年度別連携台帳への追記は一切行いません）',
+  ].join('\n');
+
+  let response;
+  try {
+    response = ui.alert(
       '📌 消込先なし返書列のクリア確認',
       promptText,
       ui.ButtonSet.YES_NO
     );
-    if (response !== ui.Button.YES) {
-      spreadsheet.toast('消込先なし返書列のクリアをキャンセルしました。', 'ℹ️ キャンセル', 5);
-      return { cleared: false, clearedCount: 0, remainingCount: columns.length };
-    }
+  } catch (_) {
+    Logger.log('[消込先なし返書列クリア中止] 確認画面の表示中に例外が発生したため中止しました。');
+    spreadsheet.toast(
+      '確認画面の表示に失敗したため、消込先なし返書列のクリアを中止しました（シートは変更していません）。',
+      '⚠️ クリア中止',
+      6
+    );
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: 0,
+      skippedColumns: [],
+    };
   }
 
-  const snapshot = buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, numExistingCols);
-  rewriteRemainingInputColumnsLeft(inputSheet, snapshot, numExistingCols);
+  if (response !== ui.Button.YES) {
+    spreadsheet.toast('消込先なし返書列のクリアをキャンセルしました。', 'ℹ️ キャンセル', 5);
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: 0,
+      skippedColumns: [],
+    };
+  }
 
+  // YES 選択後、入力シートの最新状態を再読み取りして確認前の内容と1列ずつ照合する
+  let verifiedClearCols = [];
+  let skippedCols = [];
+  let keepColNumbers = [];
+  let postScanCols = 0;
+  let snapshot = null;
+
+  try {
+    const postLastCol = inputSheet.getLastColumn();
+    const postNumExistingCols = postLastCol >= startCol ? postLastCol - startCol + 1 : 0;
+    const maxSheetCols =
+      typeof inputSheet.getMaxColumns === 'function'
+        ? inputSheet.getMaxColumns()
+        : Math.max(postLastCol, preLastCol);
+    postScanCols = Math.min(
+      Math.max(postNumExistingCols, preNumExistingCols),
+      Math.max(0, maxSheetCols - startCol + 1)
+    );
+
+    let postValues = null;
+    let postNotes = null;
+    if (postNumExistingCols > 0) {
+      const postRange = inputSheet.getRange(statusRow, startCol, totalRows, postNumExistingCols);
+      postValues = postRange.getValues();
+      postNotes =
+        typeof postRange.getNotes === 'function'
+          ? postRange.getNotes()
+          : Array.from({ length: totalRows }, () => new Array(postNumExistingCols).fill(''));
+    }
+
+    preSnapshots.forEach((snap) => {
+      const idx = snap.colNumber - startCol;
+      if (!postValues || !postNotes || idx < 0 || idx >= postNumExistingCols) {
+        skippedCols.push(snap.colNumber);
+        return;
+      }
+      const curStatusTrimmed = String(
+        postValues[0][idx] !== undefined && postValues[0][idx] !== null ? postValues[0][idx] : ''
+      ).trim();
+      if (!curStatusTrimmed.startsWith(UNMATCHED_NO_FORWARD_STATUS_PREFIX)) {
+        skippedCols.push(snap.colNumber);
+        return;
+      }
+      if (curStatusTrimmed !== snap.trimmedStatus) {
+        skippedCols.push(snap.colNumber);
+        return;
+      }
+      let isIdentical = true;
+      for (let r = 0; r < totalRows; r++) {
+        if (!arePinClearCellValuesEqual(postValues[r][idx], snap.values[r])) {
+          isIdentical = false;
+          break;
+        }
+        if (String(postNotes[r][idx] || '') !== snap.notes[r]) {
+          isIdentical = false;
+          break;
+        }
+      }
+      if (!isIdentical) {
+        skippedCols.push(snap.colNumber);
+        return;
+      }
+      verifiedClearCols.push(snap.colNumber);
+    });
+
+    if (verifiedClearCols.length === 0) {
+      const latestRemainingCols =
+        postScanCols > 0
+          ? collectNonEmptyRemainingColumnIndices(inputSheet, [], postScanCols)
+          : [];
+      const skippedLetters = skippedCols
+        .map((c) => `${columnNumberToLetter(c)}列`)
+        .join('・');
+      spreadsheet.toast(
+        `確認中にすべての対象列の内容が変わったため、消去せず中止しました（スキップ ${skippedCols.length}列〔確認前の列記号: ${skippedLetters}〕 / シートは変更していません）。`,
+        '⚠️ クリア中止',
+        8
+      );
+      return {
+        cleared: false,
+        clearedCount: 0,
+        remainingCount: latestRemainingCols.length,
+        skippedCount: skippedCols.length,
+        skippedColumns: skippedCols,
+      };
+    }
+
+    keepColNumbers = collectNonEmptyRemainingColumnIndices(
+      inputSheet,
+      verifiedClearCols,
+      postScanCols
+    );
+    snapshot = buildRemainingColumns2DSnapshot(inputSheet, keepColNumbers, postScanCols);
+  } catch (_) {
+    Logger.log('[消込先なし返書列クリア中止] 消去直前の再読み取りに失敗したため中止しました。');
+    spreadsheet.toast(
+      '消去直前のシート再読み取りに失敗したため、消込先なし返書列のクリアを中止しました（シートは変更していません）。',
+      '⚠️ クリア中止',
+      8
+    );
+    return {
+      cleared: false,
+      clearedCount: 0,
+      remainingCount: columns.length,
+      skippedCount: preSnapshots.length,
+      skippedColumns: preSnapshots.map((s) => s.colNumber),
+    };
+  }
+
+  rewriteRemainingInputColumnsLeft(inputSheet, snapshot, postScanCols);
+
+  const skippedNotice =
+    skippedCols.length > 0
+      ? `（※確認中に変わった ${skippedCols.length}列〔確認前の列記号: ${skippedCols
+          .map((c) => `${columnNumberToLetter(c)}列`)
+          .join('・')}〕は消去せず残しました）`
+      : '';
   spreadsheet.toast(
-    `消込先なしの返書列 ${targetColNumbers.length}列 をクリアし、残り ${keepColNumbers.length}列 を左詰め整理しました。`,
+    `消込先なしの返書列 ${verifiedClearCols.length}列 をクリアし、残り ${keepColNumbers.length}列 を左詰め整理しました。${skippedNotice}`,
     '📌 クリア完了',
-    6
+    8
   );
 
   return {
     cleared: true,
-    clearedCount: targetColNumbers.length,
+    clearedCount: verifiedClearCols.length,
     remainingCount: keepColNumbers.length,
+    skippedCount: skippedCols.length,
+    skippedColumns: skippedCols,
   };
 }
 
@@ -10878,7 +11264,8 @@ function setupFacilityMasterSyncTrigger() {
 // 📖 使い方マニュアルタブ 作成・表示・最新版再作成モジュール
 // ============================================================================
 
-const SANTE_MANUAL_SPEC_COMMIT = '9de69ac';
+const SANTE_MANUAL_SPEC_COMMIT = 'a65a73f';
+const SANTE_MANUAL_SPEC_SUMMARY = `${SANTE_MANUAL_SPEC_COMMIT} 基準（📌 列の誤クリア防止・控えコピー後始末反映版）`;
 
 /**
  * マニュアル本文内で参照するメニュー表示名定数（onOpen の表示名と完全一致させる）
@@ -10985,7 +11372,7 @@ function sanitizeManualPlainText(raw) {
 }
 
 /**
- * 現在の業務仕様（9de69ac）に完全対応した「📖 使い方マニュアル」タブの行データを構築する
+ * 現在の業務仕様（a65a73f 基準＋📌 列の誤クリア防止・控えコピー後始末）に完全対応した「📖 使い方マニュアル」タブの行データを構築する
  * @return {Array<{type: 'title'|'notice'|'section'|'subhead'|'warn'|'danger'|'row', colA: string, colB: string}>}
  */
 function buildManualSheetRows() {
@@ -11019,12 +11406,12 @@ function buildManualSheetRows() {
   pushRow(
     'title',
     `${manualName}（サンテ溝上病院 地域連携室）`,
-    `対応バージョン: v${SANTE_CONFIG.VERSION}（仕様基準: ${SANTE_MANUAL_SPEC_COMMIT}） / このタブは操作説明書です`
+    `対応バージョン: v${SANTE_CONFIG.VERSION}（仕様基準: ${SANTE_MANUAL_SPEC_SUMMARY}） / このタブは操作説明書です`
   );
   pushRow(
     'notice',
     '更新と控えのルール（必読）',
-    `このマニュアルは現在の業務仕様（${SANTE_MANUAL_SPEC_COMMIT}）に対応しています。すでに「${manualName}」タブがある場合、自動では書き換わりません（メモを書き足しても残ります）。最新版に更新するときはメニュー「${M.TOP_MENU}」→「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行してください。書き換え前に日付付きの控えタブ（${backupExample}）を自動保存します。元に戻したいときは「ファイル → 変更履歴」または控えタブを確認してください。`
+    `このマニュアルは現在の業務仕様（${SANTE_MANUAL_SPEC_SUMMARY}）に対応しています。すでに「${manualName}」タブがある場合、自動では書き換わりません（メモを書き足しても残ります）。最新版に更新するときはメニュー「${M.TOP_MENU}」→「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行してください。書き換え前に日付付きの控えタブ（${backupExample}）を自動保存します。元に戻したいときは「ファイル → 変更履歴」または控えタブを確認してください。`
   );
 
   // =========================================================================
@@ -11038,7 +11425,7 @@ function buildManualSheetRows() {
   pushRow(
     'row',
     '対応バージョン・更新の仕組み',
-    `対応仕様: ${SANTE_MANUAL_SPEC_COMMIT}（SANTE-BRIDGE v${SANTE_CONFIG.VERSION}）。「${M.SETUP_ALL_SHEETS}」や「${M.OPEN_OR_CREATE_MANUAL}」は、このタブがまだないときだけ新しく作ります。すでにある場合は上書きしないため、最新版へ切り替えるときは「${M.RECREATE_MANUAL}」を使ってください。`
+    `対応仕様: ${SANTE_MANUAL_SPEC_SUMMARY}（SANTE-BRIDGE v${SANTE_CONFIG.VERSION}）。「${M.SETUP_ALL_SHEETS}」や「${M.OPEN_OR_CREATE_MANUAL}」は、このタブがまだないときだけ新しく作ります。すでにある場合は上書きしないため、最新版へ切り替えるときは「${M.RECREATE_MANUAL}」を使ってください。`
   );
   pushRow(
     'row',
@@ -11213,7 +11600,7 @@ function buildManualSheetRows() {
     PHASE_UNRESOLVED: `【意味】8行目の連携フェーズが空欄、または6分類に当てはまらないため保留になっています。\n【次にすること】8行目のプルダウンから正しい連携フェーズを選び、「${M.RERUN_FIVE_LOCK}」を実行したあとで「${M.BATCH_PROCESS}」を実行します。`,
     VISIT_DATE_UNRESOLVED: `【意味】5行目の受診日（返書時は返書日）が空欄、または日付として読み取れないため保留になっています（今日の日付で自動補完はしません）。\n【次にすること】5行目に YYYY-MM-DD 形式で正しい日付を入力し、「${M.RERUN_FIVE_LOCK}」を実行したあとで「${M.BATCH_PROCESS}」を実行します。`,
     REPLY_CANDIDATE_REVIEW: `【意味】返書・後方の5重ロック照合で、①未返書の前方候補が複数件あり自動消込を停止した、または②患者は一致したが施設名・医師名が一致しない候補がある状態です（18行目が空欄・薄黄色になり、メモに候補一覧が出ます）。\n【次にすること】18行目のメモを確認します。誤記があれば10行目（施設名）や12行目（医師名）を直して「${M.RERUN_FIVE_LOCK}」を実行します。複数候補の場合は正しい「kintone#<ID> (<受診日>受診分)」を18行目へ手入力してから「${M.BATCH_PROCESS}」を実行します。`,
-    REPLY_NO_FORWARD: `【意味】返書について、当年度・前年度の台帳に該当する未返書の前方紹介が見つかりませんでした。\n【次にすること】必ず18行目のメモを確認してください。「同一読込内（〜列）に対応する未登録の前方紹介があります」と出ている場合は第11章の順番（一括実行→再照合→一括実行）で処理します。本当に単独報告・過去分で消込先がないことを人が確認した場合のみ、「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」で整理します。`,
+    REPLY_NO_FORWARD: `【意味】返書について、当年度・前年度の台帳に該当する未返書の前方紹介が見つかりませんでした（「${M.BATCH_PROCESS}」の最後には自動消去されず、シートに残ります）。\n【次にすること】必ず18行目のメモを確認してください。「⚠ 同一読込内（〜列）に対応する未登録の前方紹介があります」と出ている場合は第11章の順番（一括実行→再照合→一括実行）で処理し、途中でクリアメニューを押さないでください。本当に単独報告・過去分で消込先がないことを人が確認した場合のみ、「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」で整理します。一部だけ消したいときは入力シートで消したい列（C列以降）を選んでから実行すると選んだ範囲内の「📌 消込先なし」列だけが対象になります。全体を整理したいときは A1 などを選んで実行します（確認画面に消去対象の件数・列記号・ステータス一覧が表示され〔患者情報は出ません〕、YES のときだけ直前の状態を再確認して消去し、内容が変わった列は残します。NO や画面を閉じた場合は何も変わりません。kintone と台帳は更新されません）。`,
     DUPLICATE_PREFIX: `【先頭一致表示（例: ${S.DUPLICATE_PREFIX}（既存: kintone#1234））】\n【意味】当年度・前年度の台帳に、同じ「患者×受診日×連携フェーズ×施設名」の既存記録があり、詳細項目にも違いがないため自動停止しました（比較項目の片方が空欄のときは4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} が付きます）。\n【次にすること】重複で間違いなければ月次チェックの「${M.EXCLUDE_MONTHLY}」で除外できます（${PARTIAL_BLANK_REVIEW_MARKER} 付きは除外されないため目視確認）。別件として新規登録が必要な場合は列を選択して「${M.UNLOCK_DUPLICATE}」を実行します。`,
     SAME_DAY_OTHER_DEPT_PREFIX: `【先頭一致表示（例: ${S.SAME_DAY_OTHER_DEPT_PREFIX}（kintone#1234））】\n【意味】台帳に同じ「患者×受診日×連携フェーズ×施設名」の既存記録がありますが、連携先診療科・連携先医師名・紹介先診療科（前方のみ）・当院担当診療科のいずれかが異なるため、同日別科の候補として停止しました（月次一括除外では消えません）。\n【次にすること】4行目メモの相違項目と台帳を確認し、別件として登録してよい場合のみ列を選択して「${M.UNLOCK_DUPLICATE}」を実行してから「${M.BATCH_PROCESS}」を実行します。`,
     BATCH_DUPLICATE_PREFIX: `【先頭一致表示（例: ${S.BATCH_DUPLICATE_PREFIX}（C列と重複））】\n【意味】同じ入力シートの左側にある列と「患者×受診日×連携フェーズ×施設名」および詳細項目が一致するため自動停止しました（片方空欄時は4行目メモに ${PARTIAL_BLANK_REVIEW_MARKER} が付きます）。\n【次にすること】重複なら「${M.EXCLUDE_MONTHLY}」で除外できます（${PARTIAL_BLANK_REVIEW_MARKER} 付きは目視確認）。別件として登録が必要なら列を選択して「${M.UNLOCK_DUPLICATE}」を実行します。`,
@@ -11221,7 +11608,7 @@ function buildManualSheetRows() {
     DUPLICATE_UNLOCKED: `【意味】職員が確認のうえ「${M.UNLOCK_DUPLICATE}」で重複ガードを解除し、新規登録を許可した状態です（再照合・一括実行・左詰めでも維持されますが、列の内容を編集すると解除が自動無効になり再チェックされます）。\n【次にすること】内容に問題がなければ「${M.BATCH_PROCESS}」を実行します。`,
     ALREADY_REPLIED_PREFIX: `【先頭一致表示（例: ${S.ALREADY_REPLIED_PREFIX}（既存: kintone#1234 / 返書日:2026-10-12））】\n【意味】返書について、台帳の対応する前方記録が「候補1件のみ」「${RS.COMPLETED}」「返書日が今回の日付と完全一致」の厳格3条件をすべて満たしているため、すでに消込済みと判定しました（一括実行では送信・自動クリアされません）。\n【次にすること】月次チェックでは「${M.EXCLUDE_MONTHLY}」で安全に除外できます。`,
     ALREADY_REPLIED_REVIEW: `【意味】返書について、台帳に完了済または「${RS.NOT_REQUIRED}」の前方記録がありますが、返書日不一致・候補が複数件・「${RS.NOT_REQUIRED}」のため、2回目紹介の返書を守る目的で自動除外せず停止しました（月次一括除外では消えません）。\n【次にすること】18行目メモと台帳を確認し、別の未返書前方紹介に消し込むべきなら18行目へ正しい「kintone#<ID>」を手入力して「${M.BATCH_PROCESS}」を実行します。`,
-    TARGET_ID_CONFLICT_PREFIX: `【先頭一致表示（例: ${S.TARGET_ID_CONFLICT_PREFIX}（C列と競合））】\n【意味】同じ入力シート内で左側の別の返書・後方列と同じ消込先ID（kintone#<ID>）を指しているため、後の返書日で上書きされる事故を防ぐ目的で停止しました。「${M.UNLOCK_DUPLICATE}」では絶対に解除できません。\n【次にすること】競合している両方の列と台帳を確認し、正しい消込先IDへ修正するか不要な列を整理したあと、「${M.RERUN_FIVE_LOCK}」を実行します。`,
+    TARGET_ID_CONFLICT_PREFIX: `【先頭一致表示（例: ${S.TARGET_ID_CONFLICT_PREFIX}（C列と競合））】\n【意味】同じ入力シート内で左側の別の返書・後方列と同じ消込先ID（kintone#<ID>）を指しているため、後の返書日で上書きされる事故を防ぐ目的で停止しました。「${M.UNLOCK_DUPLICATE}」では絶対に解除できません。\n【次にすること】競合している両方の列と年度別連携台帳を確認します。\n・18行目の消込先が間違っている場合は、台帳を確認したうえで正しい消込先ID（kintone#<ID>）へ修正します。\n・同じ内容の不要な列を消したい場合や、どちらか判断できない場合は、列を削除せず、管理者（祐介さん）に相談してください。この状態の列は「${M.CLEAR_COMPLETED}」「${M.EXCLUDE_MONTHLY}」「${M.CLEAR_UNMATCHED_REPLY}」では消去されません。\n・確認後、「${M.RERUN_FIVE_LOCK}」を実行し、再照合後の4行目と18行目を確認してください（自動照合が一致すると18行目が自動照合の結果で書き換わることがあるため、意図と異なる消込先に書き換わっていた場合は管理者〔祐介さん〕に相談してください）。`,
     TRANSMISSION_UNCERTAIN: `【意味】通信エラー・5xxエラー・応答解析失敗、または kintone 送信成功後の台帳・入力列への反映失敗により結果が未確認となったため、二重登録防止で自動再送を止めています。\n【次にすること】自動では再送されません。ステータスを手書きで戻して再実行せず、必ず kintone App ${K.DEFAULT_APP_ID} と年度別連携台帳の両方を目視確認し、管理者（祐介さん）へ相談してください（第12章参照）。`,
   };
 
@@ -11343,7 +11730,7 @@ function buildManualSheetRows() {
   pushRow(
     'danger',
     '途中で絶対に押してはいけないクリア系メニュー',
-    `・①〜③の途中で「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」を絶対に押さないでください。このメニューは4行目が「📌 消込先なし」で始まる返書列をすべて消去対象にし（同一読込内に前方紹介があるメモ付きの列も含みます）、kintone と台帳への登録・更新は一切行いません。本当に消込先がない単独報告・過去分の返書だけを、人が18行目メモと台帳を確認してから整理するときに使ってください。\n・「${M.RESET_INPUT_ALL}」も未処理の前方・返書列をすべて消去するため途中で押さないでください。\n・「${M.CLEAR_COMPLETED}」は完了列のみ対象ですが、途中で左詰め整理が入ると18行目メモ内の列記号案内と位置がずれるため、混乱防止のため①〜③が終わるまでクリア系メニューは実行しないでください。`
+    `・①〜③の途中で「${M.MAINTENANCE_SUBMENU}」→「${M.CLEAR_UNMATCHED_REPLY}」を絶対に押さないでください。このメニューは、入力シートで C列以降を選んだときは選択範囲内の「📌 消込先なし」列、A列・B列の選択・選択なし・別シートを開いている状態では入力シート全体の「📌 消込先なし」列を消去対象にします（同一読込内に前方紹介があるメモ付きの列も含みます）。kintone と台帳への登録・更新は一切行わず、「${M.BATCH_PROCESS}」の最後に自動でも消去されません。本当に消込先がない単独報告・過去分の返書だけを、人が18行目メモと台帳を確認してから（一部だけ消すときは入力シートで消したい列を選び、全体を整理するときは A1 などを選んで）確認画面に表示される件数・列記号・ステータス一覧を確かめたうえで実行してください（患者情報は出ません。YES を押したときだけ直前に状態を再確認し、変わった列は残します。NO や画面を閉じた場合は何も変わりません）。\n・「${M.RESET_INPUT_ALL}」も未処理の前方・返書列をすべて消去するため途中で押さないでください。\n・「${M.CLEAR_COMPLETED}」は完了列のみ対象ですが、途中で左詰め整理が入ると18行目メモ内の列記号案内と位置がずれるため、混乱防止のため①〜③が終わるまでクリア系メニューは実行しないでください。`
   );
 
   // =========================================================================
@@ -11377,7 +11764,7 @@ function buildManualSheetRows() {
   pushRow(
     'warn',
     M.CLEAR_UNMATCHED_REPLY,
-    '【⚠ データ消去】確認画面で YES のとき、4行目が「📌 消込先なし」で始まる返書列をすべて入力シートから消去し残りを左詰めします（kintone・台帳の登録更新は一切しません）。前方紹介と同時貼付した返書の処理途中には絶対に押さないでください。'
+    `【⚠ データ消去】「${M.BATCH_PROCESS}」の最後に自動消去されない「📌 消込先なし」列を、確認画面を通した場合だけ入力シートから消去し残りを左詰めします（kintone・台帳の登録更新は一切しません）。\n・対象の決め方: 「${SH.INPUT}」で C列以降（1セル・複数列・離れた複数範囲）を選んで実行すると、選んだ範囲内の「📌 消込先なし」列だけが対象になります（一部だけ消したいときに使います）。A列・B列（A1 など）の選択、選択なし、別のシートを開いている状態では、入力シート全体の「📌 消込先なし」列が対象になります（全体を整理したいときに使います）。選択範囲に対象列がない場合は全体消去に切り替えず終了します。\n・確認と安全動作: 確認画面（YES/NO）に対象範囲・消去する列の数・全対象列の列記号とステータス一覧が表示されます（患者情報は出ません）。YES を押したときだけ進み、消去直前に4〜20行目の値とメモを再確認して、変わった列は消去せず残します（NO や画面を閉じた場合は何も変わりません）。前方紹介と同時貼付した返書の処理途中には絶対に押さないでください。`
   );
   pushRow(
     'row',
@@ -11447,7 +11834,7 @@ function buildManualSheetRows() {
   pushRow(
     'row',
     M.RECREATE_MANUAL,
-    `確認画面で YES のときだけ、現在の「${manualName}」を日付付きの控え（${backupExample}）として保存してから、元のタブを最新版に書き換えます（控え作成に失敗した場合や NO / キャンセル時は元のタブを書き換えません）。`
+    `確認画面で YES のときだけ、現在の「${manualName}」を日付付きの控え（${backupExample}）として保存してから、元のタブを最新版に書き換えます（NO / キャンセル時は控えも作らず元のタブを書き換えません）。控えの作成に失敗した場合は、今回作りかけたコピーのタブだけを削除して元のマニュアルは書き換えずに停止します（コピーの削除にも失敗した場合は管理者に相談してください）。`
   );
 
   pushRow('subhead', `${M.MIGRATION_SUBMENU} の項目（管理作業用）`, '動作内容と注意事項');
@@ -11509,7 +11896,7 @@ function buildManualSheetRows() {
   pushRow(
     'row',
     'Q. マニュアルを最新版にしたい／前のマニュアルに戻したい',
-    `・最新版にする: メニュー「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行し、確認画面で YES を選びます。書き換え前に日付付きの控えタブ（${backupExample}）が自動保存されます。\n・元に戻す／前のメモを見る: 自動保存された控えタブを見るか、スプレッドシート上部の「ファイル → 変更履歴」から以前の版を確認してください。`
+    `・最新版にする: メニュー「${M.MAINTENANCE_SUBMENU}」→「${M.RECREATE_MANUAL}」を実行し、確認画面で YES を選びます。書き換え前に日付付きの控えタブ（${backupExample}）が自動保存されます（控えの作成に失敗した場合は今回作りかけたコピーのタブだけを削除し、元のマニュアルは書き換えません。コピーの削除にも失敗した場合は管理者に相談してください）。\n・元に戻す／前のメモを見る: 自動保存された控えタブを見るか、スプレッドシート上部の「ファイル → 変更履歴」から以前の版を確認してください。`
   );
 
   // =========================================================================
@@ -11819,28 +12206,84 @@ function recreateManualSheetWithBackup(ssArg, nowDateArg) {
   // 既存タブがある場合は、書き換える前に必ず copyTo で控えを保存し、失敗時は元タブを一切変更せず停止する
   let backupSheetName = '';
   if (existingSheet) {
+    const getSheetIdentity = (sh) => {
+      if (!sh || typeof sh !== 'object') return null;
+      if (typeof sh.getSheetId === 'function') {
+        try {
+          const sid = sh.getSheetId();
+          if (sid !== undefined && sid !== null && sid !== '') {
+            return { hasId: true, id: sid, ref: sh };
+          }
+        } catch (_) {
+          // getSheetId() が使えない場合は参照比較へフォールバック
+        }
+      }
+      return { hasId: false, id: null, ref: sh };
+    };
+    const isSameSheetIdentity = (a, b) => {
+      if (!a || !b) return false;
+      if (a.ref === b.ref) return true;
+      if (a.hasId && b.hasId && a.id === b.id) return true;
+      return false;
+    };
+
+    const preExistingIdentities = [];
+    const existingIdentity = getSheetIdentity(existingSheet);
+    if (existingIdentity) {
+      preExistingIdentities.push(existingIdentity);
+    }
+    if (typeof spreadsheet.getSheets === 'function') {
+      const beforeSheets = spreadsheet.getSheets() || [];
+      beforeSheets.forEach((sh) => {
+        const ident = getSheetIdentity(sh);
+        if (ident) preExistingIdentities.push(ident);
+      });
+    }
+
+    let createdBackupSheet = null;
     try {
       if (typeof existingSheet.copyTo !== 'function') {
         throw new Error('シートのコピー機能（copyTo）を利用できません。');
       }
       backupSheetName = buildUniqueManualBackupSheetName(spreadsheet, nowDateArg);
-      const backupSheet = existingSheet.copyTo(spreadsheet);
-      if (!backupSheet || typeof backupSheet.setName !== 'function') {
+      createdBackupSheet = existingSheet.copyTo(spreadsheet);
+      if (!createdBackupSheet || typeof createdBackupSheet.setName !== 'function') {
         throw new Error('控えタブの作成結果を取得できませんでした。');
       }
-      backupSheet.setName(backupSheetName);
+      createdBackupSheet.setName(backupSheetName);
       if (!spreadsheet.getSheetByName(backupSheetName)) {
         throw new Error('控えタブの保存確認に失敗しました。');
       }
     } catch (backupErr) {
+      let cleanupStatus = 'NONE'; // 'NONE' | 'DELETED' | 'FAILED'
+      if (createdBackupSheet) {
+        const createdIdentity = getSheetIdentity(createdBackupSheet);
+        const isPreExisting = preExistingIdentities.some((pre) =>
+          isSameSheetIdentity(pre, createdIdentity)
+        );
+        if (!isPreExisting) {
+          try {
+            if (typeof spreadsheet.deleteSheet !== 'function') {
+              throw new Error('シート削除機能（deleteSheet）を利用できません。');
+            }
+            spreadsheet.deleteSheet(createdBackupSheet);
+            cleanupStatus = 'DELETED';
+          } catch (_) {
+            cleanupStatus = 'FAILED';
+            Logger.log('[マニュアル再作成中止] 控え作成失敗時に作成したコピーの削除にも失敗しました。');
+          }
+        }
+      }
       const safeMsg =
         backupErr && backupErr.message ? String(backupErr.message) : '控えタブの保存に失敗しました。';
       Logger.log(`[マニュアル再作成中止] 控え保存失敗: ${safeMsg}`);
-      spreadsheet.toast(
-        `現在のマニュアルの控え保存に失敗したため、「${manualSheetName}」は書き換えずに停止しました。`,
-        '🚨 マニュアル再作成中止',
-        10
-      );
+      let toastMsg = `現在のマニュアルの控え保存に失敗したため、「${manualSheetName}」は書き換えずに停止しました。`;
+      if (cleanupStatus === 'DELETED') {
+        toastMsg += '（今回作成途中のコピーのタブは削除しました）';
+      } else if (cleanupStatus === 'FAILED') {
+        toastMsg += ' 作成途中のコピーのタブが残っている可能性があります。内容を確認してください。';
+      }
+      spreadsheet.toast(toastMsg, '🚨 マニュアル再作成中止', 10);
       return { recreated: false, createdNew: false, backupSheetName: '', reason: 'BACKUP_FAILED' };
     }
   }
