@@ -54,6 +54,9 @@ const SANTE_CONFIG = Object.freeze({
     PAST_MIGRATION: '【kintone一括登録用】紹介・逆紹介',
     UNREPLIED_DASHBOARD: '📋 未返書・FAX未送信一覧',
     MANUAL: '📖 使い方マニュアル',
+    SYNC_META: '🔒 同期メタ',
+    SYNC_PREVIEW: '🔎 同期プレビュー',
+    AUDIT_LOG: '📜 変更監査ログ',
   },
 
   // 大量JSON貼付シート座標定義（HtmlServiceダイアログを使わずシート上で完結させる月次チェック用）

@@ -858,8 +858,13 @@ const sandbox = {
   },
   LockService: {
     getScriptLock: () => ({
-      tryLock: () => true,
-      releaseLock: () => {},
+      tryLock: () => {
+        state.lockTryCount = (state.lockTryCount || 0) + 1;
+        return !state.lockBusy;
+      },
+      releaseLock: () => {
+        state.lockReleaseCount = (state.lockReleaseCount || 0) + 1;
+      },
     }),
   },
   Utilities: {
@@ -955,6 +960,16 @@ const sandbox = {
         return {
           getResponseCode: () => state.lwMessageHttpStatus,
           getContentText: () => state.lwMessageResponseBody,
+        };
+      }
+      // kintone Form Fields API (項目定義チェック専用)
+      if (url.includes('/k/v1/app/form/fields.json')) {
+        if (typeof state.kintoneFormFieldsHandler === 'function') {
+          return state.kintoneFormFieldsHandler(url, options);
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ properties: {}, revision: '1' }),
         };
       }
       // kintone REST API
@@ -8846,6 +8861,7 @@ function recordPass(category, description) {
         { menu: '⚙️ 初期設定・メンテナンス', kind: 'separator' },
         { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📖 使い方マニュアルを作成・表示', fnName: 'openOrCreateManualSheetMenu' },
         { menu: '⚙️ 初期設定・メンテナンス', kind: 'item', label: '📖 使い方マニュアルを最新版で再作成', fnName: 'recreateManualSheetMenu' },
+        { menu: '⚙️ 初期設定・メンテナンス', kind: 'submenu', subMenu: '🔄 台帳→kintone同期' },
         { menu: '⚙️ 初期設定・メンテナンス', kind: 'submenu', subMenu: '🛠️ 返書管理・過去データ移行' },
       ],
       '⚙️ 初期設定・メンテナンス の既存14項目・区切り線が1バイトも変わらず、最後の区切り線と過去データ移行サブメニューの間に新2項目のみ追加されていること'
@@ -9758,6 +9774,1168 @@ function recordPass(category, description) {
     recordPass(
       'マニュアル改訂① 同一消込先ID重複の曖昧表現除去・3メニュー非消去明記・新誤クリア防止3箇所・控え後始末・onOpen不変・A1:D5来院日不在',
       '実シートのマニュアル本文から「不要な列を整理したあと」が消え、同一消込先ID重複の正確な対処・新誤クリア防止3箇所・控えコピー削除補足・a65a73f基準表記・A1:D5来院日不在がすべて確認できること'
+    );
+  }
+}
+
+// ============================================================================
+// 4.7 台帳→kintone 手動同期（L・M・N・R列）・差分プレビュー・基準作成・項目定義チェック
+// ============================================================================
+{
+  const santeConfig = vm.runInContext('SANTE_CONFIG', sandbox);
+  const fc = santeConfig.KINTONE.FIELD_CODES;
+  const RS = santeConfig.REPLY_STATUS;
+  const SH = santeConfig.SHEETS;
+
+  // テスト用ヘルパー: 19列台帳行を作成
+  const makeLedgerRow = (id, opts) => {
+    const o = opts || {};
+    return [
+      String(id),
+      '2026-10-01 09:00:00',
+      o.visitDate || '2026-10-01',
+      o.patientId || `0099${String(id).padStart(3, '0')}`,
+      o.patientName || `ダミー同期患者_${id}`,
+      o.phase || santeConfig.PHASES.FORWARD,
+      '入院',
+      'FAC-SYNC-01',
+      '○○中央病院',
+      '内科',
+      'ダミー紹介医',
+      o.ourDept !== undefined ? o.ourDept : '内科',
+      o.ourDoctor !== undefined ? o.ourDoctor : '大江健介',
+      o.replyStatus !== undefined ? o.replyStatus : RS.UNCREATED,
+      o.replyDate || '',
+      '',
+      '未送信',
+      o.remarks !== undefined ? o.remarks : '',
+      '内科',
+    ];
+  };
+
+  // テスト用ヘルパー: kintone モックDB（Map<id, {revision, ourDept, ourDoctor, replyStatus, remarks}>）と GET/PUT ハンドラを構成
+  const installMockKintoneDb = (dbMap, customPutHandler) => {
+    state.kintoneGetHandler = (url) => {
+      const m = decodeURIComponent(url).match(/\$id in \(([^)]+)\)/);
+      const reqIds = m
+        ? m[1].split(',').map((s) => s.replace(/["'\s]/g, '')).filter(Boolean)
+        : [];
+      const records = [];
+      reqIds.forEach((id) => {
+        const rec = dbMap.get(id);
+        if (!rec) return;
+        records.push({
+          $id: { value: id },
+          $revision: { value: String(rec.revision || '1') },
+          [fc.OUR_DEPT]: { value: rec.ourDept || '' },
+          [fc.OUR_DOCTOR]: { value: rec.ourDoctor || '' },
+          [fc.REPLY_STATUS]: { value: rec.replyStatus || '' },
+          [fc.REMARKS]: { value: rec.remarks || '' },
+        });
+      });
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records }),
+      };
+    };
+    state.kintoneCustomHandler = (url, options, parsedPayload) => {
+      if (typeof customPutHandler === 'function') {
+        return customPutHandler(url, options, parsedPayload, dbMap);
+      }
+      const method = String((options && options.method) || 'get').toLowerCase();
+      if (method === 'put' && parsedPayload && Array.isArray(parsedPayload.records)) {
+        const updated = [];
+        for (const item of parsedPayload.records) {
+          const id = String(item.id);
+          const cur = dbMap.get(id);
+          if (!cur) {
+            return {
+              getResponseCode: () => 404,
+              getContentText: () => JSON.stringify({ code: 'GAIA_RE01', message: 'Not found' }),
+            };
+          }
+          if (item.revision !== undefined && String(item.revision) !== String(cur.revision)) {
+            return {
+              getResponseCode: () => 409,
+              getContentText: () => JSON.stringify({ code: 'GAIA_CO02', message: 'Revision conflict' }),
+            };
+          }
+          const nextRev = String(Number(cur.revision || 1) + 1);
+          const recBody = item.record || {};
+          if (recBody[fc.OUR_DEPT]) cur.ourDept = recBody[fc.OUR_DEPT].value;
+          if (recBody[fc.OUR_DOCTOR]) cur.ourDoctor = recBody[fc.OUR_DOCTOR].value;
+          if (recBody[fc.REPLY_STATUS]) cur.replyStatus = recBody[fc.REPLY_STATUS].value;
+          if (recBody[fc.REMARKS]) cur.remarks = recBody[fc.REMARKS].value;
+          cur.revision = nextRev;
+          updated.push({ id, revision: nextRev });
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ records: updated }),
+        };
+      }
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ids: ['9999'], revisions: ['1'] }),
+      };
+    };
+  };
+
+  const resetKintoneMockHandlers = () => {
+    state.kintoneGetHandler = null;
+    state.kintoneCustomHandler = null;
+    state.kintoneFormFieldsHandler = null;
+    state.onUiAlert = null;
+    state.lockBusy = false;
+  };
+
+  const seedBaselineRow = (ss, recId, sheetName, vals, revision, status, holdReason) => {
+    const metaSheet = sandbox.getOrCreateSyncMetaSheet(ss);
+    const nextRow = Math.max(metaSheet.getLastRow() + 1, 2);
+    metaSheet.getRange(nextRow, 1, 1, 10).setValues([[
+      String(recId),
+      sheetName,
+      vals.ourDept || '',
+      vals.ourDoctor || '',
+      vals.replyStatus || '',
+      vals.remarks || '',
+      String(revision || '1'),
+      '2026-10-01 09:00:00',
+      status || '同期済',
+      holdReason || '',
+    ]]);
+  };
+
+  // ① 正規化（略称医師・診療科自動決定・退職医退避＝POST同等・差なし判定・一覧外医師保留・選択肢エラー）
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    // 101: 略称「大江」＋診療科空欄 → POST と同じく 内科 / 大江健介 に正規化され差なし
+    // 102: 退職医「野田明生」＋診療科空欄＋備考「連絡」 → POST と同じく 整形外科 / '' / 「連絡 / 旧/他担当医:野田明生」で差なし
+    // 103: 現役医師から一覧にない「架空医師」へ変更 → 退避発生のため保留（非送信）
+    // 104: 診療科を一覧にない「皮膚科」へ変更 → 選択肢エラー（非送信）
+    // 105: 返書ステータスを一覧にない「不明ステータス」へ変更 → 選択肢エラー（非送信）
+    ledger.getRange(2, 1, 5, 19).setValues([
+      makeLedgerRow('101', { ourDept: '', ourDoctor: '大江', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('102', { ourDept: '', ourDoctor: '野田明生', replyStatus: RS.UNCREATED, remarks: '連絡' }),
+      makeLedgerRow('103', { ourDept: '内科', ourDoctor: '架空医師', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('104', { ourDept: '皮膚科', ourDoctor: '', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('105', { ourDept: '内科', ourDoctor: '大江健介', replyStatus: '不明ステータス', remarks: '' }),
+    ]);
+
+    const db = new Map([
+      ['101', { revision: '2', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['102', { revision: '2', ourDept: '整形外科', ourDoctor: '', replyStatus: RS.UNCREATED, remarks: '連絡 / 旧/他担当医:野田明生' }],
+      ['103', { revision: '2', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['104', { revision: '2', ourDept: '内科', ourDoctor: '', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['105', { revision: '2', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+    ]);
+    seedBaselineRow(ss, '101', ledger.getName(), db.get('101'), '2');
+    seedBaselineRow(ss, '102', ledger.getName(), db.get('102'), '2');
+    seedBaselineRow(ss, '103', ledger.getName(), db.get('103'), '2');
+    seedBaselineRow(ss, '104', ledger.getName(), db.get('104'), '2');
+    seedBaselineRow(ss, '105', ledger.getName(), db.get('105'), '2');
+
+    installMockKintoneDb(db);
+    try {
+      state.httpRequests.length = 0;
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'OK';
+      const prev = sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(prev.ok, true);
+      assert.strictEqual(prev.counts['変更なし'], 2, '略称医師(101)・退職医退避(102)はPOST同等正規化で差なし判定されること');
+      assert.strictEqual(prev.counts['ルール保留（要確認）'], 1, '一覧外医師(103)は保留になること');
+      assert.strictEqual(prev.counts['選択肢エラー'], 2, '無効診療科(104)・無効返書ステータス(105)は選択肢エラーになること');
+      assert.strictEqual(prev.counts['送信予定'], 0, 'いずれも送信予定にならないこと');
+
+      // 手動同期実行しても1件もPUT送信されないこと
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const runRes = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(runRes.syncedCount, 0);
+      assert.strictEqual(runRes.heldCount, 1);
+      assert.strictEqual(runRes.optionErrorCount, 2);
+      const putReqs = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(putReqs.length, 0, '一覧外医師や選択肢エラーはkintoneへPUT送信されないこと');
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期① 正規化（略称医師・診療科自動決定・退職医退避＝POST同等・差なし判定・一覧外医師保留・選択肢エラー）',
+      '略称医師・医師由来診療科・退職医退避がPOSTと同じ結果に正規化されて差なし判定され、一覧外医師は保留、選択肢外のL/N値は選択肢エラーとなり一切PUT送信されないこと'
+    );
+  }
+
+  // ② N列特別ルール（未作成⇔返書不要⇔空欄は送信予定 / 作成・送付完了＆対象外関係・混在行はすべて保留）
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    // 201: 未作成 -> 返書不要（医師判断） => 送信予定（N列のみ送信）
+    // 202: 返書不要（医師判断） -> 未作成 => 送信予定
+    // 203: 未作成 -> ''（空欄） => 送信予定
+    // 204: 未作成 -> 作成・送付完了 => 保留
+    // 205: 作成・送付完了 -> 未作成 => 保留
+    // 206: 未作成 -> 対象外 => 保留
+    // 207: 対象外 -> 未作成 => 保留
+    // 208: M変更(可) + N(作成・送付完了へ変更・保留) 混在 => 行全体保留
+    ledger.getRange(2, 1, 8, 19).setValues([
+      makeLedgerRow('201', { replyStatus: RS.NOT_REQUIRED }),
+      makeLedgerRow('202', { replyStatus: RS.UNCREATED }),
+      makeLedgerRow('203', { replyStatus: '' }),
+      makeLedgerRow('204', { replyStatus: RS.COMPLETED }),
+      makeLedgerRow('205', { replyStatus: RS.UNCREATED }),
+      makeLedgerRow('206', { replyStatus: RS.NOT_APPLICABLE }),
+      makeLedgerRow('207', { replyStatus: RS.UNCREATED }),
+      makeLedgerRow('208', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', replyStatus: RS.COMPLETED }),
+    ]);
+
+    const db = new Map([
+      ['201', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['202', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.NOT_REQUIRED, remarks: '' }],
+      ['203', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['204', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['205', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.COMPLETED, remarks: '' }],
+      ['206', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['207', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.NOT_APPLICABLE, remarks: '' }],
+      ['208', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+    ]);
+    db.forEach((v, k) => seedBaselineRow(ss, k, ledger.getName(), v, '1'));
+
+    installMockKintoneDb(db);
+    try {
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const runRes = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(runRes.syncedCount, 3, '201・202・203の3件のみ送信されること');
+      assert.strictEqual(runRes.heldCount, 5, '204〜208（完了/対象外/混在行）の5件がすべて保留になること');
+      const putReq = state.httpRequests.find((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert(putReq, 'PUTリクエストが送信されていること');
+      assert.deepStrictEqual(
+        putReq.parsedPayload.records.map((r) => r.id),
+        ['201', '202', '203'],
+        '送信対象が201・202・203のみであること'
+      );
+      // N列のみ変わった201は返書ステータスだけ送信し、L・M・Rは含まないこと
+      assert.deepStrictEqual(Object.keys(putReq.parsedPayload.records[0].record), [fc.REPLY_STATUS]);
+      assert.strictEqual(db.get('201').replyStatus, RS.NOT_REQUIRED);
+      assert.strictEqual(db.get('204').replyStatus, RS.UNCREATED, '作成・送付完了への変更は送信されないこと');
+      assert.strictEqual(db.get('205').replyStatus, RS.COMPLETED, '作成・送付完了からの戻しは送信されないこと');
+      assert.strictEqual(db.get('208').ourDoctor, '大江健介', '混在行はM列も送られず行全体が保留になること');
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期② N列特別ルール（未作成⇔返書不要⇔空欄は送信予定 / 作成・送付完了＆対象外関係・混在行はすべて保留）',
+      'N列は未作成・返書不要（医師判断）・空欄の間だけN単独で送信され、作成・送付完了や対象外が関係する変更および送れる項目との混在行は行全体が保留になること'
+    );
+  }
+
+  // ③ 競合検知・送信直前再確認・$revision付与（他項目更新時の新$revision追従）・両側同値変更の基準更新＆プレビュー非書込・HTTP 409
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    // 301: kintone側だけ変更 → kintone側変更で保留
+    // 302: 両側が異なる値に変更 → 両側変更で保留
+    // 303: 両側が同じ値（作成・送付完了）に変更 → 競合にせず基準更新（プレビューでは書込なし）
+    // 304: 送信予定だが確認画面表示中にkintoneのM列が変わる → 送信直前再確認で保留
+    // 305: 送信予定でkintoneのL/M/N/Rは基準のまま、$revisionだけ 2→5 に増加 → 読み直したrevision=5でPUT成功（L/M/Rまとめて送信）
+    // 306: 送信予定だが確認画面表示中に台帳のR列が変わる → 今回送らず次回回し
+    ledger.getRange(2, 1, 6, 19).setValues([
+      makeLedgerRow('301', { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('302', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('303', { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.COMPLETED, remarks: '' }),
+      makeLedgerRow('304', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', replyStatus: RS.UNCREATED, remarks: '' }),
+      makeLedgerRow('305', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', replyStatus: RS.UNCREATED, remarks: '変更メモ' }),
+      makeLedgerRow('306', { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '確認前メモ' }),
+    ]);
+
+    const baseVal = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    const db = new Map([
+      ['301', { revision: '3', ourDept: '内科', ourDoctor: '村山賢一郎', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['302', { revision: '3', ourDept: '内科', ourDoctor: '村山賢一郎', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['303', { revision: '4', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.COMPLETED, remarks: '' }],
+      ['304', { revision: '2', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['305', { revision: '5', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+      ['306', { revision: '2', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+    ]);
+    ['301', '302', '303', '304', '305', '306'].forEach((id) => seedBaselineRow(ss, id, ledger.getName(), baseVal, '2'));
+
+    installMockKintoneDb(db);
+    try {
+      // プレビューでは 303 の基準更新は行われず「基準更新の候補」としてカウントされるだけであること
+      state.uiAlertResponse = 'OK';
+      const prev = sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(prev.counts['kintone側変更で保留'], 1);
+      assert.strictEqual(prev.counts['両側変更で保留'], 1);
+      assert.strictEqual(prev.counts['基準更新の候補'], 1);
+      assert.strictEqual(prev.counts['送信予定'], 3);
+      const metaAfterPrev = sandbox.readSyncMetaState(ss).metaMap.get('303');
+      assert.strictEqual(metaAfterPrev.replyStatus, RS.UNCREATED, 'プレビューでは同期メタの基準を書き換えないこと');
+      assert.strictEqual(ss.getSheetByName(SH.AUDIT_LOG), null, 'プレビューでは監査ログを作成・書込しないこと');
+
+      // 手動同期実行: 確認画面中に 304 の kintone 値と 306 の台帳値を変更
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      state.onUiAlert = () => {
+        db.get('304').ourDoctor = '村山賢一郎';
+        db.get('304').revision = '9';
+        ledger.getRange(7, 18).setValue('確認中に編集したメモ'); // 306 は 7行目 R列(18)
+      };
+      const runRes = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(runRes.syncedCount, 1, '305の1件のみPUT送信されること');
+      assert.strictEqual(runRes.baselineUpdatedCount, 1, '303が競合にされず基準更新されること');
+      assert.strictEqual(runRes.deferredLedgerChangedCount, 1, '確認中に台帳が変わった306は次回回しになること');
+      assert.strictEqual(runRes.conflictCount, 2, '302と送信直前変更の304が競合保留になること');
+      assert.strictEqual(runRes.heldCount, 1, '301が保留になること');
+
+      const putReq = state.httpRequests.find((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(putReq.parsedPayload.records.length, 1);
+      assert.strictEqual(putReq.parsedPayload.records[0].id, '305');
+      assert.strictEqual(putReq.parsedPayload.records[0].revision, '5', 'L・M・N・R不変で$revisionのみ増加した305へ最新revision=5を付けてPUTすること');
+      assert.deepStrictEqual(
+        Object.keys(putReq.parsedPayload.records[0].record).sort(),
+        [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REMARKS].sort(),
+        'L/M/R変更時はL・M・Rの3項目をまとめて送りN列は含めないこと'
+      );
+
+      // 303 の基準が作成・送付完了 & revision=4 へ更新され、監査ログに「基準更新」があること
+      const meta303 = sandbox.readSyncMetaState(ss).metaMap.get('303');
+      assert.strictEqual(meta303.replyStatus, RS.COMPLETED);
+      assert.strictEqual(meta303.revision, '4');
+      assert.strictEqual(meta303.status, '同期済');
+      const auditRows = ss.getSheetByName(SH.AUDIT_LOG).getRange(2, 1, ss.getSheetByName(SH.AUDIT_LOG).getLastRow() - 1, 5).getValues();
+      assert(auditRows.some((r) => r[1] === '303' && r[3] === '基準更新'), '303の基準更新が監査ログに記録されること');
+
+      // HTTP 409（PUT時リビジョン不一致）で競合保留になること
+      state.onUiAlert = null;
+      ledger.getRange(6, 18).setValue('再編集メモ'); // 305(6行目)を再編集
+      installMockKintoneDb(db, (url, options) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          return {
+            getResponseCode: () => 409,
+            getContentText: () => JSON.stringify({ code: 'GAIA_CO02', message: 'Conflict' }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      });
+      state.uiAlertResponse = 'YES';
+      const res409 = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(res409.syncedCount, 0);
+      assert.strictEqual(res409.conflictCount, 4, '既存競合(302/304)＋HTTP 409チャンク(305/306)の計4件が競合保留になること');
+      const meta305After409 = sandbox.readSyncMetaState(ss).metaMap.get('305');
+      assert.strictEqual(meta305After409.status, '保留');
+      assert(meta305After409.holdReason.includes('HTTP 409'), '305の保留理由にHTTP 409が記録されること');
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期③ 競合検知・送信直前再確認・$revision付与・両側同値変更の基準更新＆プレビュー非書込・HTTP 409',
+      'kintone変更・両側変更・送信直前変更・HTTP 409はすべて保留となり、$revision単独変化には最新revision付与でPUT、両側同値変更はプレビュー非書込＆同期時基準更新となること'
+    );
+  }
+
+  // ④ Auto-Recovery不使用・ロック排他＆確実解放・270秒安全中断＆再開カーソル(L2:M2・スクリプトプロパティ不変)
+  {
+    // (a) Auto-Recovery不使用: PUT が GAIA_FC01 / GAIA_FO01 を返しても項目除外再送や1件再送を一切行わないこと
+    {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      ledger.getRange(2, 1, 2, 19).setValues([
+        makeLedgerRow('401', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '更新A' }),
+        makeLedgerRow('402', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '更新B' }),
+      ]);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+      const db = new Map([
+        ['401', { revision: '1', ...base }],
+        ['402', { revision: '1', ...base }],
+      ]);
+      seedBaselineRow(ss, '401', ledger.getName(), base, '1');
+      seedBaselineRow(ss, '402', ledger.getName(), base, '1');
+
+      let putCallCount = 0;
+      installMockKintoneDb(db, (url, options) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          putCallCount++;
+          return {
+            getResponseCode: () => 400,
+            getContentText: () =>
+              JSON.stringify({ code: 'GAIA_FC01', message: '指定されたフィールド（備考・連絡事項）が見つかりません。' }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      });
+      try {
+        state.uiAlertResponse = 'YES';
+        const res = sandbox.runLedgerSyncManual({ ss });
+        assert.strictEqual(putCallCount, 1, 'Auto-Recoveryによる項目除外再送や1件再送を行わずPUTは1回だけであること');
+        assert.strictEqual(res.syncedCount, 0);
+        assert.strictEqual(res.heldCount, 2, 'まとまり全体が保留になること');
+      } finally {
+        resetKintoneMockHandlers();
+      }
+    }
+
+    // (b) スクリプトロック排他＆確実解放
+    {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      ledger.getRange(2, 1, 1, 19).setValues([
+        makeLedgerRow('411', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+      ]);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+      const db = new Map([['411', { revision: '1', ...base }]]);
+      seedBaselineRow(ss, '411', ledger.getName(), base, '1');
+      installMockKintoneDb(db);
+      try {
+        // ロック取得不可時は何も送らず終了
+        state.lockBusy = true;
+        state.httpRequests.length = 0;
+        state.uiAlertResponse = 'YES';
+        const busyRes = sandbox.runLedgerSyncManual({ ss });
+        assert.strictEqual(busyRes.executed, false);
+        assert.strictEqual(busyRes.reason, 'LOCK_BUSY');
+        assert.strictEqual(state.httpRequests.length, 0, 'ロック取得失敗時はkintoneへ一切通信しないこと');
+
+        // ロック取得成功時はキャンセルでも正常完了でも必ず releaseLock が呼ばれること
+        state.lockBusy = false;
+        state.lockTryCount = 0;
+        state.lockReleaseCount = 0;
+        state.uiAlertResponse = 'NO';
+        sandbox.runLedgerSyncManual({ ss });
+        assert.strictEqual(state.lockTryCount, 1);
+        assert.strictEqual(state.lockReleaseCount, 1, 'キャンセル時もロックが確実に解放されること');
+
+        state.uiAlertResponse = 'YES';
+        sandbox.runLedgerSyncManual({ ss });
+        assert.strictEqual(state.lockTryCount, 2);
+        assert.strictEqual(state.lockReleaseCount, 2, '完了時もロックが確実に解放されること');
+      } finally {
+        resetKintoneMockHandlers();
+      }
+    }
+
+    // (c) 270秒安全中断＆再開（カーソルは 🔒 同期メタ L2:M2 へ保存し、スクリプトプロパティは変更しない）
+    {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      ledger.getRange(2, 1, 3, 19).setValues([
+        makeLedgerRow('421', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+        makeLedgerRow('422', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+        makeLedgerRow('423', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+      ]);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+      const db = new Map([
+        ['421', { revision: '1', ...base }],
+        ['422', { revision: '1', ...base }],
+        ['423', { revision: '1', ...base }],
+      ]);
+      ['421', '422', '423'].forEach((id) => seedBaselineRow(ss, id, ledger.getName(), base, '1'));
+
+      const propsBefore = JSON.stringify(state.props);
+      let fakeNow = 1000000;
+      installMockKintoneDb(db, (url, options, parsedPayload, map) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          // 1チャンク目送信時に経過時間を275秒進める
+          fakeNow += 275 * 1000;
+          const updated = parsedPayload.records.map((item) => {
+            const cur = map.get(String(item.id));
+            cur.ourDept = item.record[fc.OUR_DEPT].value;
+            cur.ourDoctor = item.record[fc.OUR_DOCTOR].value;
+            cur.revision = String(Number(cur.revision) + 1);
+            return { id: String(item.id), revision: cur.revision };
+          });
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: updated }) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      });
+      try {
+        state.uiAlertResponse = 'YES';
+        const run1 = sandbox.runLedgerSyncManual({
+          ss,
+          chunkSize: 2,
+          timeBudgetMs: 270 * 1000,
+          nowFn: () => fakeNow,
+        });
+        assert.strictEqual(run1.interrupted, true, '270秒超過で安全中断すること');
+        assert.strictEqual(run1.syncedCount, 2, '1チャンク目の2件(421,422)が同期されること');
+        assert.strictEqual(run1.remainingCount, 1, '残り1件(423)が残ること');
+        assert.strictEqual(run1.resumeCursor, '422', '続きの位置422が保存されること');
+        assert.strictEqual(sandbox.readSyncMetaState(ss).resumeAfterId, '422', '🔒 同期メタのL2へ再開カーソルが保存されること');
+        assert.strictEqual(JSON.stringify(state.props), propsBefore, 'スクリプトプロパティは一切変更しないこと');
+
+        // 再実行で続き（423）のみ処理されて完了し、カーソルがクリアされること
+        fakeNow = 5000000;
+        const run2 = sandbox.runLedgerSyncManual({
+          ss,
+          chunkSize: 2,
+          timeBudgetMs: 270 * 1000,
+          nowFn: () => fakeNow,
+        });
+        assert.strictEqual(run2.interrupted, false);
+        assert.strictEqual(run2.syncedCount, 1, '残りの423のみ同期されること');
+        assert.strictEqual(run2.remainingCount, 0);
+        assert.strictEqual(sandbox.readSyncMetaState(ss).resumeAfterId, '', '完走後に再開カーソルがクリアされること');
+        assert.strictEqual(db.get('423').ourDoctor, '田中淳');
+      } finally {
+        resetKintoneMockHandlers();
+      }
+    }
+
+    recordPass(
+      '台帳同期④ Auto-Recovery不使用・ロック排他＆確実解放・270秒安全中断＆再開カーソル(L2:M2・スクリプトプロパティ不変)',
+      'PUTエラー時にAuto-Recovery除外再送を行わず、スクリプトロックの排他・解放が確実に行われ、270秒超過時は🔒 同期メタL2:M2へ途中保存して次実行で続きから完走すること'
+    );
+  }
+
+  // ⑤ UNVERIFIED（通信エラー・5xx・応答解析失敗の非再送＆次回kintone再読取による自動確定/保留分岐）
+  {
+    ['NETWORK_ERROR', 'HTTP_500', 'INVALID_JSON'].forEach((errMode) => {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      // 501: 実はkintone側へ反映済みだった想定 → 次回同期で基準更新・同期済になる
+      // 502: 実際にはkintone側へ未反映だった想定 → 次回同期で保留になり再送されない
+      ledger.getRange(2, 1, 2, 19).setValues([
+        makeLedgerRow('501', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+        makeLedgerRow('502', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+      ]);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+      const db = new Map([
+        ['501', { revision: '1', ...base }],
+        ['502', { revision: '1', ...base }],
+      ]);
+      seedBaselineRow(ss, '501', ledger.getName(), base, '1');
+      seedBaselineRow(ss, '502', ledger.getName(), base, '1');
+
+      let putAttempts = 0;
+      installMockKintoneDb(db, (url, options) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          putAttempts++;
+          if (errMode === 'NETWORK_ERROR') throw new Error('Simulated timeout');
+          if (errMode === 'HTTP_500') {
+            return { getResponseCode: () => 500, getContentText: () => '{"code":"GAIA_SV01"}' };
+          }
+          return { getResponseCode: () => 200, getContentText: () => '<<<broken-json>>>' };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      });
+      try {
+        state.uiAlertResponse = 'YES';
+        const r1 = sandbox.runLedgerSyncManual({ ss });
+        assert.strictEqual(putAttempts, 1, `${errMode}: 自動再送せず1回で止まること`);
+        assert.strictEqual(r1.unverifiedCount, 2, `${errMode}: 2件がUNVERIFIED記録されること`);
+        assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('501').status, 'UNVERIFIED');
+        assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('502').status, 'UNVERIFIED');
+
+        // 501だけ実際はkintoneへ反映済み（revision=2）だった状態にし、次回同期を実行
+        db.get('501').ourDept = '脳神経内科外科';
+        db.get('501').ourDoctor = '田中淳';
+        db.get('501').revision = '2';
+        installMockKintoneDb(db);
+        state.httpRequests.length = 0;
+        state.uiAlertResponse = 'YES';
+        const r2 = sandbox.runLedgerSyncManual({ ss });
+        const putAfter = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+        assert.strictEqual(putAfter.length, 0, `${errMode}: 次回同期でUNVERIFIEDを自動再送しないこと`);
+        assert.strictEqual(r2.unverifiedResolvedCount, 1, `${errMode}: 一致した501が送信済確定・基準更新されること`);
+        assert.strictEqual(r2.heldCount, 1, `${errMode}: 不一致の502が保留へ移行すること`);
+        assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('501').status, '同期済');
+        assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('501').revision, '2');
+        assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('502').status, '保留');
+      } finally {
+        resetKintoneMockHandlers();
+      }
+    });
+
+    recordPass(
+      '台帳同期⑤ UNVERIFIED（通信エラー・5xx・応答解析失敗の非再送＆次回kintone再読取による自動確定/保留分岐）',
+      '通信エラー・5xx・JSON解析失敗はいずれもUNVERIFIEDとして非再送記録され、次回同期でkintoneを読み直して一致なら基準更新・不一致なら保留となること'
+    );
+  }
+
+  // ⑥ 基準作成（一致のみYES登録・不一致非登録＆プレビュー残存・NO/UI不可非登録・既存基準非上書き）＆並び替え・ID重複/不正・応答$revision欠如補完
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    // 601: 基準未作成かつ一致 → YES で基準登録
+    // 602: 基準未作成かつ不一致 → 未登録のままプレビューへ残す
+    // 603: 既存基準あり → 上書きしない
+    // 604: 同一IDが2行重複 → 要確認
+    // abc: ID不正 → 要確認
+    ledger.getRange(2, 1, 6, 19).setValues([
+      makeLedgerRow('601', { ourDept: '内科', ourDoctor: '大江健介', remarks: '一致メモ' }),
+      makeLedgerRow('602', { ourDept: '内科', ourDoctor: '田中淳', remarks: '不一致メモ' }),
+      makeLedgerRow('603', { ourDept: '内科', ourDoctor: '大江健介', remarks: '既存基準保持' }),
+      makeLedgerRow('604', { ourDept: '内科', ourDoctor: '大江健介' }),
+      makeLedgerRow('604', { ourDept: '内科', ourDoctor: '村山賢一郎' }),
+      makeLedgerRow('abc', { ourDept: '内科', ourDoctor: '大江健介' }),
+    ]);
+
+    const db = new Map([
+      ['601', { revision: '7', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '一致メモ' }],
+      ['602', { revision: '3', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: 'kintone側メモ' }],
+      ['603', { revision: '5', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '旧基準メモ' }],
+      ['604', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' }],
+    ]);
+    seedBaselineRow(ss, '603', ledger.getName(), { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '旧基準メモ' }, '5');
+
+    installMockKintoneDb(db);
+    try {
+      // NO・UI不可では登録されないこと
+      state.uiAlertResponse = 'NO';
+      const noRes = sandbox.createLedgerSyncBaselineManual({ ss });
+      assert.strictEqual(noRes.created, false);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.has('601'), false, 'NO時は基準登録しないこと');
+
+      state.uiUnavailable = true;
+      try {
+        const uiRes = sandbox.createLedgerSyncBaselineManual({ ss });
+        assert.strictEqual(uiRes.created, false);
+        assert.strictEqual(uiRes.reason, 'UI_UNAVAILABLE');
+      } finally {
+        state.uiUnavailable = false;
+      }
+
+      // YES で 601 のみ登録され、602 は未登録のままプレビューへ残り、603 は上書きされないこと
+      state.uiAlertResponse = 'YES';
+      const yesRes = sandbox.createLedgerSyncBaselineManual({ ss });
+      assert.strictEqual(yesRes.created, true);
+      assert.strictEqual(yesRes.createdCount, 1);
+      assert.strictEqual(yesRes.mismatchCount, 1);
+      const metaAfter = sandbox.readSyncMetaState(ss).metaMap;
+      assert.strictEqual(metaAfter.get('601').revision, '7');
+      assert.strictEqual(metaAfter.has('602'), false, '不一致行602は登録されないこと');
+      assert.strictEqual(metaAfter.get('603').remarks, '旧基準メモ', '既存基準603は上書きされないこと');
+      assert.strictEqual(metaAfter.has('604'), false, 'ID重複604は登録されないこと');
+
+      const previewSheet = ss.getSheetByName(SH.SYNC_PREVIEW);
+      const prevVals = previewSheet.getRange(2, 1, previewSheet.getLastRow() - 1, 6).getValues();
+      assert(prevVals.some((r) => r[2] === '602' && r[4] === '基準未作成（不一致→要確認）'), '不一致行602がプレビューに残ること');
+      assert(prevVals.filter((r) => r[2] === '604' && r[4].includes('要確認')).length === 2, 'ID重複604が要確認になること');
+      assert(prevVals.some((r) => r[2] === 'abc' && r[4].includes('要確認')), 'ID不正abcが要確認になること');
+
+      const auditSheet = ss.getSheetByName(SH.AUDIT_LOG);
+      const auditVals = auditSheet.getRange(2, 1, auditSheet.getLastRow() - 1, 5).getValues();
+      assert(auditVals.some((r) => r[1] === '601' && r[3] === '基準作成' && r[4] === '手動'), '601の基準作成が監査ログに記録されること');
+
+      // 台帳の行順を並び替えても（601を2行目から4行目へ移動）A列IDで正しく対応し、PUT応答に$revisionが欠けても再取得で補完されること
+      const row601Moved = makeLedgerRow('601', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '一致メモ' });
+      const row602Moved = makeLedgerRow('602', { ourDept: '内科', ourDoctor: '田中淳', remarks: '不一致メモ' });
+      ledger.getRange(2, 1, 2, 19).setValues([row602Moved, row601Moved]); // 601が3行目へ移動
+      installMockKintoneDb(db, (url, options, parsedPayload, map) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          parsedPayload.records.forEach((item) => {
+            const cur = map.get(String(item.id));
+            if (item.record[fc.OUR_DEPT]) cur.ourDept = item.record[fc.OUR_DEPT].value;
+            if (item.record[fc.OUR_DOCTOR]) cur.ourDoctor = item.record[fc.OUR_DOCTOR].value;
+            if (item.record[fc.REMARKS]) cur.remarks = item.record[fc.REMARKS].value;
+            cur.revision = '8';
+          });
+          // 意図的に revision を含めない応答を返して GET 再取得補完を検証
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: [{ id: '601' }] }) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      });
+      state.uiAlertResponse = 'YES';
+      const syncMoved = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(syncMoved.syncedCount, 2, '行順入替後もA列IDで601および既存基準変更行603の計2件が正しく同期されること');
+      assert.strictEqual(db.get('601').ourDoctor, '田中淳', '3行目へ移動した601の担当医師がkintoneへ反映されること');
+      assert.strictEqual(db.get('603').remarks, '既存基準保持', '既存基準の603も正常同期されること');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('601').revision, '8', '応答に$revision欠如時も再取得でrevision=8が補完されること');
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期⑥ 基準作成（一致のみYES登録・不一致非登録＆プレビュー残存・NO/UI不可非登録・既存基準非上書き）＆並び替え・ID重複/不正',
+      '一致行のみYESで基準登録＋監査ログ記録され、不一致・NO・UI不可・ID重複/不正は安全に保護され、台帳行順が変わってもA列IDで正確に同期されること'
+    );
+  }
+
+  // ⑦ 監査ログ・プレビューの値非記載＆プレビュー非書込・非表示メタ・保留A列薄黄色/メモ付与＆解消時復元＆既存メモ/背景保護
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const secretDoctor = '村山賢一郎';
+    const secretRemarks = 'ダミー秘匿備考XYZ999';
+    const secretPatient = 'ダミー秘匿患者ZZZ';
+    // 701: A列クリーン・kintone側変更で保留 → 薄黄色＋理由メモ付与 → 解消後に元へ戻る
+    // 702: A列に既存のユーザーメモあり・kintone側変更で保留 → 既存メモを上書きしない
+    // 703: A列に既存のユーザー背景色あり・kintone側変更で保留 → 既存背景色を上書きしない
+    ledger.getRange(2, 1, 3, 19).setValues([
+      makeLedgerRow('701', { patientName: secretPatient, ourDept: '内科', ourDoctor: '大江健介', remarks: secretRemarks }),
+      makeLedgerRow('702', { patientName: 'ダミー既存メモ患者', ourDept: '内科', ourDoctor: '大江健介', remarks: secretRemarks }),
+      makeLedgerRow('703', { patientName: 'ダミー既存背景患者', ourDept: '内科', ourDoctor: '大江健介', remarks: secretRemarks }),
+    ]);
+    ledger.getRange(3, 1).setNote('職員の手書きメモ702');
+    ledger.getRange(4, 1).setBackground('#D9EAD3');
+
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: secretRemarks };
+    const db = new Map([
+      ['701', { revision: '2', ourDept: '内科', ourDoctor: secretDoctor, replyStatus: RS.UNCREATED, remarks: secretRemarks }],
+      ['702', { revision: '2', ourDept: '内科', ourDoctor: secretDoctor, replyStatus: RS.UNCREATED, remarks: secretRemarks }],
+      ['703', { revision: '2', ourDept: '内科', ourDoctor: secretDoctor, replyStatus: RS.UNCREATED, remarks: secretRemarks }],
+    ]);
+    ['701', '702', '703'].forEach((id) => seedBaselineRow(ss, id, ledger.getName(), base, '1'));
+
+    installMockKintoneDb(db);
+    try {
+      state.logs.length = 0;
+      state.uiAlerts = [];
+      ss.toasts.length = 0;
+      state.uiAlertResponse = 'OK';
+      sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(ss.getSheetByName(SH.SYNC_META).isSheetHidden(), true, '🔒 同期メタが非表示であること');
+
+      state.uiAlertResponse = 'YES';
+      sandbox.runLedgerSyncManual({ ss });
+
+      // 701: 薄黄色＆[台帳同期保留]メモが付与されていること
+      assert.strictEqual(ledger.getRange(2, 1).getBackground(), '#FFF2CC', '保留行701のA列に薄黄色が付くこと');
+      assert(ledger.getRange(2, 1).getNote().startsWith('[台帳同期保留] '), '保留行701のA列に理由メモが付くこと');
+      // 702: 既存ユーザーメモが上書きされていないこと
+      assert.strictEqual(ledger.getRange(3, 1).getNote(), '職員の手書きメモ702', '既存メモがあるA列を上書きしないこと');
+      assert.strictEqual(ledger.getRange(3, 1).getBackground(), '', '既存メモがあるA列の背景色を変えないこと');
+      // 703: 既存ユーザー背景色が上書きされていないこと
+      assert.strictEqual(ledger.getRange(4, 1).getBackground(), '#D9EAD3', '既存背景色があるA列を上書きしないこと');
+      assert.strictEqual(ledger.getRange(4, 1).getNote(), '', '既存背景色があるA列へメモを上書きしないこと');
+
+      // プレビュー・監査ログ・A列メモ・ログ・alert・toast に値・PHIが一切出ないこと
+      const previewText = JSON.stringify(ss.getSheetByName(SH.SYNC_PREVIEW).getRange(1, 1, ss.getSheetByName(SH.SYNC_PREVIEW).getLastRow(), 6).getValues());
+      const auditText = JSON.stringify(ss.getSheetByName(SH.AUDIT_LOG).getRange(1, 1, ss.getSheetByName(SH.AUDIT_LOG).getLastRow(), 5).getValues());
+      const allSurfaces = [
+        previewText,
+        auditText,
+        ledger.getRange(2, 1).getNote(),
+        ...state.logs,
+        ...state.uiAlerts.map((a) => a.prompt),
+        ...ss.toasts.map((t) => t.msg),
+      ].join('\n');
+      [secretDoctor, secretRemarks, secretPatient, '大江健介'].forEach((val) => {
+        assert(!allSurfaces.includes(val), `プレビュー・監査ログ・メモ・通知に値「${val}」が含まれないこと`);
+      });
+
+      // 保留解消（701・702・703とも台帳側をkintone側と一致させる）→ 701だけ同期付与の薄黄色/メモが元に戻り、702/703の既存装飾はそのまま維持
+      ledger.getRange(2, 13).setValue(secretDoctor);
+      ledger.getRange(3, 13).setValue(secretDoctor);
+      ledger.getRange(4, 13).setValue(secretDoctor);
+      state.uiAlertResponse = 'YES';
+      sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(ledger.getRange(2, 1).getNote(), '', '保留解消で同期付与メモがクリアされること');
+      assert.strictEqual(ledger.getRange(2, 1).getBackground(), '', '保留解消で同期付与の薄黄色がクリアされること');
+      assert.strictEqual(ledger.getRange(3, 1).getNote(), '職員の手書きメモ702', '保留解消時も既存ユーザーメモを消さないこと');
+      assert.strictEqual(ledger.getRange(4, 1).getBackground(), '#D9EAD3', '保留解消時も既存ユーザー背景色を消さないこと');
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期⑦ 監査ログ・プレビューの値非記載・非表示メタ・保留A列薄黄色/メモ付与＆解消時復元＆既存メモ/背景保護',
+      'プレビュー・監査ログ・A列メモ・通知に値やPHIが一切出力されず、🔒 同期メタは非表示で、保留時A列警告が既存メモ/背景を保護しつつ解消時に同期付与分だけ復元されること'
+    );
+  }
+
+  // ⑧ 項目定義チェック（一致/不一致・403権限不足非停止・レコード非読取）・過去移行除外・ヘルスチェック不変・メニュー＆マニュアル＆appsscript不変
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+
+    // (a) 項目定義チェック: 一致/不一致表示・レコード非読取
+    const mockProps = {
+      [fc.OUR_DEPT]: { type: 'DROP_DOWN', options: Object.fromEntries(santeConfig.KINTONE.OUR_DEPT_OPTIONS.map((v) => [v, { label: v }])) },
+      [fc.OUR_DOCTOR]: { type: 'DROP_DOWN', options: { 溝上泰一朗: { label: '溝上泰一朗' } } }, // 意図的に不足させる
+      [fc.REPLY_STATUS]: { type: 'DROP_DOWN', options: { 未作成: {}, '作成・送付完了': {}, '返書不要（医師判断）': {}, 対象外: {} } },
+      [fc.REMARKS]: { type: 'MULTI_LINE_TEXT' },
+      [fc.VISIT_DATE]: { type: 'DATE' },
+      [fc.PATIENT_ID]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.PATIENT_NAME]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.PHASE]: { type: 'DROP_DOWN', options: Object.fromEntries(Object.values(santeConfig.PHASES).map((v) => [v, { label: v }])) },
+      [fc.DIRECTION]: { type: 'DROP_DOWN', options: Object.fromEntries(Object.values(santeConfig.PHASES).map((v) => [v, { label: v }])) },
+      [fc.VISIT_TYPE]: { type: 'DROP_DOWN', options: { 外来: {}, 入院: {}, 検査: {} } },
+      [fc.LOOKUP_KEY]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.FACILITY_NAME]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.FACILITY_DEPT]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.REFERRAL_DEPT]: { type: 'DROP_DOWN', options: Object.fromEntries(santeConfig.KINTONE.REFERRAL_DEPT_OPTIONS.map((v) => [v, { label: v }])) },
+      [fc.FACILITY_DOCTOR]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.REPLY_DATE]: { type: 'DATE' },
+      [fc.FIRST_REPORT_URL]: { type: 'LINK' },
+      [fc.FAX_STATUS]: { type: 'DROP_DOWN', options: { 未送信: {}, 送信完了: {}, 不要: {} } },
+    };
+    state.kintoneFormFieldsHandler = () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ properties: mockProps, revision: '10' }),
+    });
+    try {
+      state.httpRequests.length = 0;
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'OK';
+      const checkOk = sandbox.checkKintoneFormFieldsManual({ ss });
+      assert.strictEqual(checkOk.ok, true);
+      assert.strictEqual(checkOk.matchedCount, 17);
+      assert.strictEqual(checkOk.mismatchedCount, 1);
+      assert(checkOk.reportText.includes(fc.OUR_DOCTOR) && checkOk.reportText.includes('編集権限は最初の手動同期で確かめてください'));
+      assert(
+        state.httpRequests.every((r) => r.url.includes('/k/v1/app/form/fields.json')),
+        '項目定義チェックはレコード取得(/k/v1/records.json)を一切呼ばないこと'
+      );
+
+      // (b) 403 権限不足時に例外停止せず案内表示すること
+      state.kintoneFormFieldsHandler = () => ({
+        getResponseCode: () => 403,
+        getContentText: () => JSON.stringify({ code: 'CB_NO02', message: 'No privilege' }),
+      });
+      state.uiAlerts = [];
+      const check403 = sandbox.checkKintoneFormFieldsManual({ ss });
+      assert.strictEqual(check403.ok, false);
+      assert.strictEqual(check403.permissionDenied, true);
+      assert(check403.reportText.includes('項目定義を読む権限がない可能性があります'));
+      assert(check403.reportText.includes('編集権限は最初の手動同期で確かめてください'));
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    // (c) 3つの新シート: A1:D5に「来院日」なし・過去データ移行除外（汚染時も除外）・ヘルスチェック不変
+    const metaSheet = sandbox.getOrCreateSyncMetaSheet(ss);
+    const prevSheet = sandbox.writeSyncPreviewSheet(ss, []);
+    sandbox.appendSyncAuditLogRows(ss, [{ timestamp: '2026-10-01 09:00:00', recordId: '1', fieldCodes: fc.OUR_DOCTOR, operation: '基準作成', method: '手動' }]);
+    const auditSheet = ss.getSheetByName(SH.AUDIT_LOG);
+    [metaSheet, prevSheet, auditSheet].forEach((sh) => {
+      assert.strictEqual(sandbox.isExcludedFromPastMigration(sh.getName()), true, `${sh.getName()}が過去移行除外対象であること`);
+      const top = sh.getRange(1, 1, 5, 4).getValues();
+      top.forEach((row) => row.forEach((v) => assert(!String(v || '').includes('来院日'), `${sh.getName()}のA1:D5に来院日がないこと`)));
+    });
+
+    // ヘルスチェック: 3新シートがあってもなくても同一の ✅ 正常（全項目クリア）であること
+    const savedProps = { ...state.props };
+    const savedTriggers = (state.triggers || []).slice();
+    try {
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic.cybozu.com',
+        KINTONE_APP_ID: '195',
+        KINTONE_MASTER_APP_ID: '175',
+        KINTONE_API_TOKEN: 'dummy-token-195',
+        KINTONE_API_TOKEN_MASTER: 'dummy-token-175',
+        REPORT_TEMPLATE_DOC_ID: 'dummy-tpl-001',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-001',
+        SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T000/B000/DUMMY',
+        LW_CLIENT_ID: 'dummy-lw-id',
+        LW_CLIENT_SECRET: 'dummy-lw-sec',
+        LW_SERVICE_ACCOUNT: 'dummy@example.com',
+        LW_PRIVATE_KEY: 'dummy-key',
+        LW_BOT_ID: '12345',
+        LW_REMINDER_TARGET_ID: 'dummy-channel',
+      };
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+      const ssHealth = new MockSpreadsheet();
+      state.activeSpreadsheet = ssHealth;
+      sandbox.setupAllSheets();
+      const hcBefore = sandbox.runSystemHealthCheck(ssHealth);
+      assert.strictEqual(hcBefore.ok, true);
+      assert(hcBefore.reportText.includes('✅ 正常（全項目クリア）'));
+
+      sandbox.getOrCreateSyncMetaSheet(ssHealth);
+      sandbox.writeSyncPreviewSheet(ssHealth, []);
+      sandbox.appendSyncAuditLogRows(ssHealth, [{ timestamp: '2026-10-01 09:00:00', recordId: '1', fieldCodes: fc.OUR_DOCTOR, operation: '基準作成', method: '手動' }]);
+      const hcAfter = sandbox.runSystemHealthCheck(ssHealth);
+      assert.strictEqual(hcAfter.ok, true);
+      assert.strictEqual(hcAfter.reportText, hcBefore.reportText, '新3シート追加後もヘルスチェック結果が完全一致すること');
+    } finally {
+      state.props = savedProps;
+      state.triggers = savedTriggers;
+    }
+
+    // (d) onOpen 新サブメニュー4項目順厳密一致＆マニュアル新章記載確認
+    state.menuEntries = [];
+    state.menuItems = [];
+    state.subMenus = [];
+    sandbox.onOpen();
+    assert.deepStrictEqual(
+      state.menuEntries.filter((e) => e.menu === '🔄 台帳→kintone同期'),
+      [
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '🔍 kintone項目定義チェック（読み取り専用）', fnName: 'checkKintoneFormFieldsManual' },
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '👀 台帳→kintone差分プレビュー（書き込みなし）', fnName: 'previewLedgerSyncManual' },
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '📌 同期の基準を作成（一致した行のみ）', fnName: 'createLedgerSyncBaselineManual' },
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '🔄 台帳の修正をkintoneへ同期（担当医・返書ステータス・備考）', fnName: 'runLedgerSyncManual' },
+      ],
+      '新サブメニュー「🔄 台帳→kintone同期」の4項目と順序・関数名が完全一致すること'
+    );
+    const manualText = ss
+      .getSheetByName(SH.MANUAL)
+      .getRange(1, 1, ss.getSheetByName(SH.MANUAL).getLastRow(), 2)
+      .getValues()
+      .map((r) => `${r[0]}\t${r[1]}`)
+      .join('\n');
+    [
+      'c0516aa',
+      'C・D・E・G・H・I・J・K・O・Q列',
+      '作成・送付完了',
+      '薄黄色',
+      '夜間の自動実行',
+      '非表示の管理用シート',
+      '表示・共有しないでください',
+    ].forEach((kw) => assert(manualText.includes(kw), `マニュアルに必須記載「${kw}」が含まれること`));
+
+    recordPass(
+      '台帳同期⑧ 項目定義チェック（一致/不一致・403非停止・レコード非読取）・過去移行除外・ヘルスチェック不変・新メニュー＆マニュアル一致',
+      '項目定義チェックがレコードを読まず403も安全案内し、新3シートはA1:D5来院日不在＆過去移行除外＆ヘルスチェック不変で、新サブメニュー4項目とマニュアル記載が完全一致すること'
+    );
+  }
+
+  // ⑨ UNVERIFIED由来の保留が3回目・4回目の手動同期でも送信されず、4項目一致で基準更新＋保留解消後に通常同期へ戻ること
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    // 初期状態: 基準・kintone は「内科 / 大江健介」、台帳を「脳神経内科外科 / 田中淳」へ修正
+    ledger.getRange(2, 1, 1, 19).setValues([
+      makeLedgerRow('901', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '初回修正メモ' }),
+    ]);
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    const db = new Map([['901', { revision: '1', ...base }]]);
+    seedBaselineRow(ss, '901', ledger.getName(), base, '1');
+
+    // 1回目: PUT が 500 を返す → UNVERIFIED
+    let putCount = 0;
+    installMockKintoneDb(db, (url, options) => {
+      if (String((options && options.method) || '').toLowerCase() === 'put') {
+        putCount++;
+        return { getResponseCode: () => 500, getContentText: () => '{"code":"GAIA_SV01"}' };
+      }
+      return { getResponseCode: () => 200, getContentText: () => '{}' };
+    });
+    try {
+      state.uiAlertResponse = 'YES';
+      const r1 = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(putCount, 1, '1回目同期でPUTが1回試行されること');
+      assert.strictEqual(r1.unverifiedCount, 1, '5xx応答でUNVERIFIEDが1件記録されること');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').status, 'UNVERIFIED');
+
+      // 2回目: kintone を読み直し台帳と不一致 → UNVERIFIED由来の保留へ移行（PUT=0）
+      installMockKintoneDb(db);
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const r2 = sandbox.runLedgerSyncManual({ ss });
+      const puts2 = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(puts2.length, 0, '2回目同期でPUTが0件であること');
+      assert.strictEqual(r2.heldCount, 1);
+      const metaAfter2 = sandbox.readSyncMetaState(ss).metaMap.get('901');
+      assert.strictEqual(metaAfter2.status, '保留');
+      assert.strictEqual(metaAfter2.holdReason, '送信結果未確認（要確認）');
+
+      // プレビュー確認: 送信予定ではなく保留分類（ルール保留）として表示されること
+      state.uiAlertResponse = 'OK';
+      const prevHeld = sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(prevHeld.counts['送信予定'], 0, 'UNVERIFIED由来保留行がプレビューで送信予定にならないこと');
+      assert.strictEqual(prevHeld.counts['ルール保留（要確認）'], 1, 'UNVERIFIED由来保留行がプレビューでルール保留になること');
+      const prevSh = ss.getSheetByName(SH.SYNC_PREVIEW);
+      const prevRow2 = prevSh.getRange(2, 1, 1, 6).getValues()[0];
+      assert.strictEqual(prevRow2[4], 'ルール保留（要確認）');
+      assert.strictEqual(prevRow2[5], '送信結果未確認（要確認）');
+
+      // 3回目手動同期: PUT=0 のまま保留維持
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const r3 = sandbox.runLedgerSyncManual({ ss });
+      const puts3 = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(puts3.length, 0, '3回目同期でもPUTが0件のままであること');
+      assert.strictEqual(r3.syncedCount, 0);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').status, '保留');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').holdReason, '送信結果未確認（要確認）');
+
+      // 4回目手動同期（台帳を別の不一致値に変えても同様）: PUT=0 のまま保留維持
+      ledger.getRange(2, 18).setValue('別の不一致メモ');
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const r4 = sandbox.runLedgerSyncManual({ ss });
+      const puts4 = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(puts4.length, 0, '4回目同期でもPUTが0件のままであること');
+      assert.strictEqual(r4.syncedCount, 0);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').status, '保留');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').holdReason, '送信結果未確認（要確認）');
+
+      // 人が確認し、台帳を kintone と同じ値へそろえる
+      ledger.getRange(2, 12).setValue('内科');
+      ledger.getRange(2, 13).setValue('大江健介');
+      ledger.getRange(2, 18).setValue('');
+
+      // プレビューでは基準更新の候補になり、メタ・監査ログには書き込まないこと
+      const auditCountBeforePrev = ss.getSheetByName(SH.AUDIT_LOG).getLastRow();
+      state.uiAlertResponse = 'OK';
+      const prevAligned = sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(prevAligned.counts['基準更新の候補'], 1, '4項目一致後にプレビューで基準更新の候補になること');
+      assert.strictEqual(prevAligned.counts['送信予定'], 0);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').status, '保留', 'プレビューでは保留を書き換えないこと');
+      assert.strictEqual(ss.getSheetByName(SH.AUDIT_LOG).getLastRow(), auditCountBeforePrev, 'プレビューでは監査ログに書かないこと');
+
+      // 5回目手動同期: PUT=0 で基準更新＋保留解消 → 同期済＆A列警告解除
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const r5 = sandbox.runLedgerSyncManual({ ss });
+      const puts5 = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(puts5.length, 0, '保留解消時はPUTを送らず基準更新のみ行うこと');
+      assert.strictEqual(r5.baselineUpdatedCount, 1);
+      const metaAfter5 = sandbox.readSyncMetaState(ss).metaMap.get('901');
+      assert.strictEqual(metaAfter5.status, '同期済', '4項目一致後の同期で同期済へ復帰すること');
+      assert.strictEqual(metaAfter5.holdReason, '');
+      assert.strictEqual(ledger.getRange(2, 1).getNote(), '', '保留解消でA列メモがクリアされること');
+      const auditOps = ss
+        .getSheetByName(SH.AUDIT_LOG)
+        .getRange(2, 1, ss.getSheetByName(SH.AUDIT_LOG).getLastRow() - 1, 5)
+        .getValues()
+        .map((r) => r[3]);
+      assert(auditOps.includes('基準更新'), '監査ログに「基準更新」が記録されること');
+      assert(auditOps.includes('保留解消'), '監査ログに「保留解消」が記録されること');
+
+      // 保留解消後、改めて台帳側だけを変更すると通常どおり送信予定になりPUT送信できること
+      ledger.getRange(2, 12).setValue('整形外科');
+      ledger.getRange(2, 13).setValue('矢野勝巳');
+      state.uiAlertResponse = 'OK';
+      const prevNext = sandbox.previewLedgerSyncManual({ ss });
+      assert.strictEqual(prevNext.counts['送信予定'], 1, '保留解消後の台帳側変更が通常どおり送信予定になること');
+
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const r6 = sandbox.runLedgerSyncManual({ ss });
+      const puts6 = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(puts6.length, 1, '保留解消後の台帳側変更が通常どおりPUT送信されること');
+      assert.strictEqual(r6.syncedCount, 1);
+      assert.strictEqual(db.get('901').ourDoctor, '矢野勝巳');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).metaMap.get('901').status, '同期済');
+
+      // マニュアル本文にも送信結果未確認保留の説明が追記されていること
+      sandbox.setupManualSheet(ss);
+      const manualAllText = ss
+        .getSheetByName(SH.MANUAL)
+        .getRange(1, 1, ss.getSheetByName(SH.MANUAL).getLastRow(), 2)
+        .getValues()
+        .map((r) => `${r[0]}\t${r[1]}`)
+        .join('\n');
+      assert(
+        manualAllText.includes('送信結果未確認（UNVERIFIED）から保留になった行は、台帳と kintone の L・M・N・R を同じ値にそろえて基準を作り直すまで送られません'),
+        'マニュアルに送信結果未確認保留の解除条件が記載されていること'
+      );
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期⑨ UNVERIFIED由来保留の永続抑止（3回目・4回目PUTゼロ）＆4項目一致による保留解消→通常同期復帰',
+      'UNVERIFIED→保留の行がプレビューで保留分類となり3回目・4回目の手動同期でもPUT 0件を維持し、台帳とkintoneを4項目一致させた後に基準更新＋保留解消で同期済へ戻り、その後の変更が通常同期できること'
+    );
+  }
+
+  // ⑩ 基準作成のスクリプトロック排他＆確実解放・項目定義チェックのSANTE_CONFIG.PHASES(6分類)動的比較
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    ledger.getRange(2, 1, 1, 19).setValues([
+      makeLedgerRow('951', { ourDept: '内科', ourDoctor: '大江健介', remarks: '一致メモ' }),
+    ]);
+    const db = new Map([
+      ['951', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '一致メモ' }],
+    ]);
+    installMockKintoneDb(db);
+    try {
+      // (a) 基準作成: ロック取得不可時は何も書かず・外部通信もせず終了すること
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      state.uiAlertResponse = 'YES';
+      const busyRes = sandbox.createLedgerSyncBaselineManual({ ss });
+      assert.strictEqual(busyRes.created, false);
+      assert.strictEqual(busyRes.reason, 'LOCK_BUSY', '基準作成でロック取得不可時はLOCK_BUSYで終了すること');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(state.httpRequests.length, 0, 'ロック取得不可時はkintoneへアクセスしないこと');
+      assert.strictEqual(ss.getSheetByName(SH.SYNC_META), null, 'ロック取得不可時は同期メタを作成・書込しないこと');
+
+      // (b) 基準作成: ロック取得成功時はキャンセル・正常完了とも finally で必ず解放されること
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'NO';
+      const cancelRes = sandbox.createLedgerSyncBaselineManual({ ss });
+      assert.strictEqual(cancelRes.reason, 'CANCELLED');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, 'キャンセル終了でもfinallyでロック解放されること');
+
+      state.uiAlertResponse = 'YES';
+      const okRes = sandbox.createLedgerSyncBaselineManual({ ss });
+      assert.strictEqual(okRes.created, true);
+      assert.strictEqual(okRes.createdCount, 1);
+      assert.strictEqual(state.lockTryCount, 2);
+      assert.strictEqual(state.lockReleaseCount, 2, '正常完了時もfinallyでロック解放されること');
+    } finally {
+      state.lockBusy = false;
+      resetKintoneMockHandlers();
+    }
+
+    // (c) 項目定義チェック: PHASE / DIRECTION が SANTE_CONFIG.PHASES（6分類）から動的生成され、旧4択しかないkintoneでは不足2選択肢を検知すること
+    const oldFourPhaseOpts = {
+      '前方（紹介・受入）': {},
+      '後方（逆紹介・送出）': {},
+      '返書（経過・結果報告）': {},
+      'その他（介護連携・対診）': {},
+    };
+    const mockPropsFourPhase = {
+      [fc.OUR_DEPT]: { type: 'DROP_DOWN', options: Object.fromEntries(santeConfig.KINTONE.OUR_DEPT_OPTIONS.map((v) => [v, { label: v }])) },
+      [fc.OUR_DOCTOR]: { type: 'DROP_DOWN', options: Object.fromEntries(santeConfig.KINTONE.OUR_DOCTOR_OPTIONS.map((v) => [v, { label: v }])) },
+      [fc.REPLY_STATUS]: { type: 'DROP_DOWN', options: Object.fromEntries(Object.values(RS).map((v) => [v, { label: v }])) },
+      [fc.REMARKS]: { type: 'MULTI_LINE_TEXT' },
+      [fc.VISIT_DATE]: { type: 'DATE' },
+      [fc.PATIENT_ID]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.PATIENT_NAME]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.PHASE]: { type: 'DROP_DOWN', options: oldFourPhaseOpts },
+      [fc.DIRECTION]: { type: 'DROP_DOWN', options: oldFourPhaseOpts },
+      [fc.VISIT_TYPE]: { type: 'DROP_DOWN', options: Object.fromEntries(Object.values(santeConfig.VISIT_TYPES).map((v) => [v, { label: v }])) },
+      [fc.LOOKUP_KEY]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.FACILITY_NAME]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.FACILITY_DEPT]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.REFERRAL_DEPT]: { type: 'DROP_DOWN', options: Object.fromEntries(santeConfig.KINTONE.REFERRAL_DEPT_OPTIONS.map((v) => [v, { label: v }])) },
+      [fc.FACILITY_DOCTOR]: { type: 'SINGLE_LINE_TEXT' },
+      [fc.REPLY_DATE]: { type: 'DATE' },
+      [fc.FIRST_REPORT_URL]: { type: 'LINK' },
+      [fc.FAX_STATUS]: { type: 'DROP_DOWN', options: Object.fromEntries(Object.values(santeConfig.FAX_STATUS).map((v) => [v, { label: v }])) },
+    };
+    state.kintoneFormFieldsHandler = () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ properties: mockPropsFourPhase, revision: '11' }),
+    });
+    try {
+      state.uiAlertResponse = 'OK';
+      const checkRes = sandbox.checkKintoneFormFieldsManual({ ss });
+      assert.strictEqual(checkRes.ok, true);
+      assert.strictEqual(checkRes.matchedCount, 16, 'PHASE・DIRECTIONの2項目が6分類との差分で不一致になること');
+      assert.strictEqual(checkRes.mismatchedCount, 2);
+      const phaseDetail = checkRes.details.find((d) => d.fieldCode === fc.PHASE);
+      const dirDetail = checkRes.details.find((d) => d.fieldCode === fc.DIRECTION);
+      assert(phaseDetail && !phaseDetail.matched && phaseDetail.summary.includes('報告書・お手紙') && phaseDetail.summary.includes('教示依頼（照会）'));
+      assert(dirDetail && !dirDetail.matched && dirDetail.summary.includes('報告書・お手紙') && dirDetail.summary.includes('教示依頼（照会）'));
+    } finally {
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '台帳同期⑩ 基準作成のスクリプトロック排他＆確実解放・項目定義チェックのSANTE_CONFIG.PHASES(6分類)動的比較',
+      'createLedgerSyncBaselineManualがロック取得不可時に基準を書かず解放保証し、checkKintoneFormFieldsManualがSANTE_CONFIG.PHASES(6分類)から想定選択肢を動的生成して旧4択との差分を検知すること'
     );
   }
 }

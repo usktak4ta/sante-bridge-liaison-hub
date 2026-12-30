@@ -38,6 +38,15 @@ function isExcludedFromPastMigration(sheetName) {
   const manualSheetName =
     (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.MANUAL) ||
     '📖 使い方マニュアル';
+  const syncMetaSheetName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.SYNC_META) ||
+    '🔒 同期メタ';
+  const syncPreviewSheetName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.SYNC_PREVIEW) ||
+    '🔎 同期プレビュー';
+  const auditLogSheetName =
+    (SANTE_CONFIG.SHEETS && SANTE_CONFIG.SHEETS.AUDIT_LOG) ||
+    '📜 変更監査ログ';
 
   if (
     name === migrationSheetName ||
@@ -46,6 +55,9 @@ function isExcludedFromPastMigration(sheetName) {
     (SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD && name === SANTE_CONFIG.SHEETS.UNREPLIED_DASHBOARD) ||
     name === manualSheetName ||
     name.startsWith(`${manualSheetName}_旧_`) ||
+    name === syncMetaSheetName ||
+    name === syncPreviewSheetName ||
+    name === auditLogSheetName ||
     name.endsWith(SANTE_CONFIG.SHEETS.LEDGER_SUFFIX)
   ) {
     return true;
