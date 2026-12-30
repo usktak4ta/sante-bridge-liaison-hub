@@ -991,3 +991,361 @@ function fetchAllFacilityMasterRecordsFromKintone() {
 
   return allRecords;
 }
+
+// ============================================================================
+// 台帳→kintone 手動同期（L・M・N・R列）専用 kintone REST API クライアント
+// ※既存の sendKintoneRequestWithAutoRecovery とは独立させ、既存POST/返書消込に影響しない
+// ============================================================================
+
+/**
+ * kintone APIエラーレスポンスから安全なメタ情報（エラーコード・対象レコード添字・フィールドコード）だけを抽出する。
+ * レスポンス本文・トークン・患者情報（PHI）は一切返さない。
+ *
+ * @param {string} responseText
+ * @return {{errorCode: string, errorRecordIndices: Array<number>, errorFields: Array<string>}}
+ */
+function parseSafeKintoneSyncErrorMeta(responseText) {
+  let errorCode = 'UNKNOWN';
+  const indexSet = new Set();
+  const fieldSet = new Set();
+  if (!responseText) {
+    return { errorCode: errorCode, errorRecordIndices: [], errorFields: [] };
+  }
+  try {
+    const parsed = JSON.parse(responseText);
+    if (parsed && parsed.code) {
+      errorCode = String(parsed.code);
+    }
+    if (parsed && parsed.errors && typeof parsed.errors === 'object') {
+      Object.keys(parsed.errors).forEach((errKey) => {
+        const idxMatch = errKey.match(/^records\[(\d+)\]/);
+        if (idxMatch) {
+          indexSet.add(parseInt(idxMatch[1], 10));
+        }
+        const fieldMatch = errKey.match(/^records?(?:\[\d+\])?\.([^.]+)(?:\.value)?$/);
+        if (fieldMatch && fieldMatch[1]) {
+          fieldSet.add(String(fieldMatch[1]).trim());
+        }
+      });
+    }
+  } catch (_) {
+    // 解析不能なレスポンス本文は出力しない
+  }
+  return {
+    errorCode: errorCode,
+    errorRecordIndices: Array.from(indexSet).sort((a, b) => a - b),
+    errorFields: Array.from(fieldSet),
+  };
+}
+
+/**
+ * App 195 の指定レコードID群について、$id・$revision・L・M・N・R の4項目だけを最大100件ずつ読み取る。
+ * 取得失敗時は HTTPステータスとエラーコードのみを含む例外を投げる（トークン・本文・PHI 非出力）。
+ *
+ * @param {Array<string>} recordIds 数値文字列ID配列
+ * @return {Map<string, {id: string, revision: string, ourDept: string, ourDoctor: string, replyStatus: string, remarks: string}>}
+ */
+function fetchAppBRecordsByIdsFromKintone(recordIds) {
+  const resultMap = new Map();
+  const validIds = Array.from(
+    new Set(
+      (recordIds || [])
+        .map((id) => String(id !== undefined && id !== null ? id : '').trim())
+        .filter((id) => /^\d+$/.test(id))
+    )
+  );
+  if (validIds.length === 0) {
+    return resultMap;
+  }
+
+  const ctx = getKintoneRequestContext();
+  const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
+  const requiredFields = ['$id', '$revision', fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS];
+  const fieldsQuery = requiredFields
+    .map((code, idx) => `fields[${idx}]=${encodeURIComponent(code)}`)
+    .join('&');
+  const batchSize = Math.min(SANTE_CONFIG.KINTONE.BATCH_LIMIT || 100, 100);
+
+  for (let i = 0; i < validIds.length; i += batchSize) {
+    const chunkIds = validIds.slice(i, i + batchSize);
+    const idListLiteral = chunkIds.map((id) => `"${id}"`).join(',');
+    const queryStr = `$id in (${idListLiteral}) limit ${chunkIds.length}`;
+    const url =
+      `${ctx.baseUrl}?app=${encodeURIComponent(ctx.appId)}` +
+      `&${fieldsQuery}` +
+      `&query=${encodeURIComponent(queryStr)}`;
+
+    let response;
+    try {
+      response = UrlFetchApp.fetch(url, {
+        method: 'get',
+        headers: ctx.headers,
+        muteHttpExceptions: true,
+      });
+    } catch (_) {
+      const err = new Error('kintone レコード取得中にネットワークエラーが発生しました (HTTP 0, code: NETWORK_ERROR)');
+      err.httpStatus = 0;
+      err.errorCode = 'NETWORK_ERROR';
+      throw err;
+    }
+
+    const statusCode = response.getResponseCode();
+    const responseText = response.getContentText();
+    if (statusCode < 200 || statusCode >= 300) {
+      const meta = parseSafeKintoneSyncErrorMeta(responseText);
+      const err = new Error(`kintone レコード取得APIエラー (HTTP ${statusCode}, code: ${meta.errorCode})`);
+      err.httpStatus = statusCode;
+      err.errorCode = meta.errorCode;
+      throw err;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch (_) {
+      const err = new Error(`kintone レコード取得APIのレスポンス解析に失敗しました (HTTP ${statusCode}, code: PARSE_ERROR)`);
+      err.httpStatus = statusCode;
+      err.errorCode = 'PARSE_ERROR';
+      throw err;
+    }
+
+    const records = parsed && Array.isArray(parsed.records) ? parsed.records : [];
+    records.forEach((rawRec) => {
+      const idStr = extractKintoneFieldValue(rawRec, '$id');
+      if (!idStr) return;
+      resultMap.set(idStr, {
+        id: idStr,
+        revision: extractKintoneFieldValue(rawRec, '$revision'),
+        ourDept: extractKintoneFieldValue(rawRec, fc.OUR_DEPT),
+        ourDoctor: extractKintoneFieldValue(rawRec, fc.OUR_DOCTOR),
+        replyStatus: extractKintoneFieldValue(rawRec, fc.REPLY_STATUS),
+        remarks: extractKintoneFieldValue(rawRec, fc.REMARKS),
+      });
+    });
+  }
+
+  return resultMap;
+}
+
+/**
+ * 台帳→kintone 手動同期専用の PUT /k/v1/records.json 送信処理（最大100件）。
+ * 既存の Auto-Recovery は使用せず、エラー時に項目を外して再送したり1件ずつ自動再送したりしない。
+ *
+ * @param {Array<{id: string, revision: string, record: Object}>} recordsPayload
+ * @return {{
+ *   ok: boolean,
+ *   outcomeType: 'OK'|'CONFLICT'|'OPTION_ERROR'|'SEND_ERROR'|'UNVERIFIED',
+ *   httpStatus: number,
+ *   errorCode: string,
+ *   records: Array<{id: string, revision: string}>,
+ *   errorRecordIndices: Array<number>,
+ *   errorFields: Array<string>
+ * }}
+ */
+function putLedgerSyncRecordsToKintone(recordsPayload) {
+  if (!Array.isArray(recordsPayload) || recordsPayload.length === 0) {
+    return {
+      ok: true,
+      outcomeType: 'OK',
+      httpStatus: 200,
+      errorCode: '',
+      records: [],
+      errorRecordIndices: [],
+      errorFields: [],
+    };
+  }
+
+  const ctx = getKintoneRequestContext();
+  const body = {
+    app: Number(ctx.appId) || ctx.appId,
+    records: recordsPayload,
+  };
+
+  let response;
+  try {
+    response = UrlFetchApp.fetch(ctx.baseUrl, {
+      method: 'put',
+      contentType: 'application/json',
+      headers: ctx.headers,
+      payload: JSON.stringify(body),
+      muteHttpExceptions: true,
+    });
+  } catch (_) {
+    return {
+      ok: false,
+      outcomeType: 'UNVERIFIED',
+      httpStatus: 0,
+      errorCode: 'NETWORK_ERROR',
+      records: [],
+      errorRecordIndices: [],
+      errorFields: [],
+    };
+  }
+
+  const statusCode = response.getResponseCode();
+  const responseText = response.getContentText();
+
+  if (statusCode >= 200 && statusCode < 300) {
+    try {
+      const parsed = JSON.parse(responseText);
+      const returnedRecords = parsed && Array.isArray(parsed.records) ? parsed.records : [];
+      return {
+        ok: true,
+        outcomeType: 'OK',
+        httpStatus: statusCode,
+        errorCode: '',
+        records: returnedRecords,
+        errorRecordIndices: [],
+        errorFields: [],
+      };
+    } catch (_) {
+      return {
+        ok: false,
+        outcomeType: 'UNVERIFIED',
+        httpStatus: statusCode,
+        errorCode: 'PARSE_ERROR',
+        records: [],
+        errorRecordIndices: [],
+        errorFields: [],
+      };
+    }
+  }
+
+  const meta = parseSafeKintoneSyncErrorMeta(responseText);
+  if (statusCode >= 500) {
+    return {
+      ok: false,
+      outcomeType: 'UNVERIFIED',
+      httpStatus: statusCode,
+      errorCode: meta.errorCode || 'SERVER_ERROR',
+      records: [],
+      errorRecordIndices: [],
+      errorFields: meta.errorFields,
+    };
+  }
+
+  if (statusCode === 409 || meta.errorCode === 'GAIA_CO02') {
+    return {
+      ok: false,
+      outcomeType: 'CONFLICT',
+      httpStatus: statusCode,
+      errorCode: meta.errorCode || 'CONFLICT',
+      records: [],
+      errorRecordIndices: meta.errorRecordIndices,
+      errorFields: meta.errorFields,
+    };
+  }
+
+  const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
+  const optionFieldCodes = new Set([fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS]);
+  const isOptionError =
+    meta.errorCode === 'GAIA_FO01' ||
+    (meta.errorCode === 'CB_VA01' && meta.errorFields.some((f) => optionFieldCodes.has(f)));
+
+  return {
+    ok: false,
+    outcomeType: isOptionError ? 'OPTION_ERROR' : 'SEND_ERROR',
+    httpStatus: statusCode,
+    errorCode: meta.errorCode || 'CLIENT_ERROR',
+    records: [],
+    errorRecordIndices: meta.errorRecordIndices,
+    errorFields: meta.errorFields,
+  };
+}
+
+/**
+ * App 195 のフォーム項目定義のみを読み取り専用で取得する（GET /k/v1/app/form/fields.json）。
+ * レコードは一切読み取らない。403等の権限エラー時も例外停止せず結果を返す。
+ *
+ * @return {{
+ *   ok: boolean,
+ *   permissionDenied: boolean,
+ *   httpStatus: number,
+ *   errorCode: string,
+ *   appId: string,
+ *   properties: Object<string, Object>
+ * }}
+ */
+function fetchAppBFormFieldsFromKintone() {
+  const secret = getSecretConfig();
+  if (!secret.kintoneDomain) {
+    throw new Error('スクリプトプロパティ「KINTONE_DOMAIN」が設定されていません。');
+  }
+  if (!secret.kintoneApiToken) {
+    throw new Error('スクリプトプロパティ「KINTONE_API_TOKEN」が設定されていません。');
+  }
+  const cleanDomain = secret.kintoneDomain
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  const appId = secret.kintoneAppId || SANTE_CONFIG.KINTONE.DEFAULT_APP_ID;
+  const url = `https://${cleanDomain}/k/v1/app/form/fields.json?app=${encodeURIComponent(appId)}`;
+
+  let response;
+  try {
+    response = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: {
+        'X-Cybozu-API-Token': secret.kintoneApiToken,
+      },
+      muteHttpExceptions: true,
+    });
+  } catch (_) {
+    return {
+      ok: false,
+      permissionDenied: false,
+      httpStatus: 0,
+      errorCode: 'NETWORK_ERROR',
+      appId: appId,
+      properties: {},
+    };
+  }
+
+  const statusCode = response.getResponseCode();
+  const responseText = response.getContentText();
+
+  if (statusCode === 403) {
+    const meta = parseSafeKintoneSyncErrorMeta(responseText);
+    return {
+      ok: false,
+      permissionDenied: true,
+      httpStatus: statusCode,
+      errorCode: meta.errorCode || 'FORBIDDEN',
+      appId: appId,
+      properties: {},
+    };
+  }
+
+  if (statusCode < 200 || statusCode >= 300) {
+    const meta = parseSafeKintoneSyncErrorMeta(responseText);
+    const isPermCode = meta.errorCode === 'CB_NO02' || meta.errorCode === 'GAIA_NO01';
+    return {
+      ok: false,
+      permissionDenied: isPermCode,
+      httpStatus: statusCode,
+      errorCode: meta.errorCode || 'API_ERROR',
+      appId: appId,
+      properties: {},
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(responseText);
+    return {
+      ok: true,
+      permissionDenied: false,
+      httpStatus: statusCode,
+      errorCode: '',
+      appId: appId,
+      properties: parsed && parsed.properties && typeof parsed.properties === 'object' ? parsed.properties : {},
+    };
+  } catch (_) {
+    return {
+      ok: false,
+      permissionDenied: false,
+      httpStatus: statusCode,
+      errorCode: 'PARSE_ERROR',
+      appId: appId,
+      properties: {},
+    };
+  }
+}
