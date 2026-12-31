@@ -860,17 +860,16 @@ function extractKintoneFieldValue(rec, fieldCode) {
 }
 
 /**
- * kintone 施設マスター（App ID: 175）から全件レコードを ID シーク方式でページネーション取得する
+ * kintone 施設マスター（App ID: 175）から全件レコードを $id シーク方式でページネーション取得する
  * - 認証には `KINTONE_API_TOKEN_MASTER` を使用
- * - `レコード番号 > <lastId> order by レコード番号 asc limit 500` で1,000件超にも対応
- * - `fields` クエリパラメータで必要6項目のみ取得して通信量を削減
+ * - `$id > <lastId> order by $id asc limit 500` でアプリコード有無に依存せず1,000件超にも対応
+ * - `fields` クエリパラメータで必要5項目（$id・更新用キー・施設名・住所・FAX番号）のみ取得して通信量と項目差異リスクを削減
  * - HTTPエラー時はレスポンス本文・トークンを一切漏らさず HTTPステータスとエラーコードのみで例外送出
  *
  * @return {Array<{
  *   recordId: string,
  *   lookupKey: string,
  *   officialName: string,
- *   corpName: string,
  *   address: string,
  *   faxNumber: string
  * }>}
@@ -895,7 +894,6 @@ function fetchAllFacilityMasterRecordsFromKintone() {
     fc.RECORD_ID,
     fc.LOOKUP_KEY,
     fc.OFFICIAL_NAME,
-    fc.CORP_NAME,
     fc.ADDRESS,
     fc.FAX_NUMBER,
   ];
@@ -960,9 +958,10 @@ function fetchAllFacilityMasterRecordsFromKintone() {
     let maxIdInPage = lastRecordId;
     pageRecords.forEach((rawRec) => {
       const recIdStr =
+        extractKintoneFieldValue(rawRec, '$id') ||
         extractKintoneFieldValue(rawRec, fc.RECORD_ID) ||
-        extractKintoneFieldValue(rawRec, '$id');
-      const numericId = parseInt(recIdStr, 10);
+        extractKintoneFieldValue(rawRec, 'レコード番号');
+      const numericId = /^\d+$/.test(recIdStr) ? Number(recIdStr) : NaN;
       if (!isNaN(numericId) && numericId > maxIdInPage) {
         maxIdInPage = numericId;
       }
@@ -971,7 +970,6 @@ function fetchAllFacilityMasterRecordsFromKintone() {
         recordId: recIdStr,
         lookupKey: extractKintoneFieldValue(rawRec, fc.LOOKUP_KEY),
         officialName: extractKintoneFieldValue(rawRec, fc.OFFICIAL_NAME),
-        corpName: extractKintoneFieldValue(rawRec, fc.CORP_NAME),
         address: extractKintoneFieldValue(rawRec, fc.ADDRESS),
         faxNumber: extractKintoneFieldValue(rawRec, fc.FAX_NUMBER),
       });

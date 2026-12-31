@@ -304,10 +304,10 @@ const SANTE_CONFIG = Object.freeze({
       REMARKS: '備考・連絡事項',
     },
     MASTER_FIELD_CODES: {
-      RECORD_ID: 'レコード番号',
+      RECORD_ID: '$id', // kintone組み込み数値ID（アプリコード有無・レコード番号フィールドコード名に非依存）
       LOOKUP_KEY: '更新用キー',
       OFFICIAL_NAME: '施設名',
-      CORP_NAME: '法人名・会社名',
+      CORP_NAME: '法人名・会社名', // 後方互換用定数（施設マスター取得fieldsには含めない）
       ADDRESS: '住所',
       FAX_NUMBER: 'FAX番号',
     },
@@ -2509,28 +2509,33 @@ function packAliasesToThreeColumns(aliases) {
  */
 function normalizeKintoneFacilityMasterRecord(rawRec) {
   const fc = SANTE_CONFIG.KINTONE.MASTER_FIELD_CODES;
+  const extractVal = (v) => {
+    if (v && typeof v === 'object' && Object.prototype.hasOwnProperty.call(v, 'value')) {
+      return v.value !== null && v.value !== undefined ? String(v.value).trim() : '';
+    }
+    return v !== null && v !== undefined ? String(v).trim() : '';
+  };
   const pick = (normalizedKey, kintoneFieldCode) => {
     if (!rawRec || typeof rawRec !== 'object') return '';
-    if (Object.prototype.hasOwnProperty.call(rawRec, normalizedKey)) {
-      const v = rawRec[normalizedKey];
-      return v !== null && v !== undefined ? String(v).trim() : '';
+    if (normalizedKey && Object.prototype.hasOwnProperty.call(rawRec, normalizedKey)) {
+      return extractVal(rawRec[normalizedKey]);
     }
     if (kintoneFieldCode && Object.prototype.hasOwnProperty.call(rawRec, kintoneFieldCode)) {
-      const field = rawRec[kintoneFieldCode];
-      if (field && typeof field === 'object' && Object.prototype.hasOwnProperty.call(field, 'value')) {
-        return field.value !== null && field.value !== undefined ? String(field.value).trim() : '';
-      }
-      return field !== null && field !== undefined ? String(field).trim() : '';
+      return extractVal(rawRec[kintoneFieldCode]);
     }
     return '';
   };
 
-  const recordId = pick('recordId', fc.RECORD_ID) || pick('$id', '$id');
-  const parsedNum = parseInt(recordId, 10);
+  // kintone の数値システムID（$id）を最優先で取得し、アプリコード付きレコード番号（例: FAC-501）に依存しない
+  const recordId =
+    pick(null, '$id') ||
+    pick('recordId', fc.RECORD_ID) ||
+    pick(null, 'レコード番号');
+  const parsedNum = /^\d+$/.test(recordId) ? Number(recordId) : 0;
 
   return {
     recordId: recordId,
-    recordIdNum: isNaN(parsedNum) ? 0 : parsedNum,
+    recordIdNum: parsedNum,
     lookupKey: pick('lookupKey', fc.LOOKUP_KEY),
     officialName: pick('officialName', fc.OFFICIAL_NAME),
     corpName: pick('corpName', fc.CORP_NAME),
@@ -2542,8 +2547,8 @@ function normalizeKintoneFacilityMasterRecord(rawRec) {
 /**
  * 既存 `施設マスター` 行配列と kintone 施設マスターレコード配列をマージする純粋関数
  * - ① 既存シートの同一「更新用キー」重複行を別名・FAXを失わず1件へ自動統合
- * - ② 更新用キー空欄の手動仮登録行は末尾へ温存（kintone側に同一 normalizeFacilityName が存在する場合は別名のみ引き継いで重複解消）
- * - ③ kintone 側の同一「更新用キー」重複時はレコード番号が大きい方を採用（空キー／空施設名はスキップ）
+ * - ② 更新用キー空欄の手動仮登録行は末尾へ温存（kintone側に同一 normalizeFacilityName が存在する場合は別名に加え、kintone側が空の住所・FAXも引き継いで重複解消）
+ * - ③ kintone 側の同一「更新用キー」重複時は $id が大きい方を採用（空キー／空施設名はスキップ）
  * - ④ 既存正式名称と新施設名が異なる改称時は旧名称を別名列へ自動退避（E〜G空き列、満杯時はG列へ「、」追記）
  *
  * @param {Array<Array<*>>} existingRows 施設マスター2行目以降の2次元配列
@@ -2554,6 +2559,8 @@ function normalizeKintoneFacilityMasterRecord(rawRec) {
  *     totalCount: number,
  *     addedCount: number,
  *     updatedCount: number,
+ *     deletedCount: number,
+ *     existingKeyedCount: number,
  *     renamedCount: number,
  *     archivedOldNameCount: number,
  *     duplicateMergedCount: number,
@@ -2568,6 +2575,8 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
     totalCount: 0,
     addedCount: 0,
     updatedCount: 0,
+    deletedCount: 0,
+    existingKeyedCount: 0,
     renamedCount: 0,
     archivedOldNameCount: 0,
     duplicateMergedCount: 0,
@@ -2634,7 +2643,9 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
     }
   });
 
-  // ② kintone レコードの正規化・スキップ判定・同一更新用キー重複時はレコード番号が大きい方を採用
+  stats.existingKeyedCount = existingByKey.size;
+
+  // ② kintone レコードの正規化・スキップ判定・同一更新用キー重複時は $id が大きい方を採用
   const kintoneByKey = new Map();
   const kintoneKeyOrder = [];
 
@@ -2657,6 +2668,13 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
     }
   });
 
+  // kintone に存在せず消去される既存のキー付き施設数をカウント
+  existingByKey.forEach((_, key) => {
+    if (!kintoneByKey.has(key)) {
+      stats.deletedCount++;
+    }
+  });
+
   // kintone 側の normalizeFacilityName(施設名) -> lookupKey 索引を作成（空キー手動仮登録行の統合判定用）
   const kintoneCoreToKeys = new Map();
   kintoneKeyOrder.forEach((key) => {
@@ -2669,19 +2687,27 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
     kintoneCoreToKeys.get(core).push(key);
   });
 
-  // 空キー手動仮登録行のうち、kintone 側に同一 normalizeFacilityName(施設名) が存在する行は別名だけ引き継いで重複解消
-  const inheritedAliasesByKey = new Map();
+  // 空キー手動仮登録行のうち、kintone 側に同一 normalizeFacilityName(施設名) が存在する行は別名および住所・FAXを引き継いで重複解消
+  const inheritedManualByKey = new Map();
   const preservedManualRows = [];
 
   manualBlankKeyRows.forEach((manualRow) => {
     const matchedKeys = manualRow.coreName ? kintoneCoreToKeys.get(manualRow.coreName) : null;
     if (matchedKeys && matchedKeys.length === 1) {
       const targetKey = matchedKeys[0];
-      const prevInherited = inheritedAliasesByKey.get(targetKey) || [];
-      inheritedAliasesByKey.set(
-        targetKey,
-        mergeAliasListsDedup(prevInherited, manualRow.aliases)
-      );
+      const prevInherited = inheritedManualByKey.get(targetKey) || {
+        address: '',
+        faxNumber: '',
+        aliases: [],
+      };
+      if (!prevInherited.address && manualRow.address) {
+        prevInherited.address = manualRow.address;
+      }
+      if (!prevInherited.faxNumber && manualRow.faxNumber) {
+        prevInherited.faxNumber = manualRow.faxNumber;
+      }
+      prevInherited.aliases = mergeAliasListsDedup(prevInherited.aliases, manualRow.aliases);
+      inheritedManualByKey.set(targetKey, prevInherited);
       stats.duplicateMergedCount++;
     } else {
       preservedManualRows.push(manualRow);
@@ -2694,7 +2720,12 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
   kintoneKeyOrder.forEach((key) => {
     const kRec = kintoneByKey.get(key);
     const existing = existingByKey.get(key);
-    const inheritedAliases = inheritedAliasesByKey.get(key) || [];
+    const inheritedManual = inheritedManualByKey.get(key) || {
+      address: '',
+      faxNumber: '',
+      aliases: [],
+    };
+    const inheritedAliases = inheritedManual.aliases;
 
     let finalAddress = kRec.address;
     let finalFax = kRec.faxNumber;
@@ -2702,8 +2733,8 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
 
     if (existing) {
       stats.updatedCount++;
-      finalAddress = kRec.address || existing.address;
-      finalFax = kRec.faxNumber || existing.faxNumber;
+      finalAddress = kRec.address || existing.address || inheritedManual.address;
+      finalFax = kRec.faxNumber || existing.faxNumber || inheritedManual.faxNumber;
       mergedAliases = mergeAliasListsDedup(existing.aliases, inheritedAliases);
 
       // 改称検知: 既存正式名称と新施設名が異なる場合、旧正式名称を未登録なら別名列へ自動退避
@@ -2723,6 +2754,8 @@ function mergeFacilityMasterRows(existingRows, kintoneRecords) {
       }
     } else {
       stats.addedCount++;
+      finalAddress = kRec.address || inheritedManual.address;
+      finalFax = kRec.faxNumber || inheritedManual.faxNumber;
       mergedAliases = mergeAliasListsDedup([], inheritedAliases);
     }
 
@@ -2803,9 +2836,10 @@ function applyFacilityMasterFormatting(sheet) {
 
 /**
  * kintone 施設マスター（App ID: 175）から全件取得し、スプレッドシートの `施設マスター` タブを安全に同期する
- * - 取得0件または API エラー時は既存シートを一切書き換えず中断
- * - 定期トリガー実行時でも SpreadsheetApp.getUi() を呼ばず安全に完走し、エラー時のみ Slack 通知（includeStack: false）
- * - 手動実行時（options.isManual === true）は toast で統計サマリーを表示
+ * - 処理冒頭で LockService.getScriptLock().tryLock(10000) を取得し、finally で必ず解放する（同時実行防止）
+ * - kintone 由来有効件数0件・取得件数急減（既存キー付き10件以上かつkintone有効件数が半分未満）・API エラー時は既存シートを一切書き換えず中断
+ * - 定期トリガー実行時でも SpreadsheetApp.getUi() を呼ばず安全に完走し、異常時は件数・状態のみ Slack 通知（施設名・PHI・スタック非出力）
+ * - 手動実行時（options.isManual === true）は toast で統計サマリーまたは中断理由を表示
  *
  * @param {{isManual?: boolean, ss?: GoogleAppsScript.Spreadsheet.Spreadsheet}=} options
  * @return {{
@@ -2814,6 +2848,8 @@ function applyFacilityMasterFormatting(sheet) {
  *   totalCount: number,
  *   addedCount: number,
  *   updatedCount: number,
+ *   deletedCount: number,
+ *   existingKeyedCount: number,
  *   renamedCount: number,
  *   archivedOldNameCount: number,
  *   duplicateMergedCount: number,
@@ -2823,12 +2859,50 @@ function applyFacilityMasterFormatting(sheet) {
  */
 function syncFacilityMasterFromKintone(options) {
   const opts = options || {};
-  const ss = opts.ss || SpreadsheetApp.getActiveSpreadsheet();
   const isManual = Boolean(opts.isManual);
-  const secret = getSecretConfig();
-  const masterAppId = secret.kintoneMasterAppId || SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID;
+  const emptyStats = {
+    totalCount: 0,
+    addedCount: 0,
+    updatedCount: 0,
+    deletedCount: 0,
+    existingKeyedCount: 0,
+    renamedCount: 0,
+    archivedOldNameCount: 0,
+    duplicateMergedCount: 0,
+    preservedBlankKeyCount: 0,
+    skippedKintoneCount: 0,
+  };
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log(
+      `[施設マスター同期中断] 他の処理が実行中（ロック取得不可）のため、同期を中断しました（mode: ${isManual ? 'manual' : 'scheduled'}）。`
+    );
+    if (isManual) {
+      const manualSs = opts.ss || SpreadsheetApp.getActiveSpreadsheet();
+      if (manualSs) {
+        manualSs.toast(
+          '現在別の処理が実行中のため、施設マスター同期を中断しました。しばらく待ってから再実行してください。',
+          '⏳ 施設マスター同期中断',
+          8
+        );
+      }
+    }
+    return {
+      synced: false,
+      reason: 'LOCK_BUSY',
+      ...emptyStats,
+    };
+  }
+
+  let ss = null;
+  let masterAppId = SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID;
 
   try {
+    ss = opts.ss || SpreadsheetApp.getActiveSpreadsheet();
+    const secret = getSecretConfig();
+    masterAppId = secret.kintoneMasterAppId || SANTE_CONFIG.KINTONE.DEFAULT_MASTER_APP_ID;
+
     const kintoneRecords = fetchAllFacilityMasterRecordsFromKintone();
     if (!kintoneRecords || kintoneRecords.length === 0) {
       Logger.log(
@@ -2844,40 +2918,30 @@ function syncFacilityMasterFromKintone(options) {
       return {
         synced: false,
         reason: 'EMPTY_KINTONE_RESULT',
-        totalCount: 0,
-        addedCount: 0,
-        updatedCount: 0,
-        renamedCount: 0,
-        archivedOldNameCount: 0,
-        duplicateMergedCount: 0,
-        preservedBlankKeyCount: 0,
-        skippedKintoneCount: 0,
+        ...emptyStats,
       };
     }
 
     let sheet = ss.getSheetByName(SANTE_CONFIG.SHEETS.FACILITY_MASTER);
-    if (!sheet) {
-      sheet = ss.insertSheet(SANTE_CONFIG.SHEETS.FACILITY_MASTER);
-    }
-
     const headers = SANTE_CONFIG.FACILITY_MASTER_COLUMNS.HEADERS;
-    const prevLastRow = sheet.getLastRow();
-    const prevLastCol = sheet.getLastColumn();
+    const prevLastRow = sheet ? sheet.getLastRow() : 0;
+    const prevLastCol = sheet ? sheet.getLastColumn() : 0;
     const readCols = Math.max(prevLastCol, headers.length);
     const existingRows =
-      prevLastRow >= 2 ? sheet.getRange(2, 1, prevLastRow - 1, readCols).getValues() : [];
+      sheet && prevLastRow >= 2 ? sheet.getRange(2, 1, prevLastRow - 1, readCols).getValues() : [];
 
     const mergeResult = mergeFacilityMasterRows(existingRows, kintoneRecords);
     const outputRows = mergeResult.rows;
     const stats = mergeResult.stats;
+    const validKintoneCount = stats.addedCount + stats.updatedCount;
 
-    if (outputRows.length === 0) {
+    if (validKintoneCount === 0) {
       Logger.log(
-        `[施設マスター同期中断] 有効な施設レコードが0件（スキップ: ${stats.skippedKintoneCount}件）のため、既存シートを変更せず中断しました。`
+        `[施設マスター同期中断] kintone由来の有効な施設レコードが0件（スキップ: ${stats.skippedKintoneCount}件 / 空キー手動行: ${stats.preservedBlankKeyCount}件）のため、既存シートを変更せず中断しました。`
       );
       if (isManual && ss) {
         ss.toast(
-          '有効な施設マスターレコードが 0件 のため、既存データの保護を優先し同期を中断しました。',
+          'kintone 由来の有効な施設マスターレコードが 0件 のため、既存データの保護を優先し同期を中断しました。',
           '⚠️ 施設マスター同期中断',
           8
         );
@@ -2887,6 +2951,45 @@ function syncFacilityMasterFromKintone(options) {
         reason: 'NO_VALID_KINTONE_RECORDS',
         ...stats,
       };
+    }
+
+    const MIN_EXISTING_FOR_DROP_GUARD = 10;
+    if (
+      stats.existingKeyedCount >= MIN_EXISTING_FOR_DROP_GUARD &&
+      validKintoneCount * 2 < stats.existingKeyedCount
+    ) {
+      Logger.log(
+        `[施設マスター同期中断] 取得件数が急減したため既存シートを変更せず中断しました（既存キー付き: ${stats.existingKeyedCount}件 / kintone有効: ${validKintoneCount}件 / 削除見込: ${stats.deletedCount}件 / mode: ${isManual ? 'manual' : 'scheduled'}）。`
+      );
+      sendSlackNotification(
+        '施設マスター同期安全中断（取得件数急減）',
+        'kintone から取得した有効施設件数が既存キー付き件数の半分未満となったため、既存シートを変更せず同期を中断しました。',
+        'WARNING',
+        {
+          status: 'ABORTED_SUDDEN_DROP',
+          mode: isManual ? 'manual' : 'scheduled',
+          masterAppId: String(masterAppId),
+          existingKeyedCount: String(stats.existingKeyedCount),
+          kintoneValidCount: String(validKintoneCount),
+          wouldDeleteCount: String(stats.deletedCount),
+        }
+      );
+      if (isManual && ss) {
+        ss.toast(
+          `kintone の有効施設件数が急減（既存: ${stats.existingKeyedCount}件 → 取得: ${validKintoneCount}件）したため、既存データの保護を優先し同期を中断しました。`,
+          '⚠️ 施設マスター同期中断',
+          10
+        );
+      }
+      return {
+        synced: false,
+        reason: 'SUDDEN_DROP_GUARD',
+        ...stats,
+      };
+    }
+
+    if (!sheet) {
+      sheet = ss.insertSheet(SANTE_CONFIG.SHEETS.FACILITY_MASTER);
     }
 
     // 1行目ヘッダー書式と重複検知条件付き書式を整備
@@ -2912,7 +3015,7 @@ function syncFacilityMasterFromKintone(options) {
         .clearContent();
     }
 
-    const summaryText = `総件数: ${stats.totalCount}件（新規: ${stats.addedCount} / 更新: ${stats.updatedCount} / 改称・旧称退避: ${stats.renamedCount}(${stats.archivedOldNameCount}) / 重複統合: ${stats.duplicateMergedCount} / 空キー温存: ${stats.preservedBlankKeyCount}）`;
+    const summaryText = `総件数: ${stats.totalCount}件（新規: ${stats.addedCount} / 更新: ${stats.updatedCount} / 削除: ${stats.deletedCount} / 改称・旧称退避: ${stats.renamedCount}(${stats.archivedOldNameCount}) / 重複統合: ${stats.duplicateMergedCount} / 空キー温存: ${stats.preservedBlankKeyCount}）`;
     Logger.log(`[施設マスター同期完了] ${summaryText}`);
 
     if (isManual && ss) {
@@ -2937,6 +3040,8 @@ function syncFacilityMasterFromKintone(options) {
       ss.toast(`施設マスター同期エラー: ${err.message}`, '🚨 同期失敗', 10);
     }
     throw err;
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -4446,17 +4551,16 @@ function extractKintoneFieldValue(rec, fieldCode) {
 }
 
 /**
- * kintone 施設マスター（App ID: 175）から全件レコードを ID シーク方式でページネーション取得する
+ * kintone 施設マスター（App ID: 175）から全件レコードを $id シーク方式でページネーション取得する
  * - 認証には `KINTONE_API_TOKEN_MASTER` を使用
- * - `レコード番号 > <lastId> order by レコード番号 asc limit 500` で1,000件超にも対応
- * - `fields` クエリパラメータで必要6項目のみ取得して通信量を削減
+ * - `$id > <lastId> order by $id asc limit 500` でアプリコード有無に依存せず1,000件超にも対応
+ * - `fields` クエリパラメータで必要5項目（$id・更新用キー・施設名・住所・FAX番号）のみ取得して通信量と項目差異リスクを削減
  * - HTTPエラー時はレスポンス本文・トークンを一切漏らさず HTTPステータスとエラーコードのみで例外送出
  *
  * @return {Array<{
  *   recordId: string,
  *   lookupKey: string,
  *   officialName: string,
- *   corpName: string,
  *   address: string,
  *   faxNumber: string
  * }>}
@@ -4481,7 +4585,6 @@ function fetchAllFacilityMasterRecordsFromKintone() {
     fc.RECORD_ID,
     fc.LOOKUP_KEY,
     fc.OFFICIAL_NAME,
-    fc.CORP_NAME,
     fc.ADDRESS,
     fc.FAX_NUMBER,
   ];
@@ -4546,9 +4649,10 @@ function fetchAllFacilityMasterRecordsFromKintone() {
     let maxIdInPage = lastRecordId;
     pageRecords.forEach((rawRec) => {
       const recIdStr =
+        extractKintoneFieldValue(rawRec, '$id') ||
         extractKintoneFieldValue(rawRec, fc.RECORD_ID) ||
-        extractKintoneFieldValue(rawRec, '$id');
-      const numericId = parseInt(recIdStr, 10);
+        extractKintoneFieldValue(rawRec, 'レコード番号');
+      const numericId = /^\d+$/.test(recIdStr) ? Number(recIdStr) : NaN;
       if (!isNaN(numericId) && numericId > maxIdInPage) {
         maxIdInPage = numericId;
       }
@@ -4557,7 +4661,6 @@ function fetchAllFacilityMasterRecordsFromKintone() {
         recordId: recIdStr,
         lookupKey: extractKintoneFieldValue(rawRec, fc.LOOKUP_KEY),
         officialName: extractKintoneFieldValue(rawRec, fc.OFFICIAL_NAME),
-        corpName: extractKintoneFieldValue(rawRec, fc.CORP_NAME),
         address: extractKintoneFieldValue(rawRec, fc.ADDRESS),
         faxNumber: extractKintoneFieldValue(rawRec, fc.FAX_NUMBER),
       });

@@ -858,8 +858,9 @@ const sandbox = {
   },
   LockService: {
     getScriptLock: () => ({
-      tryLock: () => {
+      tryLock: (timeoutMs) => {
         state.lockTryCount = (state.lockTryCount || 0) + 1;
+        state.lastLockTimeoutMs = timeoutMs;
         return !state.lockBusy;
       },
       releaseLock: () => {
@@ -4106,10 +4107,10 @@ function recordPass(category, description) {
     state.httpRequests.length = 0;
 
     const makeKintoneRec = (idNum) => ({
+      $id: { value: String(idNum) },
       レコード番号: { value: String(idNum) },
       更新用キー: { value: `FAC-${String(idNum).padStart(4, '0')}` },
       施設名: { value: `ダミー医療機関${idNum}` },
-      '法人名・会社名': { value: `ダミー法人${idNum}` },
       住所: { value: `ダミー住所${idNum}` },
       FAX番号: { value: `0952-00-${String(idNum).padStart(4, '0')}` },
     });
@@ -4132,16 +4133,20 @@ function recordPass(category, description) {
       );
       const decodedUrl = decodeURIComponent(url);
       assert(decodedUrl.includes('app=175'), 'デフォルトの App ID 175 が指定されること');
-      ['レコード番号', '更新用キー', '施設名', '法人名・会社名', '住所', 'FAX番号'].forEach(
+      ['$id', '更新用キー', '施設名', '住所', 'FAX番号'].forEach(
         (fieldCode) => {
           assert(decodedUrl.includes(fieldCode), `fields クエリに「${fieldCode}」が含まれること`);
         }
       );
+      assert(
+        !decodedUrl.includes('法人名・会社名'),
+        '使っていない「法人名・会社名」が fields クエリに含まれないこと'
+      );
 
       if (pageCalls === 1) {
         assert(
-          decodedUrl.includes('レコード番号 > 0 order by レコード番号 asc limit 500'),
-          '1ページ目は レコード番号 > 0 order by レコード番号 asc limit 500 であること'
+          decodedUrl.includes('$id > 0 order by $id asc limit 500'),
+          '1ページ目は $id > 0 order by $id asc limit 500 であること'
         );
         return {
           getResponseCode: () => 200,
@@ -4150,8 +4155,8 @@ function recordPass(category, description) {
       }
       if (pageCalls === 2) {
         assert(
-          decodedUrl.includes('レコード番号 > 500 order by レコード番号 asc limit 500'),
-          '2ページ目は レコード番号 > 500 order by レコード番号 asc limit 500 であること'
+          decodedUrl.includes('$id > 500 order by $id asc limit 500'),
+          '2ページ目は $id > 500 order by $id asc limit 500 であること'
         );
         return {
           getResponseCode: () => 200,
@@ -10937,6 +10942,454 @@ function recordPass(category, description) {
       '台帳同期⑩ 基準作成のスクリプトロック排他＆確実解放・項目定義チェックのSANTE_CONFIG.PHASES(6分類)動的比較',
       'createLedgerSyncBaselineManualがロック取得不可時に基準を書かず解放保証し、checkKintoneFormFieldsManualがSANTE_CONFIG.PHASES(6分類)から想定選択肢を動的生成して旧4択との差分を検知すること'
     );
+  }
+}
+
+// ============================================================================
+// 4-19. 改善対応第1回: 施設マスター同期（App 175）安全ガード・$id ページング・ロック（1-1〜1-6）
+// ============================================================================
+{
+  const santeConfigB1 = vm.runInContext('SANTE_CONFIG', sandbox);
+  const prevMasterTokenB1 = state.props.KINTONE_API_TOKEN_MASTER;
+  const prevMasterAppIdB1 = state.props.KINTONE_MASTER_APP_ID;
+  const prevKintoneGetHandlerB1 = state.kintoneGetHandler;
+  const prevLockBusyB1 = state.lockBusy;
+
+  try {
+    state.props.KINTONE_API_TOKEN_MASTER = 'dummy-master-token-batch1';
+    delete state.props.KINTONE_MASTER_APP_ID;
+
+    // ------------------------------------------------------------------------
+    // 1-1. 同時実行ロック: tryLock(10000) 失敗時に無変更中断、正常・例外とも releaseLock() を1回実行
+    // ------------------------------------------------------------------------
+    {
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+      const protectedRow = ['FAC-LOCK-01', 'ダミーロック保護病院', 'ダミー保護住所', '0952-10-0001', 'ロック保護', '', ''];
+      masterSheet.getRange(2, 1, 1, 7).setValues([protectedRow]);
+
+      let kintoneCalledWhenBusy = 0;
+      state.kintoneGetHandler = () => {
+        kintoneCalledWhenBusy++;
+        return {
+          getResponseCode: () => 200,
+          getContentText: () =>
+            JSON.stringify({
+              records: [
+                {
+                  $id: { value: '1' },
+                  更新用キー: { value: 'FAC-NEW' },
+                  施設名: { value: 'ダミー上書き病院' },
+                  住所: { value: 'ダミー新住所' },
+                  FAX番号: { value: '0952-10-9999' },
+                },
+              ],
+            }),
+        };
+      };
+
+      // (a) tryLock === false（手動実行）: kintone・シートに触らず中断し、toastで知らせる
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.lastLockTimeoutMs = 0;
+      state.activeSpreadsheet.toasts.length = 0;
+      state.logs.length = 0;
+
+      const busyManualRes = sandbox.syncFacilityMasterFromKintoneManual();
+      assert.strictEqual(busyManualRes.synced, false);
+      assert.strictEqual(busyManualRes.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lastLockTimeoutMs, 10000, 'tryLock(10000) が呼ばれること');
+      assert.strictEqual(state.lockReleaseCount, 0, 'ロック未取得時は releaseLock() を呼ばないこと');
+      assert.strictEqual(kintoneCalledWhenBusy, 0, 'ロック未取得時は kintone にアクセスしないこと');
+      assert.deepStrictEqual(
+        masterSheet.getRange(2, 1, 1, 7).getValues()[0],
+        protectedRow,
+        'ロック未取得時はシートが一切書き換わらないこと'
+      );
+      assert(
+        state.activeSpreadsheet.toasts.length === 1 &&
+          state.activeSpreadsheet.toasts[0].msg.includes('別の処理が実行中'),
+        '手動実行でロック取得失敗時は toast で知らせること'
+      );
+
+      // (b) tryLock === false（自動実行）: kintone・シート・toastに触らずログに状態だけ残す
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.activeSpreadsheet.toasts.length = 0;
+      state.logs.length = 0;
+      state.throwOnGetUi = true;
+      const busyAutoRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      state.throwOnGetUi = false;
+      assert.strictEqual(busyAutoRes.synced, false);
+      assert.strictEqual(busyAutoRes.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(kintoneCalledWhenBusy, 0);
+      assert.strictEqual(state.activeSpreadsheet.toasts.length, 0, '自動実行時は toast を出さないこと');
+      assert(
+        state.logs.some((l) => l.includes('ロック取得不可') && l.includes('scheduled')),
+        '自動実行でロック取得失敗時はログに状態を残すこと'
+      );
+
+      // (c) 正常時: finally で releaseLock() が1回呼ばれること
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      const okRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(okRes.synced, true);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, '正常完了時に releaseLock() が1回呼ばれること');
+
+      // (d) 途中で例外が発生しても finally で releaseLock() が1回呼ばれること
+      masterSheet.getRange(2, 1, 1, 7).setValues([protectedRow]);
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 500,
+        getContentText: () => JSON.stringify({ code: 'GAIA_SV01', message: 'internal error' }),
+      });
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      let thrownErr = null;
+      try {
+        sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      } catch (e) {
+        thrownErr = e;
+      }
+      assert(thrownErr, 'APIエラー時に例外が送出されること');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, '例外発生時でも finally で releaseLock() が1回呼ばれること');
+      assert.deepStrictEqual(
+        masterSheet.getRange(2, 1, 1, 7).getValues()[0],
+        protectedRow,
+        '例外発生時にシートが変わらないこと'
+      );
+
+      recordPass(
+        '改善1-1 施設マスター同期のスクリプトロック排他・例外時確実解放',
+        'tryLock(10000)失敗時はkintone・シートに触らず中断（手動toast/自動ログのみ）し、正常時・例外時ともfinallyでreleaseLock()が1回呼ばれること'
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 1-2. 0件ガード: 手動仮登録行が残っていても kintone 有効件数が 0 ならシートを保護する
+    // ------------------------------------------------------------------------
+    {
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+      const initialRows = [
+        ['FAC-VALID-01', 'ダミー通常病院1', 'ダミー住所1', '0952-20-0001', '通常略称1', '', ''],
+        ['FAC-VALID-02', 'ダミー通常病院2', 'ダミー住所2', '0952-20-0002', '通常略称2', '', ''],
+        ['', 'ダミー手動仮登録診療所', '手動住所', '0952-20-9999', '手動略称', '', ''],
+      ];
+      masterSheet.getRange(2, 1, initialRows.length, 7).setValues(initialRows);
+
+      // kintone レスポンスは非空だが全件キー空／施設名空で有効件数が0件
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () =>
+          JSON.stringify({
+            records: [
+              { $id: { value: '1' }, 更新用キー: { value: '' }, 施設名: { value: 'キー欠落ダミー病院' }, 住所: { value: '' }, FAX番号: { value: '' } },
+              { $id: { value: '2' }, 更新用キー: { value: 'FAC-NONAME' }, 施設名: { value: '' }, 住所: { value: '' }, FAX番号: { value: '' } },
+            ],
+          }),
+      });
+
+      const zeroValidRes = sandbox.syncFacilityMasterFromKintoneManual();
+      assert.strictEqual(zeroValidRes.synced, false, 'kintone有効0件時は synced: false で中断されること');
+      assert.strictEqual(zeroValidRes.reason, 'NO_VALID_KINTONE_RECORDS');
+      assert.strictEqual(zeroValidRes.addedCount, 0);
+      assert.strictEqual(zeroValidRes.updatedCount, 0);
+      assert.strictEqual(zeroValidRes.skippedKintoneCount, 2);
+      assert.strictEqual(masterSheet.getLastRow(), 4, '既存3行（ヘッダ含め4行）が1行も消えないこと');
+      assert.deepStrictEqual(
+        masterSheet.getRange(2, 1, initialRows.length, 7).getValues(),
+        initialRows,
+        '空キー手動行が存在しても kintone 有効0件なら既存通常行を含め全行が保護されること'
+      );
+
+      recordPass(
+        '改善1-2 0件ガードのkintone由来有効件数判定',
+        '既存の通常行とキー空欄の手動仮登録行がある状態で、kintone有効件数が0件のときシートを一切書き換えずに中断・保護すること'
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 1-3. 急減ガードと削除件数カウント（既存20→5で中断＆Slack件数状態のみ通知 / 既存20→18で更新＆deletedCount=2 / 既存9→2は初期状態非誤停止）
+    // ------------------------------------------------------------------------
+    {
+      const makeSheetRows = (count) =>
+        Array.from({ length: count }, (_, i) => {
+          const n = String(i + 1).padStart(2, '0');
+          return [`FAC-D${n}`, `ダミー保護病院${n}`, `ダミー保護住所${n}`, `0952-30-00${n}`, `保護略称${n}`, '', ''];
+        });
+      const makeKintoneValidRecs = (count) =>
+        Array.from({ length: count }, (_, i) => {
+          const n = String(i + 1).padStart(2, '0');
+          return {
+            $id: { value: String(i + 1) },
+            更新用キー: { value: `FAC-D${n}` },
+            施設名: { value: `ダミー保護病院${n}` },
+            住所: { value: `ダミー保護住所${n}` },
+            FAX番号: { value: `0952-30-00${n}` },
+          };
+        });
+
+      // (a) 既存キー付き20件、kintone有効5件 → 急減ガードで中断・無変更・Slackへ件数と状態のみ（施設名非出力）
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const masterSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+      const rows20 = makeSheetRows(20);
+      masterSheet.getRange(2, 1, 20, 7).setValues(rows20);
+
+      state.httpRequests.length = 0;
+      state.logs.length = 0;
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeKintoneValidRecs(5) }),
+      });
+
+      const dropRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(dropRes.synced, false, '既存20件→kintone5件は急減ガードで中断されること');
+      assert.strictEqual(dropRes.reason, 'SUDDEN_DROP_GUARD');
+      assert.strictEqual(dropRes.existingKeyedCount, 20);
+      assert.strictEqual(dropRes.deletedCount, 15);
+      assert.strictEqual(masterSheet.getLastRow(), 21, '急減中断時は既存20行が減らないこと');
+      assert.deepStrictEqual(
+        masterSheet.getRange(2, 1, 20, 7).getValues(),
+        rows20,
+        '急減中断時は既存シートが1セルも書き換わらないこと'
+      );
+
+      const dropSlackReqs = state.httpRequests.filter(
+        (r) => r.url.includes('hooks.slack.com') && JSON.stringify(r.parsedPayload).includes('ABORTED_SUDDEN_DROP')
+      );
+      assert.strictEqual(dropSlackReqs.length, 1, '急減中断時にSlackへ警告通知が1件送信されること');
+      const dropSlackStr = JSON.stringify(dropSlackReqs[0].parsedPayload);
+      assert(
+        dropSlackStr.includes('20') && dropSlackStr.includes('5') && dropSlackStr.includes('15'),
+        'Slack通知に件数（既存20・取得5・削除見込15）が含まれること'
+      );
+      assert(!dropSlackStr.includes('ダミー保護病院'), 'Slack通知に施設名が一切含まれないこと');
+      assert(
+        state.logs.every((l) => !l.includes('ダミー保護病院')),
+        'ログにも施設名が一切含まれないこと'
+      );
+
+      // (b) 既存キー付き20件、kintone有効18件 → 通常更新され deletedCount === 2 が記録される
+      state.httpRequests.length = 0;
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeKintoneValidRecs(18) }),
+      });
+
+      const normalDropRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(normalDropRes.synced, true, '既存20件→kintone18件は正常更新されること');
+      assert.strictEqual(normalDropRes.updatedCount, 18);
+      assert.strictEqual(normalDropRes.deletedCount, 2, '削除件数 2 が stats に記録されること');
+      assert.strictEqual(normalDropRes.totalCount, 18);
+      assert.strictEqual(masterSheet.getLastRow(), 19, '余剰2行がクリアされ18行（ヘッダ含め19行）になること');
+
+      // (c) 既存キー付き9件（10件未満）、kintone有効2件 → 初期状態として誤って止めない
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const smallSheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+      smallSheet.getRange(2, 1, 9, 7).setValues(makeSheetRows(9));
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeKintoneValidRecs(2) }),
+      });
+      const smallRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(smallRes.synced, true, '既存キー付き10件未満の初期状態では誤って中断しないこと');
+      assert.strictEqual(smallRes.deletedCount, 7);
+
+      // (d) 境界値: 既存キー付き10件 → kintone4件（半分未満）で中断、5件（ちょうど半分）は更新
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const boundarySheet = state.activeSpreadsheet.getSheetByName('施設マスター');
+      boundarySheet.getRange(2, 1, 10, 7).setValues(makeSheetRows(10));
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeKintoneValidRecs(4) }),
+      });
+      const boundaryAbortRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(boundaryAbortRes.synced, false, '既存10件→kintone4件（半分未満）は中断されること');
+      assert.strictEqual(boundaryAbortRes.reason, 'SUDDEN_DROP_GUARD');
+
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeKintoneValidRecs(5) }),
+      });
+      const boundaryPassRes = sandbox.syncFacilityMasterFromKintone({ isManual: false });
+      assert.strictEqual(boundaryPassRes.synced, true, '既存10件→kintone5件（ちょうど半分）は更新されること');
+      assert.strictEqual(boundaryPassRes.deletedCount, 5);
+
+      recordPass(
+        '改善1-3 取得件数急減ガード・削除件数カウント・Slack件数状態のみ通知',
+        '既存キー付き20件→kintone有効5件で無変更中断＆Slackへ件数と状態のみ通知（施設名非出力）、20件→18件では更新＆deletedCount=2、10件未満の初期状態では誤停止しないこと'
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 1-4. $id ページングと重複判定: レコード番号がアプリコード付き（FAC-501等）でも正常動作
+    // ------------------------------------------------------------------------
+    {
+      const makePrefixedRec = (idNum, overrides) => ({
+        $id: { value: String(idNum) },
+        レコード番号: { value: `FAC-${idNum}` },
+        更新用キー: { value: `KEY-APP-${String(idNum).padStart(4, '0')}` },
+        施設名: { value: `ダミーアプリコード病院${idNum}` },
+        住所: { value: `ダミー住所${idNum}` },
+        FAX番号: { value: `0952-40-${String(idNum).padStart(4, '0')}` },
+        ...(overrides || {}),
+      });
+
+      const page1 = Array.from({ length: 500 }, (_, i) => makePrefixedRec(i + 1));
+      // 2ページ目には FAC-501 / FAC-505 / FAC-502 を配置し、同一キー重複時に大きい $id (505) が採られることも確認
+      const page2 = [
+        makePrefixedRec(501, { 更新用キー: { value: 'KEY-DUP-APP' }, 施設名: { value: 'ダミー旧重複病院501' } }),
+        makePrefixedRec(505, { 更新用キー: { value: 'KEY-DUP-APP' }, 施設名: { value: 'ダミー最新重複病院505' } }),
+        makePrefixedRec(502, { 更新用キー: { value: 'KEY-DUP-APP' }, 施設名: { value: 'ダミー中間重複病院502' } }),
+      ];
+      let prefCalls = 0;
+      state.kintoneGetHandler = (url) => {
+        prefCalls++;
+        const decodedUrl = decodeURIComponent(url);
+        if (prefCalls === 1) {
+          assert(decodedUrl.includes('$id > 0 order by $id asc limit 500'));
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: page1 }) };
+        }
+        if (prefCalls === 2) {
+          assert(decodedUrl.includes('$id > 500 order by $id asc limit 500'));
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: page2 }) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: [] }) };
+      };
+
+      const fetched = sandbox.fetchAllFacilityMasterRecordsFromKintone();
+      assert.strictEqual(prefCalls, 2, 'レコード番号が FAC-501 形式でも $id で2ページ目を取得できること');
+      assert.strictEqual(fetched.length, 503);
+      assert.strictEqual(fetched[500].recordId, '501');
+
+      const merged = sandbox.mergeFacilityMasterRows([], fetched);
+      const dupRow = merged.rows.find((r) => r[0] === 'KEY-DUP-APP');
+      assert(dupRow, '重複キー KEY-DUP-APP の統合行が存在すること');
+      assert.strictEqual(dupRow[1], 'ダミー最新重複病院505', '重複キーでは順序に依らず大きい $id (505) が採用されること');
+
+      // 生APIオブジェクトを直接 mergeFacilityMasterRows へ渡した場合も $id 優先で比較されること
+      const rawMerged = sandbox.mergeFacilityMasterRows([], [
+        makePrefixedRec(505, { 更新用キー: { value: 'KEY-RAW-DUP' }, 施設名: { value: '生API最新病院505' } }),
+        makePrefixedRec(501, { 更新用キー: { value: 'KEY-RAW-DUP' }, 施設名: { value: '生API旧病院501' } }),
+      ]);
+      assert.strictEqual(rawMerged.rows.length, 1);
+      assert.strictEqual(rawMerged.rows[0][1], '生API最新病院505', '生API形式でもアプリコード付きレコード番号に邪魔されず大きい $id を採ること');
+
+      recordPass(
+        '改善1-4 $idページングとアプリコード付きレコード番号時の重複最新採用',
+        'モックのレコード番号がFAC-501形式でも$idクエリで2ページ目を取得し、重複キーでは$idが大きいレコードを正しく採用すること'
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 1-5. 手動仮登録行統合時の住所・FAX引き継ぎ（kintone側が空なら引き継ぎ、値があればkintone優先）
+    // ------------------------------------------------------------------------
+    {
+      const existingRows = [
+        ['', 'ダミー引継クリニック', '手動ダミー住所1', '0952-88-1111', '引継略称1', '引継略称2', ''],
+        ['', 'ダミー優先クリニック', '手動ダミー住所2', '0952-88-2222', '優先略称1', '', ''],
+      ];
+      const kintoneRecs = [
+        {
+          $id: { value: '601' },
+          更新用キー: { value: 'KEY-INH-01' },
+          施設名: { value: '医療法人ダミー会 ダミー引継クリニック' },
+          住所: { value: '' },
+          FAX番号: { value: '' },
+        },
+        {
+          $id: { value: '602' },
+          更新用キー: { value: 'KEY-INH-02' },
+          施設名: { value: '医療法人ダミー会 ダミー優先クリニック' },
+          住所: { value: 'kintone正式住所2' },
+          FAX番号: { value: '0952-77-2222' },
+        },
+      ];
+
+      const merged = sandbox.mergeFacilityMasterRows(existingRows, kintoneRecs);
+      assert.strictEqual(merged.rows.length, 2, '手動仮登録2行がそれぞれ統合され重複解消されること');
+      assert.deepStrictEqual(
+        Array.from(merged.rows[0]),
+        ['KEY-INH-01', '医療法人ダミー会 ダミー引継クリニック', '手動ダミー住所1', '0952-88-1111', '引継略称1', '引継略称2', ''],
+        'kintone側の住所・FAXが空のとき、手動行の住所・FAX・別名の3つとも残ること'
+      );
+      assert.deepStrictEqual(
+        Array.from(merged.rows[1]),
+        ['KEY-INH-02', '医療法人ダミー会 ダミー優先クリニック', 'kintone正式住所2', '0952-77-2222', '優先略称1', '', ''],
+        'kintone側に住所・FAXがあるときはkintone側を優先し、手動行の別名は引き継がれること'
+      );
+
+      recordPass(
+        '改善1-5 手動仮登録行統合時の住所・FAX引き継ぎとkintone優先',
+        '手動行（住所・FAX・別名あり）と住所・FAX空のkintone行の統合で3項目すべてが残り、kintone側に値がある場合はkintone側が優先されること'
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 1-6. 取得項目から使っていない「法人名・会社名」を除外（定数自体は後方互換のため維持）
+    // ------------------------------------------------------------------------
+    {
+      let capturedDecodedUrl = '';
+      state.kintoneGetHandler = (url) => {
+        capturedDecodedUrl = decodeURIComponent(url);
+        return {
+          getResponseCode: () => 200,
+          getContentText: () =>
+            JSON.stringify({
+              records: [
+                {
+                  $id: { value: '701' },
+                  更新用キー: { value: 'KEY-NOCORP-01' },
+                  施設名: { value: 'ダミー法人除外病院' },
+                  住所: { value: 'ダミー住所701' },
+                  FAX番号: { value: '0952-70-0701' },
+                },
+              ],
+            }),
+        };
+      };
+
+      const recs = sandbox.fetchAllFacilityMasterRecordsFromKintone();
+      assert.strictEqual(recs.length, 1);
+      assert.strictEqual(recs[0].lookupKey, 'KEY-NOCORP-01');
+      assert(!capturedDecodedUrl.includes('法人名・会社名'), '取得URLに「法人名・会社名」が含まれないこと');
+      assert(!capturedDecodedUrl.includes('fields[5]='), '不要な6項目目が指定されないこと');
+      ['fields[0]=$id', 'fields[1]=更新用キー', 'fields[2]=施設名', 'fields[3]=住所', 'fields[4]=FAX番号'].forEach(
+        (pair) => {
+          assert(capturedDecodedUrl.includes(pair), `取得URLに必要な項目 ${pair} が含まれること`);
+        }
+      );
+      assert.strictEqual(
+        santeConfigB1.KINTONE.MASTER_FIELD_CODES.CORP_NAME,
+        '法人名・会社名',
+        'MASTER_FIELD_CODES.CORP_NAME 定数自体は後方互換のため残っていること'
+      );
+
+      recordPass(
+        '改善1-6 施設マスター取得fieldsからの「法人名・会社名」除外',
+        '取得URLに「法人名・会社名」が含まれず必要5項目（$id・更新用キー・施設名・住所・FAX番号）のみで取得でき、定数自体は維持されること'
+      );
+    }
+  } finally {
+    state.lockBusy = prevLockBusyB1;
+    state.kintoneGetHandler = prevKintoneGetHandlerB1;
+    if (prevMasterTokenB1 !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterTokenB1;
+    else delete state.props.KINTONE_API_TOKEN_MASTER;
+    if (prevMasterAppIdB1 !== undefined) state.props.KINTONE_MASTER_APP_ID = prevMasterAppIdB1;
+    else delete state.props.KINTONE_MASTER_APP_ID;
   }
 }
 

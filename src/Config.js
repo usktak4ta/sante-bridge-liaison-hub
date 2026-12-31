@@ -295,10 +295,10 @@ const SANTE_CONFIG = Object.freeze({
       REMARKS: '備考・連絡事項',
     },
     MASTER_FIELD_CODES: {
-      RECORD_ID: 'レコード番号',
+      RECORD_ID: '$id', // kintone組み込み数値ID（アプリコード有無・レコード番号フィールドコード名に非依存）
       LOOKUP_KEY: '更新用キー',
       OFFICIAL_NAME: '施設名',
-      CORP_NAME: '法人名・会社名',
+      CORP_NAME: '法人名・会社名', // 後方互換用定数（施設マスター取得fieldsには含めない）
       ADDRESS: '住所',
       FAX_NUMBER: 'FAX番号',
     },
