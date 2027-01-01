@@ -941,7 +941,7 @@ function getInputStatusCellBackground(syncStatus) {
   ) {
     return '#f4cccc';
   }
-  if (st === S.EXCLUDED_PENDING || st.startsWith('📌 消込先なし')) {
+  if (st === S.EXCLUDED_PENDING || st.startsWith(S.REPLY_NO_FORWARD)) {
     return '#e8eaed';
   }
   return '#fff2cc';
@@ -3472,9 +3472,10 @@ function clearInputColumnRangeCompletely(inputSheet, startCol, numCols) {
  * @param {GoogleAppsScript.Spreadsheet.Sheet} inputSheet
  * @param {number} startCol 1-based 開始列
  * @param {number} numCols 列数
+ * @param {{skipClear?: boolean}=} options 直前に白紙化済みの範囲に対して再クリアを省く場合は { skipClear: true }
  * @return {number} 実際に適用した列数
  */
-function applyCleanStandardInputColumns(inputSheet, startCol, numCols) {
+function applyCleanStandardInputColumns(inputSheet, startCol, numCols, options) {
   if (!inputSheet || numCols <= 0) return 0;
   const maxCols =
     typeof inputSheet.getMaxColumns === 'function'
@@ -3483,7 +3484,10 @@ function applyCleanStandardInputColumns(inputSheet, startCol, numCols) {
   const safeNumCols = Math.min(numCols, Math.max(0, maxCols - startCol + 1));
   if (safeNumCols <= 0) return 0;
 
-  clearInputColumnRangeCompletely(inputSheet, startCol, safeNumCols);
+  const skipClear = Boolean(options && options.skipClear === true);
+  if (!skipClear) {
+    clearInputColumnRangeCompletely(inputSheet, startCol, safeNumCols);
+  }
   applyInputColumnValidations(inputSheet, startCol, safeNumCols);
 
   const rows = SANTE_CONFIG.INPUT_LAYOUT.ROWS;
@@ -3840,6 +3844,13 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
     const targetRange = inputSheet.getRange(statusRow, startCol, totalRows, remCount);
     const needReportOffset = rows.NEED_FIRST_REPORT - statusRow;
     const faxSentOffset = rows.FAX_SENT - statusRow;
+    const standardDropdownOffsets = new Set([
+      rows.PHASE - statusRow,
+      rows.VISIT_TYPE - statusRow,
+      rows.OUR_DEPT - statusRow,
+      rows.OUR_DOCTOR - statusRow,
+      rows.REFERRAL_DEPT - statusRow,
+    ]);
 
     const defaultValidations =
       typeof targetRange.getDataValidations === 'function'
@@ -3849,6 +3860,9 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
       const mergedValidations = snapshot.dataValidations.map((rowArr, r) =>
         rowArr.map((rule, c) => {
           if (r === needReportOffset || r === faxSentOffset) {
+            return defaultValidations[r][c] || rule || null;
+          }
+          if (standardDropdownOffsets.has(r)) {
             return defaultValidations[r][c] || rule || null;
           }
           return rule || defaultValidations[r][c] || null;
@@ -3883,12 +3897,13 @@ function rewriteRemainingInputColumnsLeft(inputSheet, snapshotOrLegacy, numColsT
   }
 
   // 3. 空いた列のうち標準入力範囲（C〜L列: col 3〜12）は即手入力できるクリーンテンプレートへ整える
+  //    ※手順1で白紙化済みかつ手順2で触っていない空き列のため、再クリアは省略する
   //    ※拡張列（M列以降: col 13〜）は手順1の完全白紙化のまま維持（FALSE残骸・罫線・入力規則ゼロ）
   const standardEndCol = startCol + DEFAULT_INPUT_VALIDATION_COLS - 1; // 12 (L列)
   const emptyStdStartCol = startCol + remCount;
   if (emptyStdStartCol <= standardEndCol) {
     const emptyStdCount = standardEndCol - emptyStdStartCol + 1;
-    applyCleanStandardInputColumns(inputSheet, emptyStdStartCol, emptyStdCount);
+    applyCleanStandardInputColumns(inputSheet, emptyStdStartCol, emptyStdCount, { skipClear: true });
   }
 }
 
@@ -4566,11 +4581,13 @@ function resetInputSheetAllColumns(ss) {
   clearInputColumnRangeCompletely(inputSheet, startCol, colsToReset);
 
   // 3. 標準入力範囲（C〜L列の10列）のみ即手入力できるクリーンテンプレート（プルダウン＋実チェックボックスfalse）を再設定
+  //    ※手順2で全使用範囲を白紙化済みのため再クリアは省略する
   //    ※拡張列（M列以降）は手順2の完全白紙化のまま維持
   const validatedCols = applyCleanStandardInputColumns(
     inputSheet,
     startCol,
-    DEFAULT_INPUT_VALIDATION_COLS
+    DEFAULT_INPUT_VALIDATION_COLS,
+    { skipClear: true }
   );
 
   spreadsheet.toast(
@@ -4816,6 +4833,11 @@ function runSystemHealthCheck(ss, baseDate) {
   // 1. スクリプトプロパティの設定有無・仮値チェックのみを判定（値は絶対に読取出力しない）
   const props = PropertiesService.getScriptProperties();
   const propKeysObj = SANTE_CONFIG.PROPERTY_KEYS;
+  const requiredPropKeys = new Set([
+    propKeysObj.KINTONE_DOMAIN,
+    propKeysObj.KINTONE_API_TOKEN,
+    propKeysObj.REPORT_TEMPLATE_DOC_ID,
+  ]);
   const defaultBackedKeys = new Set([
     propKeysObj.KINTONE_APP_ID,
     propKeysObj.KINTONE_MASTER_APP_ID,
@@ -4826,9 +4848,16 @@ function runSystemHealthCheck(ss, baseDate) {
     const isSet = rawVal !== '';
     const isPlaceholder = isSet && isPlaceholderSecretValue(rawVal);
     const hasDefault = defaultBackedKeys.has(keyName);
+    const isRequired = requiredPropKeys.has(keyName);
     let status;
     if (!isSet) {
-      status = hasDefault ? '未設定（既定値使用）' : '未設定';
+      if (hasDefault) {
+        status = '未設定（既定値使用）';
+      } else if (isRequired) {
+        status = '未設定';
+      } else {
+        status = '未設定（任意）';
+      }
     } else if (isPlaceholder) {
       status = '未設定（仮値）';
     } else {
@@ -4838,20 +4867,25 @@ function runSystemHealthCheck(ss, baseDate) {
       key: keyName,
       configured: isSet && !isPlaceholder,
       isPlaceholder: isPlaceholder,
-      required: !hasDefault,
+      required: isRequired,
       hasDefault: hasDefault,
       status: status,
     };
   });
 
   // 2. 定期トリガー登録件数（重複登録も警告検知。曜日自体はGAS仕様上取得不可）
+  const TRIGGER_FETCH_FAILED_STATUS = '取得失敗（権限などを確認）';
   let triggerHandlers = [];
+  let triggerFetchFailed = false;
   try {
     if (typeof ScriptApp !== 'undefined' && ScriptApp.getProjectTriggers) {
       triggerHandlers = ScriptApp.getProjectTriggers().map((t) => t.getHandlerFunction());
+    } else {
+      triggerFetchFailed = true;
     }
   } catch (err) {
     triggerHandlers = [];
+    triggerFetchFailed = true;
   }
   const masterSyncCount = triggerHandlers.filter(
     (h) => h === FACILITY_MASTER_SYNC_TRIGGER_HANDLER
@@ -4863,9 +4897,11 @@ function runSystemHealthCheck(ss, baseDate) {
     (h) => h === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER
   ).length;
 
-  const hasMasterSyncTriggerOk = masterSyncCount === 1;
+  const hasMasterSyncTriggerOk = !triggerFetchFailed && masterSyncCount === 1;
   let masterSyncTriggerStatus;
-  if (masterSyncCount === 0) {
+  if (triggerFetchFailed) {
+    masterSyncTriggerStatus = TRIGGER_FETCH_FAILED_STATUS;
+  } else if (masterSyncCount === 0) {
     masterSyncTriggerStatus = '未登録';
   } else if (masterSyncCount === 1) {
     masterSyncTriggerStatus = '登録済（1件）';
@@ -4873,9 +4909,11 @@ function runSystemHealthCheck(ss, baseDate) {
     masterSyncTriggerStatus = `要確認（重複の可能性・${masterSyncCount}件）`;
   }
 
-  const hasReminderTriggersOk = reminderCount === 2;
+  const hasReminderTriggersOk = !triggerFetchFailed && reminderCount === 2;
   let reminderTriggerStatus;
-  if (reminderCount === 0) {
+  if (triggerFetchFailed) {
+    reminderTriggerStatus = TRIGGER_FETCH_FAILED_STATUS;
+  } else if (reminderCount === 0) {
     reminderTriggerStatus = '未登録';
   } else if (reminderCount === 1) {
     reminderTriggerStatus = '要確認（1件のみ・2本不足）';
@@ -4885,9 +4923,11 @@ function runSystemHealthCheck(ss, baseDate) {
     reminderTriggerStatus = `要確認（重複の可能性・${reminderCount}件）`;
   }
 
-  const hasNightlyLedgerSyncTriggerOk = nightlyLedgerSyncCount <= 1;
+  const hasNightlyLedgerSyncTriggerOk = !triggerFetchFailed && nightlyLedgerSyncCount <= 1;
   let nightlyLedgerSyncTriggerStatus;
-  if (nightlyLedgerSyncCount === 0) {
+  if (triggerFetchFailed) {
+    nightlyLedgerSyncTriggerStatus = TRIGGER_FETCH_FAILED_STATUS;
+  } else if (nightlyLedgerSyncCount === 0) {
     nightlyLedgerSyncTriggerStatus = 'OFF（未登録）';
   } else if (nightlyLedgerSyncCount === 1) {
     nightlyLedgerSyncTriggerStatus = 'ON（登録済・1件）';
@@ -4899,17 +4939,20 @@ function runSystemHealthCheck(ss, baseDate) {
     facilityMasterSync: {
       registered: hasMasterSyncTriggerOk,
       count: masterSyncCount,
+      fetchFailed: triggerFetchFailed,
       status: masterSyncTriggerStatus,
     },
     unrepliedReminder: {
       registered: hasReminderTriggersOk,
       count: reminderCount,
+      fetchFailed: triggerFetchFailed,
       status: reminderTriggerStatus,
     },
     ledgerSyncNightly: {
-      registered: nightlyLedgerSyncCount === 1,
+      registered: !triggerFetchFailed && nightlyLedgerSyncCount === 1,
       ok: hasNightlyLedgerSyncTriggerOk,
       count: nightlyLedgerSyncCount,
+      fetchFailed: triggerFetchFailed,
       status: nightlyLedgerSyncTriggerStatus,
     },
   };
