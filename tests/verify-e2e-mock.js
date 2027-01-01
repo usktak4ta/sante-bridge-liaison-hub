@@ -6753,8 +6753,8 @@ function recordPass(category, description) {
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'KINTONE_API_TOKEN_MASTER').status,
-        '未設定',
-        '空プロパティが「未設定」と診断されること'
+        '未設定（任意）',
+        '任意の空プロパティが「未設定（任意）」と診断されること'
       );
       assert.strictEqual(
         unhealthy.properties.find((p) => p.key === 'SLACK_WEBHOOK_URL').status,
@@ -13351,6 +13351,323 @@ function recordPass(category, description) {
     recordPass(
       '改善3-3 一括実行Step0の重複チェック先行化（重複停止後方による誤競合防止）',
       '左列が重複停止の後方でも右列の同じ消込先の正常返書が競合停止にならず、両方非重複の同一消込先および🔓重複確認済列では従来どおり競合チェックが働くこと'
+    );
+  }
+}
+
+// ============================================================================
+// 4-22. 改善対応第4回: ヘルスチェック区分・トリガー取得失敗・左詰め標準規則・白紙化重複削減・定数化（4-1〜4-5）
+// ============================================================================
+{
+  const santeConfigB4 = vm.runInContext('SANTE_CONFIG', sandbox);
+  const S_B4 = santeConfigB4.COLUMN_SYNC_STATUS;
+
+  // --------------------------------------------------------------------------
+  // 4-1. ヘルスチェック: 必須3項目・既定値2項目・任意9項目の区分と判定
+  // --------------------------------------------------------------------------
+  {
+    const savedProps = { ...state.props };
+    const savedTriggers = state.triggers ? [...state.triggers] : [];
+    try {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      sandbox.setupAllSheets();
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+
+      // (a) 必須3項目のみ設定し、既定値2項目・任意9項目はすべて未設定 → 総合判定は正常
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic-b4.cybozu.com',
+        KINTONE_API_TOKEN: 'DUMMY_TOKEN_B4_REQUIRED',
+        REPORT_TEMPLATE_DOC_ID: 'DUMMY_TPL_B4_REQUIRED',
+      };
+      const hcOptionalBlank = sandbox.runSystemHealthCheck(ss);
+      assert.strictEqual(hcOptionalBlank.ok, true, '必須3項目が揃っていれば任意未設定でも総合判定が正常であること');
+      assert(hcOptionalBlank.reportText.includes('✅ 正常（全項目クリア）'));
+      ['KINTONE_APP_ID', 'KINTONE_MASTER_APP_ID'].forEach((k) => {
+        const p = hcOptionalBlank.properties.find((x) => x.key === k);
+        assert.strictEqual(p.status, '未設定（既定値使用）', `${k} は未設定（既定値使用）であること`);
+        assert.strictEqual(p.required, false);
+      });
+      [
+        'KINTONE_API_TOKEN_MASTER',
+        'REPORT_OUTPUT_FOLDER_ID',
+        'SLACK_WEBHOOK_URL',
+        'LW_CLIENT_ID',
+        'LW_CLIENT_SECRET',
+        'LW_SERVICE_ACCOUNT',
+        'LW_PRIVATE_KEY',
+        'LW_BOT_ID',
+        'LW_REMINDER_TARGET_ID',
+      ].forEach((k) => {
+        const p = hcOptionalBlank.properties.find((x) => x.key === k);
+        assert.strictEqual(p.status, '未設定（任意）', `${k} は「未設定（任意）」と表示されること`);
+        assert.strictEqual(p.required, false);
+      });
+      assert(
+        !hcOptionalBlank.reportText.includes('DUMMY_TOKEN_B4_REQUIRED') &&
+          !hcOptionalBlank.reportText.includes('dummy-clinic-b4.cybozu.com'),
+        'ヘルスチェック出力に設定値が含まれないこと'
+      );
+
+      // (b) 必須の1つを未設定にすると要確認になること
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic-b4.cybozu.com',
+        KINTONE_API_TOKEN: 'DUMMY_TOKEN_B4_REQUIRED',
+        REPORT_TEMPLATE_DOC_ID: '',
+      };
+      const hcMissingRequired = sandbox.runSystemHealthCheck(ss);
+      assert.strictEqual(hcMissingRequired.ok, false, '必須1項目が未設定なら ok: false であること');
+      assert(hcMissingRequired.reportText.includes('⚠ 要確認項目あり'));
+      const missingReqProp = hcMissingRequired.properties.find((x) => x.key === 'REPORT_TEMPLATE_DOC_ID');
+      assert.strictEqual(missingReqProp.required, true);
+      assert.strictEqual(missingReqProp.status, '未設定');
+
+      // (c) 任意の項目に仮値が入っているときは要確認になること
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic-b4.cybozu.com',
+        KINTONE_API_TOKEN: 'DUMMY_TOKEN_B4_REQUIRED',
+        REPORT_TEMPLATE_DOC_ID: 'DUMMY_TPL_B4_REQUIRED',
+        SLACK_WEBHOOK_URL: 'your-subdomain.cybozu.com',
+      };
+      const hcOptionalPlaceholder = sandbox.runSystemHealthCheck(ss);
+      assert.strictEqual(hcOptionalPlaceholder.ok, false, '任意項目に仮値が入っている場合は要確認であること');
+      assert(hcOptionalPlaceholder.reportText.includes('⚠ 要確認項目あり'));
+      const placeholderOpt = hcOptionalPlaceholder.properties.find((x) => x.key === 'SLACK_WEBHOOK_URL');
+      assert.strictEqual(placeholderOpt.status, '未設定（仮値）');
+      assert.strictEqual(placeholderOpt.isPlaceholder, true);
+    } finally {
+      state.props = savedProps;
+      state.triggers = savedTriggers;
+    }
+
+    recordPass(
+      '改善4-1 ヘルスチェックの必須・任意設定区分（未設定（任意）と仮値・必須未設定の要確認判定）',
+      '必須3項目のみ設定・任意9項目未設定で「未設定（任意）」＆総合判定正常となり、必須未設定や任意項目の仮値は要確認・設定値非出力であること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 4-2. ヘルスチェック: トリガー取得失敗時に3トリガーすべて取得失敗表示＆総合判定要確認
+  // --------------------------------------------------------------------------
+  {
+    const savedProps = { ...state.props };
+    const savedTriggers = state.triggers ? [...state.triggers] : [];
+    const origGetProjectTriggers = sandbox.ScriptApp.getProjectTriggers;
+    try {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      sandbox.setupAllSheets();
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic-b4-2.cybozu.com',
+        KINTONE_API_TOKEN: 'DUMMY_TOKEN_B4_2',
+        REPORT_TEMPLATE_DOC_ID: 'DUMMY_TPL_B4_2',
+      };
+
+      // (a) getProjectTriggers が例外を投げた場合
+      sandbox.ScriptApp.getProjectTriggers = () => {
+        throw new Error('Simulated trigger permission error');
+      };
+      const hcFail = sandbox.runSystemHealthCheck(ss);
+      assert.strictEqual(hcFail.ok, false, 'トリガー取得失敗時は総合判定が要確認であること');
+      assert(hcFail.reportText.includes('⚠ 要確認項目あり'));
+      ['facilityMasterSync', 'unrepliedReminder', 'ledgerSyncNightly'].forEach((k) => {
+        assert.strictEqual(
+          hcFail.triggers[k].status,
+          '取得失敗（権限などを確認）',
+          `${k} が「取得失敗（権限などを確認）」と表示されること`
+        );
+        assert.strictEqual(hcFail.triggers[k].fetchFailed, true);
+      });
+      assert(!hcFail.reportText.includes('未登録') && !hcFail.reportText.includes('OFF（未登録）'), '取得失敗時に未登録やOFFと誤表示しないこと');
+
+      // (b) 例外が起きないときは従来どおりの表示・判定であること
+      sandbox.ScriptApp.getProjectTriggers = origGetProjectTriggers;
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+      const hcOk = sandbox.runSystemHealthCheck(ss);
+      assert.strictEqual(hcOk.ok, true);
+      assert.strictEqual(hcOk.triggers.facilityMasterSync.status, '登録済（1件）');
+      assert.strictEqual(hcOk.triggers.unrepliedReminder.status, '登録済（2件・曜日は未確認）');
+      assert.strictEqual(hcOk.triggers.ledgerSyncNightly.status, 'OFF（未登録）');
+      assert.strictEqual(hcOk.triggers.facilityMasterSync.fetchFailed, false);
+    } finally {
+      sandbox.ScriptApp.getProjectTriggers = origGetProjectTriggers;
+      state.props = savedProps;
+      state.triggers = savedTriggers;
+    }
+
+    recordPass(
+      '改善4-2 ヘルスチェックのトリガー取得失敗と未登録の区別',
+      'getProjectTriggers例外時に3トリガーすべて「取得失敗（権限などを確認）」かつ総合判定要確認となり、正常取得時は従来の表示が維持されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 4-3. 左詰め復元時に標準プルダウン5行（8/9/13/14/20行目）は最新の標準規則を優先
+  // --------------------------------------------------------------------------
+  {
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    sandbox.setupAllSheets();
+    const inputSheet = ss.getSheetByName('紹介・逆紹介入力');
+
+    // C列(3)はクリア対象、D列(4)は残してC列へ左詰めする列
+    inputSheet.getRange(4, 3, 17, 1).setValues([
+      [S_B4.SYNCED], ['2026-10-01'], ['P-4301'], ['ダミー完了患者C'], ['前方（紹介・受入）'], ['外来'],
+      ['○○中央病院'], ['内科'], ['ダミー医師C'], ['内科'], ['大江健介'], [false], [''], [false], [''], [''], ['内科'],
+    ]);
+    inputSheet.getRange(4, 4, 17, 1).setValues([
+      [S_B4.PENDING], ['2026-10-02'], ['P-4302'], ['ダミー残存患者D'], ['前方（紹介・受入）'], ['入院'],
+      ['○○中央病院'], ['内科'], ['ダミー医師D'], ['内科'], ['大江健介'], [true], [''], [true], [''], ['残存メモD'], ['内科'],
+    ]);
+    inputSheet.getRange(15, 4).insertCheckboxes().setValue(true);
+    inputSheet.getRange(17, 4).insertCheckboxes().setValue(true);
+
+    // D列の標準プルダウン5行（8, 9, 13, 14, 20行目）へ古い2択プルダウン規則を意図的に上書き
+    const old2ChoiceRule = sandbox.SpreadsheetApp.newDataValidation()
+      .requireValueInList(['旧選択肢A', '旧選択肢B'], true)
+      .setAllowInvalid(true)
+      .build();
+    [8, 9, 13, 14, 20].forEach((r) => {
+      inputSheet.getRange(r, 4).setDataValidation(old2ChoiceRule);
+    });
+
+    sandbox.clearSyncedInputColumnsAfterBatch(inputSheet, [3]);
+
+    // 左詰めされた C列(3) で、標準プルダウン5行がすべて最新の標準規則へ更新されていること
+    assert.strictEqual(inputSheet.getRange(7, 3).getValue(), 'ダミー残存患者D');
+    assert.strictEqual(inputSheet.getRange(8, 3).getDataValidation().listValues.length, 6, '8行目が最新の6分類プルダウンになること');
+    assert.strictEqual(inputSheet.getRange(9, 3).getDataValidation().listValues.length, 3, '9行目が最新の3択プルダウンになること');
+    assert.strictEqual(inputSheet.getRange(13, 3).getDataValidation().listValues.length, 5, '13行目が最新の5択プルダウンになること');
+    assert.strictEqual(
+      inputSheet.getRange(14, 3).getDataValidation().listValues.length,
+      santeConfigB4.KINTONE.OUR_DOCTOR_OPTIONS.length,
+      '14行目が最新の現役医師プルダウンになること'
+    );
+    assert.strictEqual(inputSheet.getRange(20, 3).getDataValidation().listValues.length, 7, '20行目が最新の7択プルダウンになること');
+    // 15・17行目のチェックボックスとチェック状態(true)が保たれること
+    assert.strictEqual(inputSheet.getRange(15, 3).hasCheckbox(), true);
+    assert.strictEqual(inputSheet.getRange(15, 3).getValue(), true);
+    assert.strictEqual(inputSheet.getRange(17, 3).hasCheckbox(), true);
+    assert.strictEqual(inputSheet.getRange(17, 3).getValue(), true);
+
+    recordPass(
+      '改善4-3 左詰め復元時の標準プルダウン最新規則優先とチェックボックス状態保持',
+      '古い2択プルダウンが付いた列を左詰めしたとき8/9/13/14/20行目が最新の標準プルダウン規則になり、15/17行目のチェックボックスとチェック状態が保たれること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 4-4. 全列リセット・左詰めでの白紙化重複削減（指定なし直接呼び出し時は従来どおりクリア）
+  // --------------------------------------------------------------------------
+  {
+    const origClearFn = sandbox.clearInputColumnRangeCompletely;
+    const clearCalls = [];
+    sandbox.clearInputColumnRangeCompletely = (sheet, startCol, numCols) => {
+      clearCalls.push({ startCol, numCols });
+      return origClearFn(sheet, startCol, numCols);
+    };
+    try {
+      // (a) 全列リセット: clearInputColumnRangeCompletely がちょうど1回だけ呼ばれ、結果は従来どおり
+      const ssReset = new MockSpreadsheet();
+      state.activeSpreadsheet = ssReset;
+      sandbox.setupAllSheets();
+      const inputReset = ssReset.getSheetByName('紹介・逆紹介入力');
+      inputReset.getRange(4, 3, 17, 1).setValues([
+        [S_B4.PENDING], ['2026-10-05'], ['P-4401'], ['ダミーリセット患者'], ['前方（紹介・受入）'], ['外来'],
+        ['○○中央病院'], ['内科'], ['ダミー医師R'], ['内科'], ['大江健介'], [true], [''], [true], [''], ['リセットメモ'], ['内科'],
+      ]);
+      inputReset.getRange(4, 3).setBackground('#fff2cc').setNote('消えるべきメモ');
+      inputReset.getRange(4, 13).setValue('拡張列Mデータ');
+
+      clearCalls.length = 0;
+      state.uiAlertResponse = 'YES';
+      const resetRes = sandbox.resetInputSheetAllColumns(ssReset);
+      assert.strictEqual(resetRes.reset, true);
+      assert.strictEqual(clearCalls.length, 1, '全列リセットで clearInputColumnRangeCompletely が重複せず1回だけ呼ばれること');
+      assert.strictEqual(inputReset.getRange(4, 3).getValue(), '');
+      assert.strictEqual(inputReset.getRange(4, 3).getNote(), '');
+      assert.strictEqual(inputReset.getRange(4, 3).getBackground(), '');
+      assert.strictEqual(inputReset.getRange(15, 3).hasCheckbox(), true);
+      assert.strictEqual(inputReset.getRange(15, 3).getValue(), false);
+      assert.strictEqual(inputReset.getRange(8, 3).getDataValidation().listValues.length, 6);
+      assert.strictEqual(inputReset.getRange(4, 13).getValue(), '', 'M列以降が白紙化されていること');
+      assert.strictEqual(inputReset.getRange(15, 13).hasCheckbox(), false);
+
+      // (b) 左詰め: clearInputColumnRangeCompletely がちょうど1回だけ呼ばれ、空き標準列もクリーン復元される
+      const ssPack = new MockSpreadsheet();
+      state.activeSpreadsheet = ssPack;
+      sandbox.setupAllSheets();
+      const inputPack = ssPack.getSheetByName('紹介・逆紹介入力');
+      inputPack.getRange(4, 3, 17, 1).setValues([
+        [S_B4.SYNCED], ['2026-10-06'], ['P-4402'], ['完了患者C'], ['前方（紹介・受入）'], ['外来'],
+        ['○○中央病院'], ['内科'], ['ダミー医師P'], ['内科'], ['大江健介'], [false], [''], [false], [''], [''], ['内科'],
+      ]);
+      inputPack.getRange(4, 4, 17, 1).setValues([
+        [S_B4.PENDING], ['2026-10-07'], ['P-4403'], ['残存患者D'], ['前方（紹介・受入）'], ['外来'],
+        ['○○中央病院'], ['内科'], ['ダミー医師Q'], ['内科'], ['大江健介'], [true], [''], [false], [''], ['残存メモ'], ['内科'],
+      ]);
+      inputPack.getRange(15, 4).insertCheckboxes().setValue(true);
+
+      clearCalls.length = 0;
+      sandbox.clearSyncedInputColumnsAfterBatch(inputPack, [3]);
+      assert.strictEqual(clearCalls.length, 1, '左詰めで clearInputColumnRangeCompletely が重複せず1回だけ呼ばれること');
+      assert.strictEqual(inputPack.getRange(7, 3).getValue(), '残存患者D');
+      assert.strictEqual(inputPack.getRange(15, 3).getValue(), true);
+      assert.strictEqual(inputPack.getRange(7, 4).getValue(), '', '空いたD列の値が空であること');
+      assert.strictEqual(inputPack.getRange(15, 4).hasCheckbox(), true, '空いたD列のチェックボックスが維持されること');
+      assert.strictEqual(inputPack.getRange(15, 4).getValue(), false);
+      assert.strictEqual(inputPack.getRange(8, 4).getDataValidation().listValues.length, 6);
+
+      // (c) 指定なしで applyCleanStandardInputColumns を直接呼んだときは従来どおりクリアされる
+      inputPack.getRange(7, 5).setValue('直接呼出前ダミー値');
+      inputPack.getRange(4, 5).setBackground('#f4cccc').setNote('直接呼出前メモ');
+      clearCalls.length = 0;
+      sandbox.applyCleanStandardInputColumns(inputPack, 5, 1);
+      assert.strictEqual(clearCalls.length, 1, 'skipClear未指定時は従来どおりクリアが1回呼ばれること');
+      assert.strictEqual(inputPack.getRange(7, 5).getValue(), '');
+      assert.strictEqual(inputPack.getRange(4, 5).getNote(), '');
+      assert.strictEqual(inputPack.getRange(4, 5).getBackground(), '');
+      assert.strictEqual(inputPack.getRange(15, 5).hasCheckbox(), true);
+      assert.strictEqual(inputPack.getRange(15, 5).getValue(), false);
+    } finally {
+      sandbox.clearInputColumnRangeCompletely = origClearFn;
+    }
+
+    recordPass(
+      '改善4-4 全列リセット・左詰めでの白紙化重複削減と直接呼出時の従来クリア維持',
+      '全列リセット・左詰めともclearInputColumnRangeCompletelyが1回のみ呼ばれ結果が従来どおりであり、指定なし直接呼出時は従来どおりクリアされること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 4-5. getInputStatusCellBackground の「消込先なし」判定を定数 S.REPLY_NO_FORWARD に置換
+  // --------------------------------------------------------------------------
+  {
+    assert.strictEqual(
+      sandbox.getInputStatusCellBackground('📌 消込先なし（単独報告／過去分）'),
+      '#e8eaed',
+      '標準の「📌 消込先なし（単独報告／過去分）」が #e8eaed になること'
+    );
+    assert.strictEqual(
+      sandbox.getInputStatusCellBackground('📌 消込先なし（単独報告／過去分） 補足説明付き'),
+      '#e8eaed',
+      '後ろに説明が付いた表示でも startsWith(S.REPLY_NO_FORWARD) で #e8eaed になること'
+    );
+    const fnSrc = sandbox.getInputStatusCellBackground.toString();
+    assert(!fnSrc.includes('📌 消込先なし'), 'getInputStatusCellBackground 内に直書きの「📌 消込先なし」が残らないこと');
+    assert(fnSrc.includes('S.REPLY_NO_FORWARD'), '定数 S.REPLY_NO_FORWARD を参照していること');
+
+    recordPass(
+      '改善4-5 背景色判定getInputStatusCellBackgroundの「消込先なし」定数化',
+      'getInputStatusCellBackgroundに直書き文字列が残らず、S.REPLY_NO_FORWARDおよび後ろに説明が付いた表示で従来どおり#e8eaedを返すこと'
     );
   }
 }
