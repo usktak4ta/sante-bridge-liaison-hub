@@ -2244,6 +2244,87 @@ function applyFacilityMasterFormatting(sheet) {
 }
 
 /**
+ * 施設マスター同期専用の安全な Slack 通知関数
+ * - 既存の sendSlackNotification は変更せず、HTTP エラー時・例外時とも応答本文・エラーメッセージ・スタック・PHI を
+ *   ログにも Slack にも一切出力しない。
+ * - 件数と状態のみを送る前提で呼び出すこと。
+ *
+ * @param {string} title
+ * @param {string} message
+ * @param {'INFO'|'SUCCESS'|'WARNING'|'ERROR'} level
+ * @param {Object=} extraFields
+ * @return {boolean}
+ */
+function sendFacilityMasterSyncSlackSafe(title, message, level, extraFields) {
+  let slackWebhookUrl = '';
+  try {
+    const cfg = getSecretConfig();
+    slackWebhookUrl = cfg && cfg.slackWebhookUrl ? String(cfg.slackWebhookUrl).trim() : '';
+  } catch (_) {
+    Logger.log('[施設マスター同期Slack通知スキップ] 設定読取エラー');
+    return false;
+  }
+
+  if (!slackWebhookUrl) {
+    Logger.log(
+      `[施設マスター同期Slack通知スキップ(URL未設定)] [${level || 'INFO'}] ${title} (length: ${String(message || '').length})`
+    );
+    return false;
+  }
+
+  const levelMap = {
+    INFO: { emoji: 'ℹ️', color: '#2eb886' },
+    SUCCESS: { emoji: '✅', color: '#2eb886' },
+    WARNING: { emoji: '⚠️', color: '#daa038' },
+    ERROR: { emoji: '🚨', color: '#e01e5a' },
+  };
+  const badge = levelMap[level] || levelMap.INFO;
+
+  const fields = [];
+  if (extraFields && typeof extraFields === 'object') {
+    Object.keys(extraFields).forEach((k) => {
+      fields.push({
+        title: k,
+        value: String(extraFields[k]),
+        short: true,
+      });
+    });
+  }
+
+  const payload = {
+    text: `${badge.emoji} *${SANTE_CONFIG.SYSTEM_NAME}*\n*${title}*`,
+    attachments: [
+      {
+        color: badge.color,
+        text: String(message || ''),
+        fields: fields,
+        footer: `SANTE-BRIDGE v${SANTE_CONFIG.VERSION} | ${formatDateTimeNow()}`,
+      },
+    ],
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(slackWebhookUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true,
+    });
+    const code = response.getResponseCode();
+    if (code < 200 || code >= 300) {
+      // 応答本文は絶対にログへ出力しない
+      Logger.log(`[施設マスター同期Slack通知エラー] HTTP ${code}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    const errName = err && err.name ? String(err.name) : 'Error';
+    Logger.log(`[施設マスター同期Slack通知例外] ${errName}`);
+    return false;
+  }
+}
+
+/**
  * kintone 施設マスター（App ID: 175）から全件取得し、スプレッドシートの `施設マスター` タブを安全に同期する
  * - 処理冒頭で LockService.getScriptLock().tryLock(10000) を取得し、finally で必ず解放する（同時実行防止）
  * - kintone 由来有効件数0件・取得件数急減（既存キー付き10件以上かつkintone有効件数が半分未満）・API エラー時は既存シートを一切書き換えず中断
@@ -2370,7 +2451,7 @@ function syncFacilityMasterFromKintone(options) {
       Logger.log(
         `[施設マスター同期中断] 取得件数が急減したため既存シートを変更せず中断しました（既存キー付き: ${stats.existingKeyedCount}件 / kintone有効: ${validKintoneCount}件 / 削除見込: ${stats.deletedCount}件 / mode: ${isManual ? 'manual' : 'scheduled'}）。`
       );
-      sendSlackNotification(
+      sendFacilityMasterSyncSlackSafe(
         '施設マスター同期安全中断（取得件数急減）',
         'kintone から取得した有効施設件数が既存キー付き件数の半分未満となったため、既存シートを変更せず同期を中断しました。',
         'WARNING',

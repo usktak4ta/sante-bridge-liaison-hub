@@ -2841,6 +2841,87 @@ function applyFacilityMasterFormatting(sheet) {
 }
 
 /**
+ * 施設マスター同期専用の安全な Slack 通知関数
+ * - 既存の sendSlackNotification は変更せず、HTTP エラー時・例外時とも応答本文・エラーメッセージ・スタック・PHI を
+ *   ログにも Slack にも一切出力しない。
+ * - 件数と状態のみを送る前提で呼び出すこと。
+ *
+ * @param {string} title
+ * @param {string} message
+ * @param {'INFO'|'SUCCESS'|'WARNING'|'ERROR'} level
+ * @param {Object=} extraFields
+ * @return {boolean}
+ */
+function sendFacilityMasterSyncSlackSafe(title, message, level, extraFields) {
+  let slackWebhookUrl = '';
+  try {
+    const cfg = getSecretConfig();
+    slackWebhookUrl = cfg && cfg.slackWebhookUrl ? String(cfg.slackWebhookUrl).trim() : '';
+  } catch (_) {
+    Logger.log('[施設マスター同期Slack通知スキップ] 設定読取エラー');
+    return false;
+  }
+
+  if (!slackWebhookUrl) {
+    Logger.log(
+      `[施設マスター同期Slack通知スキップ(URL未設定)] [${level || 'INFO'}] ${title} (length: ${String(message || '').length})`
+    );
+    return false;
+  }
+
+  const levelMap = {
+    INFO: { emoji: 'ℹ️', color: '#2eb886' },
+    SUCCESS: { emoji: '✅', color: '#2eb886' },
+    WARNING: { emoji: '⚠️', color: '#daa038' },
+    ERROR: { emoji: '🚨', color: '#e01e5a' },
+  };
+  const badge = levelMap[level] || levelMap.INFO;
+
+  const fields = [];
+  if (extraFields && typeof extraFields === 'object') {
+    Object.keys(extraFields).forEach((k) => {
+      fields.push({
+        title: k,
+        value: String(extraFields[k]),
+        short: true,
+      });
+    });
+  }
+
+  const payload = {
+    text: `${badge.emoji} *${SANTE_CONFIG.SYSTEM_NAME}*\n*${title}*`,
+    attachments: [
+      {
+        color: badge.color,
+        text: String(message || ''),
+        fields: fields,
+        footer: `SANTE-BRIDGE v${SANTE_CONFIG.VERSION} | ${formatDateTimeNow()}`,
+      },
+    ],
+  };
+
+  try {
+    const response = UrlFetchApp.fetch(slackWebhookUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true,
+    });
+    const code = response.getResponseCode();
+    if (code < 200 || code >= 300) {
+      // 応答本文は絶対にログへ出力しない
+      Logger.log(`[施設マスター同期Slack通知エラー] HTTP ${code}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    const errName = err && err.name ? String(err.name) : 'Error';
+    Logger.log(`[施設マスター同期Slack通知例外] ${errName}`);
+    return false;
+  }
+}
+
+/**
  * kintone 施設マスター（App ID: 175）から全件取得し、スプレッドシートの `施設マスター` タブを安全に同期する
  * - 処理冒頭で LockService.getScriptLock().tryLock(10000) を取得し、finally で必ず解放する（同時実行防止）
  * - kintone 由来有効件数0件・取得件数急減（既存キー付き10件以上かつkintone有効件数が半分未満）・API エラー時は既存シートを一切書き換えず中断
@@ -2967,7 +3048,7 @@ function syncFacilityMasterFromKintone(options) {
       Logger.log(
         `[施設マスター同期中断] 取得件数が急減したため既存シートを変更せず中断しました（既存キー付き: ${stats.existingKeyedCount}件 / kintone有効: ${validKintoneCount}件 / 削除見込: ${stats.deletedCount}件 / mode: ${isManual ? 'manual' : 'scheduled'}）。`
       );
-      sendSlackNotification(
+      sendFacilityMasterSyncSlackSafe(
         '施設マスター同期安全中断（取得件数急減）',
         'kintone から取得した有効施設件数が既存キー付き件数の半分未満となったため、既存シートを変更せず同期を中断しました。',
         'WARNING',
@@ -13226,6 +13307,171 @@ function scanAllLedgerSyncRows(spreadsheet) {
 }
 
 /**
+ * 送信直前のチャンク対象行だけをシート名・行番号でピンポイント読み直しする。
+ * - ずれがない場合は対象行（連続区間まとめ）のみ全列読取・正規化し、全年度シートの A列（ID列）だけで重複 ID 増加がないか確認する。
+ * - シート消失・行番号範囲外・A列レコードID不一致（行ずれ）・同一IDの他行/他シート重複増加を検知した場合は、
+ *   安全のため scanAllLedgerSyncRows(spreadsheet) の全件読み直しへフォールバックする。
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet
+ * @param {Array<{rowEntry: {sheetName: string, rowNumber: number, recordId: string}}>} chunkItems
+ * @return {{
+ *   rowByIdMap: Map<string, Object>,
+ *   usedFullScanFallback: boolean,
+ *   fallbackReason: string
+ * }}
+ */
+function readFreshLedgerSyncRowsForChunk(spreadsheet, chunkItems) {
+  const items = Array.isArray(chunkItems) ? chunkItems : [];
+  if (items.length === 0) {
+    return {
+      rowByIdMap: new Map(),
+      usedFullScanFallback: false,
+      fallbackReason: '',
+    };
+  }
+
+  const fallbackFullScan = (reason) => {
+    const fullScan = scanAllLedgerSyncRows(spreadsheet);
+    return {
+      rowByIdMap: fullScan.rowByIdMap,
+      usedFullScanFallback: true,
+      fallbackReason: reason,
+    };
+  };
+
+  const colNum = SANTE_CONFIG.LEDGER_COLUMNS.COL_NUM;
+  const maxHeaderCol = SANTE_CONFIG.LEDGER_COLUMNS.HEADERS.length;
+  const chunkIdSet = new Set();
+  const bySheetName = new Map();
+
+  for (let i = 0; i < items.length; i++) {
+    const rowEntry = items[i] && items[i].rowEntry ? items[i].rowEntry : null;
+    const recId = rowEntry && rowEntry.recordId ? String(rowEntry.recordId).trim() : '';
+    const sheetName = rowEntry && rowEntry.sheetName ? String(rowEntry.sheetName) : '';
+    const rowNumber = rowEntry ? Number(rowEntry.rowNumber) : 0;
+
+    if (!recId || !sheetName || !Number.isInteger(rowNumber) || rowNumber < 2) {
+      return fallbackFullScan('INVALID_TARGET_METADATA');
+    }
+    if (chunkIdSet.has(recId)) {
+      return fallbackFullScan('DUPLICATE_IN_CHUNK');
+    }
+    chunkIdSet.add(recId);
+
+    if (!bySheetName.has(sheetName)) {
+      bySheetName.set(sheetName, []);
+    }
+    bySheetName.get(sheetName).push({ recordId: recId, rowNumber: rowNumber });
+  }
+
+  const rowByIdMap = new Map();
+
+  // (1) 対象行だけをシート別・連続行区間まとめで読み直し、A列レコードIDの一致を検証
+  for (const [sheetName, targetList] of bySheetName.entries()) {
+    const sheet = spreadsheet ? spreadsheet.getSheetByName(sheetName) : null;
+    if (!sheet) {
+      return fallbackFullScan('SHEET_MISSING');
+    }
+    const lastRow = sheet.getLastRow();
+    const readCols = Math.max(sheet.getLastColumn(), colNum.REMARKS, maxHeaderCol);
+    const safeReadCols =
+      typeof sheet.getMaxColumns === 'function' ? Math.min(readCols, sheet.getMaxColumns()) : readCols;
+    if (safeReadCols < colNum.KINTONE_RECORD_ID) {
+      return fallbackFullScan('INSUFFICIENT_COLUMNS');
+    }
+
+    targetList.sort((a, b) => a.rowNumber - b.rowNumber);
+    for (let i = 0; i < targetList.length; i++) {
+      if (targetList[i].rowNumber > lastRow) {
+        return fallbackFullScan('ROW_OUT_OF_RANGE');
+      }
+    }
+
+    // 連続する行番号を1回の getRange().getValues() にまとめて RPC と読取行数を最小化
+    let runStartIdx = 0;
+    while (runStartIdx < targetList.length) {
+      let runEndIdx = runStartIdx;
+      while (
+        runEndIdx + 1 < targetList.length &&
+        targetList[runEndIdx + 1].rowNumber === targetList[runEndIdx].rowNumber + 1
+      ) {
+        runEndIdx++;
+      }
+
+      const startRow = targetList[runStartIdx].rowNumber;
+      const runCount = runEndIdx - runStartIdx + 1;
+      const values = sheet.getRange(startRow, 1, runCount, safeReadCols).getValues();
+
+      for (let j = 0; j < runCount; j++) {
+        const expected = targetList[runStartIdx + j];
+        const rowArr = values[j] || [];
+        const actualId = String(
+          rowArr[colNum.KINTONE_RECORD_ID - 1] !== undefined && rowArr[colNum.KINTONE_RECORD_ID - 1] !== null
+            ? rowArr[colNum.KINTONE_RECORD_ID - 1]
+            : ''
+        ).trim();
+
+        if (actualId !== expected.recordId) {
+          // 行ずれまたは行消失を検知 → 誤送信防止のため全件読み直しへ切替
+          return fallbackFullScan('ROW_ID_MISMATCH');
+        }
+
+        const rawDept = safeReadCols >= colNum.OUR_DEPT ? rowArr[colNum.OUR_DEPT - 1] : '';
+        const rawDoctor = safeReadCols >= colNum.OUR_DOCTOR ? rowArr[colNum.OUR_DOCTOR - 1] : '';
+        const rawReplyStatus = safeReadCols >= colNum.REPLY_STATUS ? rowArr[colNum.REPLY_STATUS - 1] : '';
+        const rawRemarks = safeReadCols >= colNum.REMARKS ? rowArr[colNum.REMARKS - 1] : '';
+
+        rowByIdMap.set(actualId, {
+          sheet: sheet,
+          sheetName: sheetName,
+          rowNumber: expected.rowNumber,
+          recordId: actualId,
+          isValidId: true,
+          isDuplicateId: false,
+          rawDept: String(rawDept !== undefined && rawDept !== null ? rawDept : ''),
+          rawDoctor: String(rawDoctor !== undefined && rawDoctor !== null ? rawDoctor : ''),
+          rawReplyStatus: String(rawReplyStatus !== undefined && rawReplyStatus !== null ? rawReplyStatus : ''),
+          rawRemarks: String(rawRemarks !== undefined && rawRemarks !== null ? rawRemarks : ''),
+          norm: normalizeLedgerSyncFields(rawDept, rawDoctor, rawReplyStatus, rawRemarks),
+        });
+      }
+
+      runStartIdx = runEndIdx + 1;
+    }
+  }
+
+  // (2) 全年度台帳シートの A列（1列のみ）で対象IDの重複増加がないか軽量確認
+  const ledgerSheets = getAllFiscalLedgerSheets(spreadsheet);
+  const idCountMap = new Map();
+  for (let s = 0; s < ledgerSheets.length; s++) {
+    const sh = ledgerSheets[s];
+    const lastRow = sh.getLastRow();
+    if (lastRow < 2) continue;
+    const colAValues = sh.getRange(2, colNum.KINTONE_RECORD_ID, lastRow - 1, 1).getValues();
+    for (let r = 0; r < colAValues.length; r++) {
+      const cellVal = colAValues[r] && colAValues[r][0] !== undefined && colAValues[r][0] !== null
+        ? String(colAValues[r][0]).trim()
+        : '';
+      if (cellVal && chunkIdSet.has(cellVal)) {
+        idCountMap.set(cellVal, (idCountMap.get(cellVal) || 0) + 1);
+      }
+    }
+  }
+
+  for (const id of chunkIdSet) {
+    if ((idCountMap.get(id) || 0) !== 1) {
+      return fallbackFullScan('DUPLICATE_OR_MISSING_ID');
+    }
+  }
+
+  return {
+    rowByIdMap: rowByIdMap,
+    usedFullScanFallback: false,
+    fallbackReason: '',
+  };
+}
+
+/**
  * 「🔒 同期メタ」シートから現在の基準レコードと270秒中断再開カーソルを読み取る（未作成でもシートは作らない）
  *
  * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} spreadsheet
@@ -14375,6 +14621,74 @@ function createLedgerSyncBaselineManual(arg) {
     return { created: false, createdCount: 0, mismatchCount: 0, reason: 'NO_SPREADSHEET' };
   }
 
+  const ui = getLedgerSyncUiSafe();
+  if (!ui) {
+    ss.toast(
+      '確認画面を表示できないため、同期の基準作成を中止しました（シートは変更していません）。',
+      '⚠️ 基準作成中止',
+      6
+    );
+    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'UI_UNAVAILABLE' };
+  }
+
+  // 読み取りだけの事前確認と YES/NO 確認画面はロック取得前に実施する
+  const preAnalysis = runLedgerSyncAnalysisReadOnly(ss);
+  if (!preAnalysis.ok) {
+    const errMsg = `kintone の読み取りに失敗したため、同期の基準作成を中止しました（HTTP ${preAnalysis.httpStatus}, code: ${preAnalysis.errorCode}）。シートは変更していません。`;
+    Logger.log(`[台帳同期基準作成中止] HTTP=${preAnalysis.httpStatus} code=${preAnalysis.errorCode}`);
+    ui.alert('📌 同期の基準を作成', errMsg, ui.ButtonSet.OK);
+    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'KINTONE_READ_ERROR' };
+  }
+
+  const CAT = LEDGER_SYNC_CATEGORY;
+  const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
+  const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
+  const preCandidates = preAnalysis.evaluations.filter(
+    (e) => e.evalResult.category === CAT.NO_BASELINE_MATCH
+  );
+  const preMismatchRows = preAnalysis.evaluations.filter(
+    (e) => e.evalResult.category === CAT.NO_BASELINE_DIFF
+  );
+
+  if (preCandidates.length === 0) {
+    const noMsg =
+      `基準登録候補（基準未作成かつ4項目一致）の行はありませんでした。\n` +
+      `（基準未作成・不一致の要確認行: ${preMismatchRows.length}件）\n` +
+      '※kintone・台帳の値は変更していません。';
+    ui.alert('📌 同期の基準を作成', noMsg, ui.ButtonSet.OK);
+    return {
+      created: false,
+      createdCount: 0,
+      mismatchCount: preMismatchRows.length,
+      reason: 'NO_CANDIDATES',
+    };
+  }
+
+  const promptText = [
+    `基準登録候補（基準未作成かつ L・M・N・R の4項目が一致している行）: ${preCandidates.length}件`,
+    `基準未作成（不一致→要確認・今回登録しない行）: ${preMismatchRows.length}件`,
+    '',
+    `一致している ${preCandidates.length}件 を非表示シート「${SANTE_CONFIG.SHEETS.SYNC_META}」へ同期の基準として登録しますか？`,
+    '※すでに基準がある行は書き換えません。',
+    '※不一致の行は登録せず、送信もしません。',
+    '※kintone と年度別連携台帳の値は一切変更しません。',
+  ].join('\n');
+
+  let response;
+  try {
+    response = ui.alert('📌 同期の基準作成確認', promptText, ui.ButtonSet.YES_NO);
+  } catch (_) {
+    Logger.log('[台帳同期基準作成中止] 確認画面の表示中に例外が発生しました。');
+    ss.toast('確認画面の表示に失敗したため、基準作成を中止しました。', '⚠️ 基準作成中止', 6);
+    return { created: false, createdCount: 0, mismatchCount: preMismatchRows.length, reason: 'ALERT_ERROR' };
+  }
+
+  if (response !== ui.Button.YES) {
+    ss.toast('同期の基準作成をキャンセルしました（シートは変更していません）。', 'ℹ️ キャンセル', 5);
+    return { created: false, createdCount: 0, mismatchCount: preMismatchRows.length, reason: 'CANCELLED' };
+  }
+
+  // YES のあとでスクリプトロックを取得し、最新状態を読み直してから書き込む
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     ss.toast(
@@ -14382,31 +14696,18 @@ function createLedgerSyncBaselineManual(arg) {
       '⏳ 処理中',
       5
     );
-    return { created: false, createdCount: 0, mismatchCount: 0, reason: 'LOCK_BUSY' };
+    return { created: false, createdCount: 0, mismatchCount: preMismatchRows.length, reason: 'LOCK_BUSY' };
   }
 
   try {
-    const ui = getLedgerSyncUiSafe();
-    if (!ui) {
-      ss.toast(
-        '確認画面を表示できないため、同期の基準作成を中止しました（シートは変更していません）。',
-        '⚠️ 基準作成中止',
-        6
-      );
-      return { created: false, createdCount: 0, mismatchCount: 0, reason: 'UI_UNAVAILABLE' };
-    }
-
     const analysis = runLedgerSyncAnalysisReadOnly(ss);
     if (!analysis.ok) {
-      const errMsg = `kintone の読み取りに失敗したため、同期の基準作成を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。シートは変更していません。`;
-      Logger.log(`[台帳同期基準作成中止] HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
+      const errMsg = `kintone の再読み取りに失敗したため、同期の基準作成を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。シートは変更していません。`;
+      Logger.log(`[台帳同期基準作成中止] ロック後再読取失敗 HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
       ui.alert('📌 同期の基準を作成', errMsg, ui.ButtonSet.OK);
       return { created: false, createdCount: 0, mismatchCount: 0, reason: 'KINTONE_READ_ERROR' };
     }
 
-    const CAT = LEDGER_SYNC_CATEGORY;
-    const fc = SANTE_CONFIG.KINTONE.FIELD_CODES;
-    const allFourCodesStr = [fc.OUR_DEPT, fc.OUR_DOCTOR, fc.REPLY_STATUS, fc.REMARKS].join(',');
     const candidates = analysis.evaluations.filter(
       (e) => e.evalResult.category === CAT.NO_BASELINE_MATCH
     );
@@ -14415,41 +14716,17 @@ function createLedgerSyncBaselineManual(arg) {
     );
 
     if (candidates.length === 0) {
-      const noMsg =
-        `基準登録候補（基準未作成かつ4項目一致）の行はありませんでした。\n` +
-        `（基準未作成・不一致の要確認行: ${mismatchRows.length}件）\n` +
-        '※kintone・台帳の値は変更していません。';
-      ui.alert('📌 同期の基準を作成', noMsg, ui.ButtonSet.OK);
+      ss.toast(
+        `最新状態を再確認したところ、基準登録候補（一致行）は 0件 でした（不一致の要確認: ${mismatchRows.length}件）。シートは変更していません。`,
+        'ℹ️ 基準作成対象なし',
+        8
+      );
       return {
         created: false,
         createdCount: 0,
         mismatchCount: mismatchRows.length,
         reason: 'NO_CANDIDATES',
       };
-    }
-
-    const promptText = [
-      `基準登録候補（基準未作成かつ L・M・N・R の4項目が一致している行）: ${candidates.length}件`,
-      `基準未作成（不一致→要確認・今回登録しない行）: ${mismatchRows.length}件`,
-      '',
-      `一致している ${candidates.length}件 を非表示シート「${SANTE_CONFIG.SHEETS.SYNC_META}」へ同期の基準として登録しますか？`,
-      '※すでに基準がある行は書き換えません。',
-      '※不一致の行は登録せず、送信もしません。',
-      '※kintone と年度別連携台帳の値は一切変更しません。',
-    ].join('\n');
-
-    let response;
-    try {
-      response = ui.alert('📌 同期の基準作成確認', promptText, ui.ButtonSet.YES_NO);
-    } catch (_) {
-      Logger.log('[台帳同期基準作成中止] 確認画面の表示中に例外が発生しました。');
-      ss.toast('確認画面の表示に失敗したため、基準作成を中止しました。', '⚠️ 基準作成中止', 6);
-      return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'ALERT_ERROR' };
-    }
-
-    if (response !== ui.Button.YES) {
-      ss.toast('同期の基準作成をキャンセルしました（シートは変更していません）。', 'ℹ️ キャンセル', 5);
-      return { created: false, createdCount: 0, mismatchCount: mismatchRows.length, reason: 'CANCELLED' };
     }
 
     const runAt = formatLedgerSyncTimestampJst(nowFn());
@@ -14644,7 +14921,8 @@ function partitionLedgerSyncEvaluations(analysis) {
  *   startTimeMs: number,
  *   timeBudgetMs: number,
  *   chunkSize: number,
- *   errorOut?: Object
+ *   errorOut?: Object,
+ *   approvedSendNormMap?: Map<string, Object>
  * }} coreOptions
  * @return {Object}
  */
@@ -14664,6 +14942,8 @@ function executeLedgerSyncCore(ss, analysis, partitioned, coreOptions) {
       ? Math.min(Number(opts.chunkSize), SANTE_CONFIG.KINTONE.BATCH_LIMIT || 100)
       : Math.min(SANTE_CONFIG.KINTONE.BATCH_LIMIT || 100, 100);
   const errorOut = opts.errorOut && typeof opts.errorOut === 'object' ? opts.errorOut : null;
+  const approvedSendNormMap =
+    opts.approvedSendNormMap instanceof Map ? opts.approvedSendNormMap : null;
 
   const isTimeExceeded = () => nowFn() - startTimeMs >= timeBudgetMs;
 
@@ -14942,8 +15222,8 @@ function executeLedgerSyncCore(ss, analysis, partitioned, coreOptions) {
     const chunkItems = sendCandidates.slice(offset, offset + chunkSize);
     const chunkIds = chunkItems.map((item) => item.rowEntry.recordId);
 
-    // 送る直前に台帳と kintone を再読み取り
-    const freshScan = scanAllLedgerSyncRows(ss);
+    // 送る直前に台帳（対象チャンク行のみ。ずれ・重複検知時は全件フォールバック）と kintone を再読み取り
+    const freshScan = readFreshLedgerSyncRowsForChunk(ss, chunkItems);
     let freshKintoneMap;
     try {
       freshKintoneMap = fetchAppBRecordsByIdsFromKintone(chunkIds);
@@ -15015,10 +15295,13 @@ function executeLedgerSyncCore(ss, analysis, partitioned, coreOptions) {
         return;
       }
 
-      // 台帳の値がプレビュー/確認時から変わっていた場合は今回送らず次回へ回す
-      const origNorm = origItem.evalResult.ledgerNorm;
+      // 台帳の値がプレビュー/確認時から変わっていた場合（または確認後に新規出現した場合）は今回送らず次回へ回す
+      const origNorm = approvedSendNormMap
+        ? approvedSendNormMap.get(recId) || null
+        : origItem.evalResult.ledgerNorm;
       const freshNorm = freshRow.norm;
       const ledgerChangedSincePreview =
+        !origNorm ||
         freshNorm.ourDept !== origNorm.ourDept ||
         freshNorm.ourDoctor !== origNorm.ourDoctor ||
         freshNorm.replyStatus !== origNorm.replyStatus ||
@@ -15340,8 +15623,82 @@ function runLedgerSyncManual(arg) {
     return createEmptyLedgerSyncResult('NO_SPREADSHEET');
   }
 
-  const startTimeMs = nowFn();
+  const ui = getLedgerSyncUiSafe();
+  if (!ui) {
+    ss.toast(
+      '確認画面を表示できないため、台帳→kintone同期を中止しました（何も送信していません）。',
+      '⚠️ 同期中止',
+      6
+    );
+    return createEmptyLedgerSyncResult('UI_UNAVAILABLE');
+  }
 
+  // 読み取りだけの事前確認と YES/NO 確認画面はロック取得前に実施する
+  const preAnalysis = runLedgerSyncAnalysisReadOnly(ss);
+  if (!preAnalysis.ok) {
+    const errMsg = `kintone の読み取りに失敗したため、手動同期を中止しました（HTTP ${preAnalysis.httpStatus}, code: ${preAnalysis.errorCode}）。何も書き込んでいません。`;
+    Logger.log(`[台帳同期中止] 事前読取失敗 HTTP=${preAnalysis.httpStatus} code=${preAnalysis.errorCode}`);
+    ui.alert('🔄 台帳→kintone手動同期', errMsg, ui.ButtonSet.OK);
+    return createEmptyLedgerSyncResult('KINTONE_READ_ERROR');
+  }
+
+  const prePartitioned = partitionLedgerSyncEvaluations(preAnalysis);
+  const {
+    resumeAfterId,
+    hasResumeCursor,
+    sendCandidates,
+    unverifiedItems,
+    convergedItems,
+    holdItems,
+    hasAnyAction,
+  } = prePartitioned;
+
+  if (!hasAnyAction) {
+    ss.toast('同期または状態更新が必要な行はありませんでした。', 'ℹ️ 台帳→kintone同期', 5);
+    return createEmptyLedgerSyncResult('NO_ACTION_NEEDED');
+  }
+
+  const promptLines = [
+    `台帳の修正内容を kintone App ${SANTE_CONFIG.KINTONE.DEFAULT_APP_ID} へ手動同期しますか？`,
+    '',
+    `・送信予定: ${sendCandidates.length}件`,
+    `・基準更新候補（両側一致）: ${convergedItems.length}件`,
+    `・UNVERIFIED 再確認: ${unverifiedItems.length}件`,
+    `・保留・選択肢エラー記録: ${holdItems.length}件`,
+    '',
+    '【同期対象項目】L列（当院担当診療科）・M列（担当医師）・N列（返書ステータス）・R列（備考・連絡事項）の4項目のみ',
+    '※送信直前に台帳と kintone を再読み取りし、変更・競合がある行は送信せず保留にします。',
+  ];
+  if (hasResumeCursor) {
+    promptLines.push(`※前回の270秒中断の続き（レコードID > ${resumeAfterId}）から処理します。`);
+  }
+
+  let response;
+  try {
+    response = ui.alert(
+      '🔄 台帳→kintone 手動同期の確認',
+      promptLines.join('\n'),
+      ui.ButtonSet.YES_NO
+    );
+  } catch (_) {
+    Logger.log('[台帳同期中止] 確認画面の表示中に例外が発生しました。');
+    ss.toast('確認画面の表示に失敗したため、手動同期を中止しました。', '⚠️ 同期中止', 6);
+    return createEmptyLedgerSyncResult('ALERT_ERROR');
+  }
+
+  if (response !== ui.Button.YES) {
+    ss.toast('台帳→kintone手動同期をキャンセルしました（何も送信していません）。', 'ℹ️ キャンセル', 5);
+    return createEmptyLedgerSyncResult('CANCELLED');
+  }
+
+  const approvedSendNormMap = new Map();
+  sendCandidates.forEach((item) => {
+    if (item && item.rowEntry && item.rowEntry.recordId && item.evalResult && item.evalResult.ledgerNorm) {
+      approvedSendNormMap.set(item.rowEntry.recordId, item.evalResult.ledgerNorm);
+    }
+  });
+
+  // YES のあとでスクリプトロックを取得し、270秒計測開始と最新状態の読み直しを行ってから実行する
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) {
     ss.toast(
@@ -15353,74 +15710,22 @@ function runLedgerSyncManual(arg) {
   }
 
   try {
-    const ui = getLedgerSyncUiSafe();
-    if (!ui) {
-      ss.toast(
-        '確認画面を表示できないため、台帳→kintone同期を中止しました（何も送信していません）。',
-        '⚠️ 同期中止',
-        6
-      );
-      return createEmptyLedgerSyncResult('UI_UNAVAILABLE');
-    }
-
-    const analysis = runLedgerSyncAnalysisReadOnly(ss);
-    if (!analysis.ok) {
-      const errMsg = `kintone の読み取りに失敗したため、手動同期を中止しました（HTTP ${analysis.httpStatus}, code: ${analysis.errorCode}）。何も書き込んでいません。`;
-      Logger.log(`[台帳同期中止] 事前読取失敗 HTTP=${analysis.httpStatus} code=${analysis.errorCode}`);
+    const startTimeMs = nowFn();
+    const freshAnalysis = runLedgerSyncAnalysisReadOnly(ss);
+    if (!freshAnalysis.ok) {
+      const errMsg = `kintone の再読み取りに失敗したため、手動同期を中止しました（HTTP ${freshAnalysis.httpStatus}, code: ${freshAnalysis.errorCode}）。何も書き込んでいません。`;
+      Logger.log(`[台帳同期中止] ロック後再読取失敗 HTTP=${freshAnalysis.httpStatus} code=${freshAnalysis.errorCode}`);
       ui.alert('🔄 台帳→kintone手動同期', errMsg, ui.ButtonSet.OK);
       return createEmptyLedgerSyncResult('KINTONE_READ_ERROR');
     }
 
-    const partitioned = partitionLedgerSyncEvaluations(analysis);
-    const {
-      resumeAfterId,
-      hasResumeCursor,
-      sendCandidates,
-      unverifiedItems,
-      convergedItems,
-      holdItems,
-      hasAnyAction,
-    } = partitioned;
-
-    if (!hasAnyAction) {
-      ss.toast('同期または状態更新が必要な行はありませんでした。', 'ℹ️ 台帳→kintone同期', 5);
+    const freshPartitioned = partitionLedgerSyncEvaluations(freshAnalysis);
+    if (!freshPartitioned.hasAnyAction) {
+      ss.toast('最新状態を再確認したところ、同期または状態更新が必要な行はありませんでした。', 'ℹ️ 台帳→kintone同期', 5);
       return createEmptyLedgerSyncResult('NO_ACTION_NEEDED');
     }
 
-    const promptLines = [
-      `台帳の修正内容を kintone App ${SANTE_CONFIG.KINTONE.DEFAULT_APP_ID} へ手動同期しますか？`,
-      '',
-      `・送信予定: ${sendCandidates.length}件`,
-      `・基準更新候補（両側一致）: ${convergedItems.length}件`,
-      `・UNVERIFIED 再確認: ${unverifiedItems.length}件`,
-      `・保留・選択肢エラー記録: ${holdItems.length}件`,
-      '',
-      '【同期対象項目】L列（当院担当診療科）・M列（担当医師）・N列（返書ステータス）・R列（備考・連絡事項）の4項目のみ',
-      '※送信直前に台帳と kintone を再読み取りし、変更・競合がある行は送信せず保留にします。',
-    ];
-    if (hasResumeCursor) {
-      promptLines.push(`※前回の270秒中断の続き（レコードID > ${resumeAfterId}）から処理します。`);
-    }
-
-    let response;
-    try {
-      response = ui.alert(
-        '🔄 台帳→kintone 手動同期の確認',
-        promptLines.join('\n'),
-        ui.ButtonSet.YES_NO
-      );
-    } catch (_) {
-      Logger.log('[台帳同期中止] 確認画面の表示中に例外が発生しました。');
-      ss.toast('確認画面の表示に失敗したため、手動同期を中止しました。', '⚠️ 同期中止', 6);
-      return createEmptyLedgerSyncResult('ALERT_ERROR');
-    }
-
-    if (response !== ui.Button.YES) {
-      ss.toast('台帳→kintone手動同期をキャンセルしました（何も送信していません）。', 'ℹ️ キャンセル', 5);
-      return createEmptyLedgerSyncResult('CANCELLED');
-    }
-
-    return executeLedgerSyncCore(ss, analysis, partitioned, {
+    return executeLedgerSyncCore(ss, freshAnalysis, freshPartitioned, {
       executionMethod: LEDGER_SYNC_AUDIT_METHOD.MANUAL,
       enableUi: true,
       skipUnchangedHolds: false,
@@ -15428,6 +15733,7 @@ function runLedgerSyncManual(arg) {
       startTimeMs: startTimeMs,
       timeBudgetMs: timeBudgetMs,
       chunkSize: chunkSize,
+      approvedSendNormMap: approvedSendNormMap,
     });
   } finally {
     lock.releaseLock();
@@ -15705,7 +16011,7 @@ function runScheduledLedgerSyncNightly(arg) {
     Logger.log(`[台帳夜間自動同期例外] ${errName}`);
     sendLedgerSyncNightlySlackSafe(
       '台帳→kintone 夜間自動同期: 異常終了',
-      '夜間自動同期の処理中に予期せぬエラーが発生したため停止しました（includeStack: false / 詳細は管理者が確認してください）。',
+      '夜間自動同期の処理中に予期せぬエラーが発生したため停止しました（詳細は管理者が確認してください）。',
       'ERROR',
       { 状態: '異常終了', エラー種別: errName }
     );
@@ -15786,27 +16092,44 @@ function enableLedgerSyncNightlyTrigger(arg) {
     return { enabled: false, reason: 'CANCELLED', triggerCount: getCurrentCount() };
   }
 
-  const existingTriggers = ScriptApp.getProjectTriggers();
-  existingTriggers.forEach((trigger) => {
-    if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
-      ScriptApp.deleteTrigger(trigger);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('[台帳夜間トリガーON中断] ロック使用中のため中断');
+    if (ss) {
+      ss.toast(
+        '現在別の処理が実行中のため、夜間自動同期トリガーの ON を中止しました（トリガーは変更していません）。しばらく待ってから再実行してください。',
+        '⏳ 処理中',
+        6
+      );
     }
-  });
-
-  ScriptApp.newTrigger(LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER)
-    .timeBased()
-    .everyDays(1)
-    .atHour(triggerHour)
-    .create();
-
-  if (ss) {
-    ss.toast(
-      `毎日 ${triggerHour}時台に台帳→kintone（L・M・N・R列）を自動同期するトリガーを ON（1件）にしました。`,
-      '🌙 夜間自動同期 ON',
-      6
-    );
+    return { enabled: false, reason: 'LOCK_BUSY', triggerCount: getCurrentCount() };
   }
-  return { enabled: true, reason: 'OK', triggerCount: 1 };
+
+  try {
+    const existingTriggers = ScriptApp.getProjectTriggers();
+    existingTriggers.forEach((trigger) => {
+      if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
+        ScriptApp.deleteTrigger(trigger);
+      }
+    });
+
+    ScriptApp.newTrigger(LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER)
+      .timeBased()
+      .everyDays(1)
+      .atHour(triggerHour)
+      .create();
+
+    if (ss) {
+      ss.toast(
+        `毎日 ${triggerHour}時台に台帳→kintone（L・M・N・R列）を自動同期するトリガーを ON（1件）にしました。`,
+        '🌙 夜間自動同期 ON',
+        6
+      );
+    }
+    return { enabled: true, reason: 'OK', triggerCount: 1 };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
@@ -15826,29 +16149,50 @@ function enableLedgerSyncNightlyTriggerMenu() {
  */
 function disableLedgerSyncNightlyTrigger(arg) {
   const { ss } = resolveLedgerSyncOptions(arg);
-  const existingTriggers = ScriptApp.getProjectTriggers();
-  let deletedCount = 0;
-
-  existingTriggers.forEach((trigger) => {
-    if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
-      ScriptApp.deleteTrigger(trigger);
-      deletedCount++;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('[台帳夜間トリガーOFF中断] ロック使用中のため中断');
+    if (ss) {
+      ss.toast(
+        '現在別の処理が実行中のため、夜間自動同期トリガーの OFF を中止しました（トリガーは変更していません）。しばらく待ってから再実行してください。',
+        '⏳ 処理中',
+        6
+      );
     }
-  });
-
-  if (ss) {
-    const msg =
-      deletedCount > 0
-        ? `台帳→kintone 夜間自動同期トリガーを OFF にしました（${deletedCount}件削除）。`
-        : '台帳→kintone 夜間自動同期トリガーはすでに OFF（未登録）でした。';
-    ss.toast(msg, '🌙 夜間自動同期 OFF', 6);
+    return {
+      disabled: false,
+      deletedCount: 0,
+      reason: 'LOCK_BUSY',
+    };
   }
 
-  return {
-    disabled: true,
-    deletedCount: deletedCount,
-    reason: 'OK',
-  };
+  try {
+    const existingTriggers = ScriptApp.getProjectTriggers();
+    let deletedCount = 0;
+
+    existingTriggers.forEach((trigger) => {
+      if (trigger.getHandlerFunction() === LEDGER_SYNC_NIGHTLY_TRIGGER_HANDLER) {
+        ScriptApp.deleteTrigger(trigger);
+        deletedCount++;
+      }
+    });
+
+    if (ss) {
+      const msg =
+        deletedCount > 0
+          ? `台帳→kintone 夜間自動同期トリガーを OFF にしました（${deletedCount}件削除）。`
+          : '台帳→kintone 夜間自動同期トリガーはすでに OFF（未登録）でした。';
+      ss.toast(msg, '🌙 夜間自動同期 OFF', 6);
+    }
+
+    return {
+      disabled: true,
+      deletedCount: deletedCount,
+      reason: 'OK',
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /**
