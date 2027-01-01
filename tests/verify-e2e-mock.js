@@ -10203,28 +10203,35 @@ function recordPass(category, description) {
       seedBaselineRow(ss, '411', ledger.getName(), base, '1');
       installMockKintoneDb(db);
       try {
-        // ロック取得不可時は何も送らず終了
+        // ロック取得不可時は何も送らず終了（YES後にロック取得を試行し、PUT送信ゼロで終了）
         state.lockBusy = true;
+        state.lockTryCount = 0;
+        state.lockReleaseCount = 0;
         state.httpRequests.length = 0;
         state.uiAlertResponse = 'YES';
         const busyRes = sandbox.runLedgerSyncManual({ ss });
         assert.strictEqual(busyRes.executed, false);
         assert.strictEqual(busyRes.reason, 'LOCK_BUSY');
-        assert.strictEqual(state.httpRequests.length, 0, 'ロック取得失敗時はkintoneへ一切通信しないこと');
+        assert.strictEqual(state.lockTryCount, 1);
+        assert.strictEqual(state.lockReleaseCount, 0);
+        const busyPuts = state.httpRequests.filter(
+          (r) => String((r.options && r.options.method) || '').toLowerCase() === 'put'
+        );
+        assert.strictEqual(busyPuts.length, 0, 'ロック取得失敗時はkintoneへ一切PUT送信しないこと');
 
-        // ロック取得成功時はキャンセルでも正常完了でも必ず releaseLock が呼ばれること
+        // キャンセル時はロックを取得せず、YES完了時は必ず1回取得・1回解放されること
         state.lockBusy = false;
         state.lockTryCount = 0;
         state.lockReleaseCount = 0;
         state.uiAlertResponse = 'NO';
         sandbox.runLedgerSyncManual({ ss });
-        assert.strictEqual(state.lockTryCount, 1);
-        assert.strictEqual(state.lockReleaseCount, 1, 'キャンセル時もロックが確実に解放されること');
+        assert.strictEqual(state.lockTryCount, 0, 'キャンセル時はロックを取得しないこと');
+        assert.strictEqual(state.lockReleaseCount, 0);
 
         state.uiAlertResponse = 'YES';
         sandbox.runLedgerSyncManual({ ss });
-        assert.strictEqual(state.lockTryCount, 2);
-        assert.strictEqual(state.lockReleaseCount, 2, '完了時もロックが確実に解放されること');
+        assert.strictEqual(state.lockTryCount, 1);
+        assert.strictEqual(state.lockReleaseCount, 1, '完了時もロックが確実に解放されること');
       } finally {
         resetKintoneMockHandlers();
       }
@@ -10863,7 +10870,7 @@ function recordPass(category, description) {
     ]);
     installMockKintoneDb(db);
     try {
-      // (a) 基準作成: ロック取得不可時は何も書かず・外部通信もせず終了すること
+      // (a) 基準作成: ロック取得不可時は何も書かず・PUTもせず終了すること
       state.lockBusy = true;
       state.lockTryCount = 0;
       state.lockReleaseCount = 0;
@@ -10874,25 +10881,29 @@ function recordPass(category, description) {
       assert.strictEqual(busyRes.reason, 'LOCK_BUSY', '基準作成でロック取得不可時はLOCK_BUSYで終了すること');
       assert.strictEqual(state.lockTryCount, 1);
       assert.strictEqual(state.lockReleaseCount, 0);
-      assert.strictEqual(state.httpRequests.length, 0, 'ロック取得不可時はkintoneへアクセスしないこと');
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0,
+        'ロック取得不可時はkintoneへ書き込まないこと'
+      );
       assert.strictEqual(ss.getSheetByName(SH.SYNC_META), null, 'ロック取得不可時は同期メタを作成・書込しないこと');
 
-      // (b) 基準作成: ロック取得成功時はキャンセル・正常完了とも finally で必ず解放されること
+      // (b) 基準作成: NO時はロックを取らず、YES完了時は finally で必ず解放されること
       state.lockBusy = false;
       state.lockTryCount = 0;
       state.lockReleaseCount = 0;
       state.uiAlertResponse = 'NO';
       const cancelRes = sandbox.createLedgerSyncBaselineManual({ ss });
       assert.strictEqual(cancelRes.reason, 'CANCELLED');
-      assert.strictEqual(state.lockTryCount, 1);
-      assert.strictEqual(state.lockReleaseCount, 1, 'キャンセル終了でもfinallyでロック解放されること');
+      assert.strictEqual(state.lockTryCount, 0, 'キャンセル終了時はロックを取得しないこと');
+      assert.strictEqual(state.lockReleaseCount, 0);
 
       state.uiAlertResponse = 'YES';
       const okRes = sandbox.createLedgerSyncBaselineManual({ ss });
       assert.strictEqual(okRes.created, true);
       assert.strictEqual(okRes.createdCount, 1);
-      assert.strictEqual(state.lockTryCount, 2);
-      assert.strictEqual(state.lockReleaseCount, 2, '正常完了時もfinallyでロック解放されること');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, '正常完了時もfinallyでロック解放されること');
     } finally {
       state.lockBusy = false;
       resetKintoneMockHandlers();
@@ -11955,6 +11966,763 @@ function recordPass(category, description) {
     else delete state.props.KINTONE_API_TOKEN_MASTER;
     if (prevMasterAppIdB1 !== undefined) state.props.KINTONE_MASTER_APP_ID = prevMasterAppIdB1;
     else delete state.props.KINTONE_MASTER_APP_ID;
+  }
+}
+
+// ============================================================================
+// 4-20. 改善対応第2回: 台帳→kintone 同期・夜間自動同期仕上げ＋施設マスター急減安全通知（2-1〜2-6）
+// ============================================================================
+{
+  const santeConfigB2 = vm.runInContext('SANTE_CONFIG', sandbox);
+  const fcB2 = santeConfigB2.KINTONE.FIELD_CODES;
+  const rsB2 = santeConfigB2.REPLY_STATUS;
+  const shB2 = santeConfigB2.SHEETS;
+
+  const makeRowB2 = (recordId, opts) => {
+    const o = opts || {};
+    return [
+      String(recordId),
+      o.visitDate || '2026/10/10',
+      'P-DUMMY-B2',
+      'ダミー患者B2',
+      '前方（紹介・受入）',
+      '外来',
+      'FAC-DUMMY-B2',
+      'ダミー連携先病院',
+      '内科',
+      '',
+      'ダミー相手医師',
+      o.ourDept !== undefined ? o.ourDept : '内科',
+      o.ourDoctor !== undefined ? o.ourDoctor : '大江健介',
+      o.replyStatus !== undefined ? o.replyStatus : rsB2.UNCREATED,
+      '',
+      '',
+      '',
+      o.remarks !== undefined ? o.remarks : '',
+      '2026-10-10 09:00:00',
+    ];
+  };
+
+  const seedMetaB2 = (ss, recId, sheetName, base, rev) => {
+    const prev = sandbox.readSyncMetaState(ss);
+    const map = new Map(prev.metaMap);
+    map.set(String(recId), {
+      recordId: String(recId),
+      ledgerSheetName: sheetName,
+      ourDept: base.ourDept,
+      ourDoctor: base.ourDoctor,
+      replyStatus: base.replyStatus,
+      remarks: base.remarks,
+      revision: String(rev || '1'),
+      syncedAt: '2026-10-10 09:00:00',
+      status: '同期済',
+      holdReason: '',
+    });
+    sandbox.writeSyncMetaRecordsAndCursor(ss, map, prev.resumeAfterId, prev.resumeTimestamp);
+  };
+
+  const installKintoneDbB2 = (db, onPut, onGet) => {
+    state.kintoneGetHandler = (url) => {
+      if (typeof onGet === 'function') onGet(url);
+      const m = decodeURIComponent(url).match(/\$id in \(([^)]+)\)/);
+      const ids = m ? m[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '')) : [];
+      const records = [];
+      ids.forEach((id) => {
+        const rec = db.get(id);
+        if (!rec) return;
+        records.push({
+          $id: { value: id },
+          $revision: { value: String(rec.revision || '1') },
+          [fcB2.OUR_DEPT]: { value: rec.ourDept || '' },
+          [fcB2.OUR_DOCTOR]: { value: rec.ourDoctor || '' },
+          [fcB2.REPLY_STATUS]: { value: rec.replyStatus || '' },
+          [fcB2.REMARKS]: { value: rec.remarks || '' },
+        });
+      });
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records }),
+      };
+    };
+    state.kintoneCustomHandler = (url, options, parsedPayload) => {
+      if (String((options && options.method) || '').toLowerCase() === 'put') {
+        if (typeof onPut === 'function') {
+          return onPut(url, options, parsedPayload, db);
+        }
+        const respRecs = ((parsedPayload && parsedPayload.records) || []).map((item) => {
+          const cur = db.get(String(item.id));
+          if (cur) {
+            if (item.record[fcB2.OUR_DEPT]) cur.ourDept = item.record[fcB2.OUR_DEPT].value;
+            if (item.record[fcB2.OUR_DOCTOR]) cur.ourDoctor = item.record[fcB2.OUR_DOCTOR].value;
+            if (item.record[fcB2.REPLY_STATUS]) cur.replyStatus = item.record[fcB2.REPLY_STATUS].value;
+            if (item.record[fcB2.REMARKS]) cur.remarks = item.record[fcB2.REMARKS].value;
+            cur.revision = String(Number(cur.revision || '1') + 1);
+          }
+          return { id: String(item.id), revision: cur ? cur.revision : '2' };
+        });
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ records: respRecs }),
+        };
+      }
+      return { getResponseCode: () => 200, getContentText: () => '{}' };
+    };
+  };
+
+  const resetHandlersB2 = () => {
+    state.kintoneGetHandler = null;
+    state.kintoneCustomHandler = null;
+    state.slackWebhookHandler = null;
+    state.onUiAlert = null;
+    state.lockBusy = false;
+    state.throwOnGetUi = false;
+  };
+
+  // --------------------------------------------------------------------------
+  // 2-1. 夜間自動同期 ON/OFF のスクリプトロック排他＆例外時確実解放
+  // --------------------------------------------------------------------------
+  {
+    const savedTriggers = (state.triggers || []).slice();
+    const origNewTrigger = sandbox.ScriptApp.newTrigger;
+    const origDeleteTrigger = sandbox.ScriptApp.deleteTrigger;
+    try {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      state.triggers = [
+        { handlerFunction: 'runScheduledFacilityMasterSync', getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { handlerFunction: 'runScheduledUnrepliedReminder', getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { handlerFunction: 'runScheduledUnrepliedReminder', getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+
+      // (a) ON: tryLock === false のとき LOCK_BUSY でトリガー不変（確認画面後にロック試行）
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'YES';
+      const busyOn = sandbox.enableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(busyOn.enabled, false);
+      assert.strictEqual(busyOn.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(state.triggers.length, 3, 'ロック取得不可時は夜間トリガーを作らず既存3件も変えないこと');
+
+      // (b) ON: NO のときはロックを取らない
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'NO';
+      const cancelOn = sandbox.enableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(cancelOn.reason, 'CANCELLED');
+      assert.strictEqual(state.lockTryCount, 0, '確認画面でNOのときはロックを取得しないこと');
+
+      // (c) ON: 正常時はロック取得・解放が各1回で夜間トリガー1件、既存他トリガー3件不変
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'YES';
+      const okOn = sandbox.enableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(okOn.enabled, true);
+      assert.strictEqual(okOn.triggerCount, 1);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1);
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly').length,
+        1
+      );
+      assert.strictEqual(state.triggers.length, 4);
+
+      // (d) ON: newTrigger で例外が起きても finally でロックが1回解放されること
+      sandbox.ScriptApp.newTrigger = () => {
+        throw new Error('Simulated trigger create error');
+      };
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'YES';
+      let onErr = null;
+      try {
+        sandbox.enableLedgerSyncNightlyTrigger({ ss });
+      } catch (e) {
+        onErr = e;
+      }
+      sandbox.ScriptApp.newTrigger = origNewTrigger;
+      assert(onErr, 'トリガー作成例外が送出されること');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, 'ON処理で例外が起きてもfinallyでロック解放されること');
+
+      // 再度正常 ON して夜間トリガー1件ある状態にしてから OFF を検証
+      state.uiAlertResponse = 'YES';
+      sandbox.enableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly').length,
+        1
+      );
+
+      // (e) OFF: tryLock === false のとき LOCK_BUSY でトリガーを消さない
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      const busyOff = sandbox.disableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(busyOff.disabled, false);
+      assert.strictEqual(busyOff.deletedCount, 0);
+      assert.strictEqual(busyOff.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly').length,
+        1,
+        'OFFでロック取得不可時は夜間トリガーを消さないこと'
+      );
+
+      // (f) OFF: deleteTrigger で例外が起きても finally でロック解放されること
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      sandbox.ScriptApp.deleteTrigger = () => {
+        throw new Error('Simulated trigger delete error');
+      };
+      let offErr = null;
+      try {
+        sandbox.disableLedgerSyncNightlyTrigger({ ss });
+      } catch (e) {
+        offErr = e;
+      }
+      sandbox.ScriptApp.deleteTrigger = origDeleteTrigger;
+      assert(offErr);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1, 'OFF処理で例外が起きてもfinallyでロック解放されること');
+
+      // (g) OFF: 正常時はロック1回取得・解放、夜間のみ削除・他3件温存
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      const okOff = sandbox.disableLedgerSyncNightlyTrigger({ ss });
+      assert.strictEqual(okOff.disabled, true);
+      assert.strictEqual(okOff.deletedCount, 1);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1);
+      assert.strictEqual(state.triggers.length, 3, '施設マスター1件＋リマインド2件が温存されること');
+    } finally {
+      sandbox.ScriptApp.newTrigger = origNewTrigger;
+      sandbox.ScriptApp.deleteTrigger = origDeleteTrigger;
+      state.triggers = savedTriggers;
+      resetHandlersB2();
+    }
+
+    recordPass(
+      '改善2-1 夜間自動同期ON/OFFのスクリプトロック排他・例外時解放',
+      'ON/OFFともtryLock失敗時はLOCK_BUSYでトリガー不変、正常時はロック取得・解放各1回、例外時もfinallyで解放され既存他トリガーに触れないこと'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 2-2. 夜間自動同期異常終了時のSlack通知から includeStack を除外
+  // --------------------------------------------------------------------------
+  {
+    const savedSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    try {
+      state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/NIGHTLY-B2';
+      state.httpRequests.length = 0;
+      state.logs.length = 0;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+
+      const brokenSs = {
+        getSheets: () => {
+          const e = new Error('DUMMY_INTERNAL_ERR_SECRET_PATIENT_999');
+          e.stack = 'Error: DUMMY_INTERNAL_ERR_SECRET_PATIENT_999\n    at brokenGetSheets (Code.js:1:1)';
+          throw e;
+        },
+        getSheetByName: () => null,
+      };
+      const errRes = sandbox.runScheduledLedgerSyncNightly({ ss: brokenSs });
+      assert.strictEqual(errRes.reason, 'UNEXPECTED_ERROR');
+      assert.strictEqual(errRes.notified, true);
+      assert.strictEqual(state.lockReleaseCount, 1, '異常終了時もロック解放されること');
+
+      const slackReqs = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert.strictEqual(slackReqs.length, 1, 'sendLedgerSyncNightlySlackSafe で異常終了通知が1件送られること');
+      const payloadStr = JSON.stringify(slackReqs[0].parsedPayload);
+      assert(
+        payloadStr.includes('夜間自動同期の処理中に予期せぬエラーが発生したため停止しました（詳細は管理者が確認してください）。'),
+        '異常終了通知の本文が平易な案内文になっていること'
+      );
+      assert(!payloadStr.includes('includeStack'), '異常終了通知本文に includeStack が含まれないこと');
+      assert(
+        !payloadStr.includes('DUMMY_INTERNAL_ERR_SECRET_PATIENT_999') && !payloadStr.includes('at brokenGetSheets'),
+        '通知に例外メッセージ・スタックトレース・患者情報が含まれないこと'
+      );
+      const logStr = state.logs.join('\n');
+      assert(!logStr.includes('DUMMY_INTERNAL_ERR_SECRET_PATIENT_999') && !logStr.includes('at brokenGetSheets'));
+    } finally {
+      state.props.SLACK_WEBHOOK_URL = savedSlackUrl;
+      resetHandlersB2();
+    }
+
+    recordPass(
+      '改善2-2 夜間自動同期異常終了Slack通知からのincludeStack除去',
+      '異常終了時のSlack通知がsendLedgerSyncNightlySlackSafeで1件送信され、本文にincludeStack・スタック・応答本文・患者情報が含まれないこと'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 2-3. 基準作成・手動同期: YES後にロック取得→最新再読込→書込/送信→解放（確認中の変更に対応）
+  // --------------------------------------------------------------------------
+  {
+    try {
+      // (A) createLedgerSyncBaselineManual
+      const ssBase = new MockSpreadsheet();
+      state.activeSpreadsheet = ssBase;
+      const ledgerBase = sandbox.getOrCreateLedgerSheet(2026, ssBase);
+      ledgerBase.getRange(2, 1, 1, 19).setValues([
+        makeRowB2('2301', { ourDept: '内科', ourDoctor: '大江健介', remarks: '一致メモ' }),
+      ]);
+      const dbBase = new Map([
+        ['2301', { revision: '1', ourDept: '内科', ourDoctor: '大江健介', replyStatus: rsB2.UNCREATED, remarks: '一致メモ' }],
+      ]);
+      installKintoneDbB2(dbBase);
+
+      // (A-1) 確認画面時点ではロック未取得、NO では tryLock 0 回
+      let lockTryAtAlertBase = -1;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'NO';
+      state.onUiAlert = () => {
+        lockTryAtAlertBase = state.lockTryCount;
+      };
+      const baseNo = sandbox.createLedgerSyncBaselineManual({ ss: ssBase });
+      assert.strictEqual(baseNo.reason, 'CANCELLED');
+      assert.strictEqual(lockTryAtAlertBase, 0, '基準作成の確認画面表示時点でロック未取得であること');
+      assert.strictEqual(state.lockTryCount, 0, '基準作成でNOのときはtryLockが呼ばれないこと');
+
+      // (A-2) YES のあとロック取得不可時は LOCK_BUSY で同期メタ未書込
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.onUiAlert = () => {
+        lockTryAtAlertBase = state.lockTryCount;
+      };
+      state.uiAlertResponse = 'YES';
+      const baseBusy = sandbox.createLedgerSyncBaselineManual({ ss: ssBase });
+      assert.strictEqual(baseBusy.reason, 'LOCK_BUSY');
+      assert.strictEqual(lockTryAtAlertBase, 0);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(ssBase.getSheetByName(shB2.SYNC_META), null, 'LOCK_BUSY時は同期メタを書かないこと');
+
+      // (A-3) 確認画面の間に台帳が編集されて不一致に変わった場合、YES後の再読込で登録せず上書きしない
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.uiAlertResponse = 'YES';
+      state.onUiAlert = () => {
+        assert.strictEqual(state.lockTryCount, 0, '確認画面時点ではロック未取得であること');
+        ledgerBase.getRange(2, 18).setValue('確認中に変更されたメモ');
+      };
+      const baseChanged = sandbox.createLedgerSyncBaselineManual({ ss: ssBase });
+      assert.strictEqual(baseChanged.created, false);
+      assert.strictEqual(baseChanged.reason, 'NO_CANDIDATES', '確認中に不一致へ変わった行を古い結果で基準登録しないこと');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1);
+      assert.strictEqual(ssBase.getSheetByName(shB2.SYNC_META), null);
+
+      // (A-4) 一致状態に戻して正常 YES → 確認時は未取得、YES後にロック取得・再読込・登録・解放
+      ledgerBase.getRange(2, 18).setValue('一致メモ');
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      let getCountBeforeAlert = 0;
+      let getCountTotal = 0;
+      installKintoneDbB2(dbBase, null, () => {
+        getCountTotal++;
+      });
+      state.onUiAlert = () => {
+        assert.strictEqual(state.lockTryCount, 0);
+        getCountBeforeAlert = getCountTotal;
+      };
+      state.uiAlertResponse = 'YES';
+      const baseOk = sandbox.createLedgerSyncBaselineManual({ ss: ssBase });
+      assert.strictEqual(baseOk.created, true);
+      assert.strictEqual(baseOk.createdCount, 1);
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1);
+      assert(getCountTotal > getCountBeforeAlert, 'YES・ロック取得後に最新状態を読み直していること');
+
+      // (B) runLedgerSyncManual
+      const ssMan = new MockSpreadsheet();
+      state.activeSpreadsheet = ssMan;
+      const ledgerMan = sandbox.getOrCreateLedgerSheet(2026, ssMan);
+      const baseVal = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: rsB2.UNCREATED, remarks: '' };
+      ledgerMan.getRange(2, 1, 1, 19).setValues([
+        makeRowB2('2311', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '手動修正' }),
+      ]);
+      const dbMan = new Map([['2311', { revision: '1', ...baseVal }]]);
+      seedMetaB2(ssMan, '2311', ledgerMan.getName(), baseVal, '1');
+      installKintoneDbB2(dbMan);
+
+      // (B-1) 確認画面時点でロック未取得、NO では tryLock 0 回・PUT 0 回
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      let lockTryAtAlertMan = -1;
+      state.onUiAlert = () => {
+        lockTryAtAlertMan = state.lockTryCount;
+      };
+      state.uiAlertResponse = 'NO';
+      const manNo = sandbox.runLedgerSyncManual({ ss: ssMan });
+      assert.strictEqual(manNo.reason, 'CANCELLED');
+      assert.strictEqual(lockTryAtAlertMan, 0);
+      assert.strictEqual(state.lockTryCount, 0, '手動同期でNOのときはtryLockが呼ばれないこと');
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0
+      );
+
+      // (B-2) YES 後にロック不可 → LOCK_BUSY・PUT 0 回
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      state.onUiAlert = () => {
+        assert.strictEqual(state.lockTryCount, 0);
+      };
+      state.uiAlertResponse = 'YES';
+      const manBusy = sandbox.runLedgerSyncManual({ ss: ssMan });
+      assert.strictEqual(manBusy.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0
+      );
+
+      // (B-3) 確認画面の間に別プロセスが先に同期完了（基準＋kintone更新済）→ YES後の再読込で NO_ACTION_NEEDED・PUT 0 回
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      state.onUiAlert = () => {
+        assert.strictEqual(state.lockTryCount, 0);
+        const syncedState = { ourDept: '脳神経内科外科', ourDoctor: '田中淳', replyStatus: rsB2.UNCREATED, remarks: '手動修正' };
+        dbMan.set('2311', { revision: '2', ...syncedState });
+        seedMetaB2(ssMan, '2311', ledgerMan.getName(), syncedState, '2');
+      };
+      state.uiAlertResponse = 'YES';
+      const manAlreadyDone = sandbox.runLedgerSyncManual({ ss: ssMan });
+      assert.strictEqual(manAlreadyDone.reason, 'NO_ACTION_NEEDED', '確認中に他処理が基準とkintoneを更新済みなら古い結果で再送しないこと');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 1);
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0
+      );
+    } finally {
+      resetHandlersB2();
+    }
+
+    recordPass(
+      '改善2-3 基準作成・手動同期のYES後ロック取得・最新再読込・解放',
+      '確認画面時点ではロック未取得・NOではtryLock不呼出・YES後にロック取得不可時はLOCK_BUSYで無書込/無送信・確認中に状態が変わってもYES後の再読込結果で判断しfinallyで解放されること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 2-4. 手動同期の270秒計測開始をYES後（ロック取得直後）に移動
+  // --------------------------------------------------------------------------
+  {
+    try {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: rsB2.UNCREATED, remarks: '' };
+      ledger.getRange(2, 1, 2, 19).setValues([
+        makeRowB2('2401', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '計測テスト1' }),
+        makeRowB2('2402', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '計測テスト2' }),
+      ]);
+      const db = new Map([
+        ['2401', { revision: '1', ...base }],
+        ['2402', { revision: '1', ...base }],
+      ]);
+      seedMetaB2(ss, '2401', ledger.getName(), base, '1');
+      seedMetaB2(ss, '2402', ledger.getName(), base, '1');
+      installKintoneDbB2(db);
+
+      // (a) 確認画面の間に300秒進めても、YES後に計測開始されるため時間切れせず全2件送信されること
+      let fakeNow = 2000000;
+      state.onUiAlert = () => {
+        fakeNow += 300 * 1000; // 300秒経過（270秒超過相当）
+      };
+      state.uiAlertResponse = 'YES';
+      const resNoTimeout = sandbox.runLedgerSyncManual({ ss, nowFn: () => fakeNow, chunkSize: 1 });
+      assert.strictEqual(resNoTimeout.interrupted, false, '確認画面で300秒経過してもYES後の送信が時間切れにならないこと');
+      assert.strictEqual(resNoTimeout.syncedCount, 2);
+      assert.strictEqual(resNoTimeout.reason, 'OK');
+
+      // (b) YES後の送信中に275秒進めたときは従来どおり270秒中断して再開位置を保存すること
+      ledger.getRange(2, 18).setValue('再開テスト1');
+      ledger.getRange(3, 18).setValue('再開テスト2');
+      state.onUiAlert = null;
+      fakeNow = 3000000;
+      installKintoneDbB2(db, (url, options, parsedPayload, map) => {
+        fakeNow += 275 * 1000;
+        const respRecs = parsedPayload.records.map((item) => {
+          const cur = map.get(String(item.id));
+          cur.remarks = item.record[fcB2.REMARKS].value;
+          cur.revision = String(Number(cur.revision) + 1);
+          return { id: String(item.id), revision: cur.revision };
+        });
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: respRecs }) };
+      });
+      state.uiAlertResponse = 'YES';
+      const resTimeout = sandbox.runLedgerSyncManual({ ss, nowFn: () => fakeNow, chunkSize: 1 });
+      assert.strictEqual(resTimeout.interrupted, true, 'YES後に270秒を超えたら中断すること');
+      assert.strictEqual(resTimeout.reason, 'INTERRUPTED_TIME_BUDGET');
+      assert.strictEqual(resTimeout.syncedCount, 1);
+      assert.strictEqual(resTimeout.remainingCount, 1);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).resumeAfterId, '2401', '再開位置がL2に保存されること');
+    } finally {
+      resetHandlersB2();
+    }
+
+    recordPass(
+      '改善2-4 手動同期の270秒計測開始をYES後へ移動',
+      '確認画面中に300秒経過してもYES後の送信が時間切れにならず、YES後に270秒を超過したときは従来どおり中断して再開位置を保存すること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 2-5. チャンク送信直前の台帳読み直しを対象行のみに限定（行ずれ・重複ID増加時は安全フォールバック）
+  // --------------------------------------------------------------------------
+  {
+    try {
+      // (a) 通常時: ずれなし・重複なしなら対象行だけ全列読取し、全件フォールバックせずに正しく送信する
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+      const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: rsB2.UNCREATED, remarks: '' };
+      ledger.getRange(2, 1, 5, 19).setValues([
+        makeRowB2('2501', base),
+        makeRowB2('2502', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '対象行のみ送信' }),
+        makeRowB2('2503', base),
+        makeRowB2('2504', base),
+        makeRowB2('2505', base),
+      ]);
+      const db = new Map();
+      ['2501', '2502', '2503', '2504', '2505'].forEach((id) => {
+        db.set(id, { revision: '1', ...base });
+        seedMetaB2(ss, id, ledger.getName(), base, '1');
+      });
+
+      // readFreshLedgerSyncRowsForChunk 単体検証（全列読取は row 3 の1行だけ）
+      const rangeReads = [];
+      const origGetRange = ledger.getRange.bind(ledger);
+      ledger.getRange = (r, c, nr, nc) => {
+        if (typeof r === 'number') {
+          rangeReads.push({ r, c, nr: nr || 1, nc: nc || 1 });
+        }
+        return origGetRange(r, c, nr, nc);
+      };
+      const directFresh = sandbox.readFreshLedgerSyncRowsForChunk(ss, [
+        { rowEntry: { sheetName: ledger.getName(), rowNumber: 3, recordId: '2502' } },
+      ]);
+      ledger.getRange = origGetRange;
+
+      assert.strictEqual(directFresh.usedFullScanFallback, false, '通常時は全件スキャンへフォールバックしないこと');
+      assert(directFresh.rowByIdMap.has('2502'));
+      const fullWidthReads = rangeReads.filter((x) => x.nc > 1);
+      assert.strictEqual(fullWidthReads.length, 1, '全列読取は対象行の1回だけであること');
+      assert.strictEqual(fullWidthReads[0].r, 3, '対象行(3行目)のみ読むこと');
+      assert.strictEqual(fullWidthReads[0].nr, 1, '1行分だけ読むこと');
+
+      // E2E 手動同期でも正常に 2502 が送信されること
+      installKintoneDbB2(db);
+      state.uiAlertResponse = 'YES';
+      const normalRes = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(normalRes.syncedCount, 1);
+      assert.strictEqual(db.get('2502').ourDoctor, '田中淳');
+
+      // (b) 行ずれ: 対象行(row 3)のA列が別ID('2505')へずれたとき、全件フォールバックして別行の値を誤送信しない
+      const ssShift = new MockSpreadsheet();
+      state.activeSpreadsheet = ssShift;
+      const ledgerShift = sandbox.getOrCreateLedgerSheet(2026, ssShift);
+      ledgerShift.getRange(2, 1, 2, 19).setValues([
+        makeRowB2('2511', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '2511の修正' }),
+        makeRowB2('2512', { ourDept: '整形外科', ourDoctor: '矢野勝巳', remarks: '2512の別データ' }),
+      ]);
+      const dbShift = new Map([
+        ['2511', { revision: '1', ...base }],
+        ['2512', { revision: '1', ...base }],
+      ]);
+      seedMetaB2(ssShift, '2511', ledgerShift.getName(), base, '1');
+      seedMetaB2(ssShift, '2512', ledgerShift.getName(), base, '1');
+
+      // row 2 に本来 2511 があったが、直前に 2511 が消えて 2512 が row 2 へ詰まった状態を模す
+      const shiftRowsBefore = ledgerShift.getRange(2, 1, 2, 19).getValues();
+      ledgerShift.getRange(2, 1, 1, 19).setValues([shiftRowsBefore[1]]); // row 2 = 2512
+      ledgerShift.getRange(3, 1, 1, 19).clearContent();
+      const shiftCheck = sandbox.readFreshLedgerSyncRowsForChunk(ssShift, [
+        { rowEntry: { sheetName: ledgerShift.getName(), rowNumber: 2, recordId: '2511' } },
+      ]);
+      assert.strictEqual(shiftCheck.usedFullScanFallback, true, 'A列ID不一致の行ずれ時は全件フォールバックすること');
+      assert.strictEqual(shiftCheck.fallbackReason, 'ROW_ID_MISMATCH');
+      assert.strictEqual(shiftCheck.rowByIdMap.has('2511'), false, 'ずれた別行(2512)を2511として返さないこと');
+
+      // 送信直前（チャンク再読込の直前）に行がずれても 2512 の値を 2511 へ誤送信しないこと（E2E）
+      ledgerShift.getRange(2, 1, 2, 19).setValues(shiftRowsBefore);
+      let getStep = 0;
+      installKintoneDbB2(dbShift, null, () => {
+        getStep++;
+        // 1回目=確認前、2回目=YES後再読込、3回目=チャンク直前kintone GET（直前の台帳読込より前→2回目の直後にずらす）
+        if (getStep === 2) {
+          ledgerShift.getRange(2, 1, 1, 19).setValues([shiftRowsBefore[1]]);
+          ledgerShift.getRange(3, 1, 1, 19).clearContent();
+        }
+      });
+      state.uiAlertResponse = 'YES';
+      const shiftE2e = sandbox.runLedgerSyncManual({ ss: ssShift });
+      assert.strictEqual(dbShift.get('2511').ourDoctor, '大江健介', '行ずれで消えた2511へ別行2512の値を誤送信しないこと');
+      assert.strictEqual(shiftE2e.heldCount >= 1, true, '行ずれで消えた2511は保留になること');
+
+      // (c) 送信直前に同じレコードIDの行が別行へ増えたとき: 送らず保留になること
+      const ssDup = new MockSpreadsheet();
+      state.activeSpreadsheet = ssDup;
+      const ledgerDup = sandbox.getOrCreateLedgerSheet(2026, ssDup);
+      ledgerDup.getRange(2, 1, 2, 19).setValues([
+        makeRowB2('2521', { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: '重複対象' }),
+        makeRowB2('2522', { ourDept: '整形外科', ourDoctor: '矢野勝巳', remarks: '正常対象' }),
+      ]);
+      const dbDup = new Map([
+        ['2521', { revision: '1', ...base }],
+        ['2522', { revision: '1', ...base }],
+      ]);
+      seedMetaB2(ssDup, '2521', ledgerDup.getName(), base, '1');
+      seedMetaB2(ssDup, '2522', ledgerDup.getName(), base, '1');
+
+      let dupGetStep = 0;
+      installKintoneDbB2(dbDup, null, () => {
+        dupGetStep++;
+        if (dupGetStep === 2) {
+          // YES後再読込の直後・チャンク送信直前に同一ID '2521' の行を末尾へ追加
+          ledgerDup.getRange(4, 1, 1, 19).setValues([
+            makeRowB2('2521', { ourDept: '内科', ourDoctor: '村山賢一郎', remarks: '後発重複行' }),
+          ]);
+        }
+      });
+      state.uiAlertResponse = 'YES';
+      const dupE2e = sandbox.runLedgerSyncManual({ ss: ssDup });
+      assert.strictEqual(dbDup.get('2521').ourDoctor, '大江健介', '送信前に重複IDが増えた2521は送信されないこと');
+      assert.strictEqual(dbDup.get('2522').ourDoctor, '矢野勝巳', '重複していない2522は正常送信されること');
+      assert.strictEqual(dupE2e.syncedCount, 1);
+      assert.strictEqual(dupE2e.heldCount, 1, '重複IDが増えた2521は保留になること');
+      assert.strictEqual(sandbox.readSyncMetaState(ssDup).metaMap.get('2521').status, '保留');
+    } finally {
+      resetHandlersB2();
+    }
+
+    recordPass(
+      '改善2-5 チャンク直前の対象行ピンポイント再読込・行ずれ/重複ID安全フォールバック',
+      '通常時は対象行のみ全列読取で正しく送信し、行ずれ時はID照合で全件フォールバックして誤送信を防ぎ、送信前に同一ID行が増えた場合は送らず保留になること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 2-6. 施設マスター急減警告の安全Slack送信（HTTPエラー応答本文・例外メッセージ非出力）
+  // --------------------------------------------------------------------------
+  {
+    const prevMasterToken = state.props.KINTONE_API_TOKEN_MASTER;
+    const prevSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    try {
+      state.props.KINTONE_API_TOKEN_MASTER = 'dummy-master-token-b2-6';
+      state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/FAC-B2';
+
+      const makeRows20 = () =>
+        Array.from({ length: 20 }, (_, i) => {
+          const n = String(i + 1).padStart(2, '0');
+          return [`FAC-S${n}`, `ダミー安全保護病院${n}`, `ダミー住所${n}`, `0952-60-00${n}`, `安全略称${n}`, '', ''];
+        });
+      const makeRecs5 = () =>
+        Array.from({ length: 5 }, (_, i) => {
+          const n = String(i + 1).padStart(2, '0');
+          return {
+            $id: { value: String(i + 1) },
+            更新用キー: { value: `FAC-S${n}` },
+            施設名: { value: `ダミー安全保護病院${n}` },
+            住所: { value: `ダミー住所${n}` },
+            FAX番号: { value: `0952-60-00${n}` },
+          };
+        });
+
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      sandbox.setupAllSheets();
+      const masterSheet = ss.getSheetByName('施設マスター');
+      const rows20 = makeRows20();
+      masterSheet.getRange(2, 1, 20, 7).setValues(rows20);
+
+      state.kintoneGetHandler = () => ({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ records: makeRecs5() }),
+      });
+
+      // (a) Slack が HTTP 500 + ダミー応答本文を返してもログに応答本文が出ないこと
+      state.httpRequests.length = 0;
+      state.logs.length = 0;
+      state.slackWebhookHandler = () => ({
+        getResponseCode: () => 500,
+        getContentText: () => 'DUMMY_SLACK_ERROR_BODY',
+      });
+
+      const dropRes = sandbox.syncFacilityMasterFromKintone({ isManual: false, ss });
+      assert.strictEqual(dropRes.synced, false);
+      assert.strictEqual(dropRes.reason, 'SUDDEN_DROP_GUARD');
+      assert.deepStrictEqual(
+        masterSheet.getRange(2, 1, 20, 7).getValues(),
+        rows20,
+        '急減中断時に既存シートが変わらないこと'
+      );
+
+      const slackReqs = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert.strictEqual(slackReqs.length, 1, '急減警告のSlack通知が1件送られること');
+      const slackPayloadStr = JSON.stringify(slackReqs[0].parsedPayload);
+      assert(
+        slackPayloadStr.includes('ABORTED_SUDDEN_DROP') &&
+          slackPayloadStr.includes('20') &&
+          slackPayloadStr.includes('5') &&
+          slackPayloadStr.includes('15'),
+        '急減警告Slack通知に状態(ABORTED_SUDDEN_DROP)と件数(20/5/15)が含まれること'
+      );
+      assert(!slackPayloadStr.includes('ダミー安全保護病院'), '通知に施設名が含まれないこと');
+
+      const logsText500 = state.logs.join('\n');
+      assert(!logsText500.includes('DUMMY_SLACK_ERROR_BODY'), 'Slackエラー応答本文がログに含まれないこと');
+      assert(logsText500.includes('HTTP 500'), 'ログにはHTTPステータス番号のみ記録されること');
+
+      // (b) Slack 送信時に例外が起きても、ログにはエラー名のみが出てメッセージやスタックは出ないこと
+      state.logs.length = 0;
+      state.slackWebhookHandler = () => {
+        const e = new TypeError('DUMMY_SLACK_THROW_SECRET_MSG');
+        e.stack = 'TypeError: DUMMY_SLACK_THROW_SECRET_MSG\n    at mockSlackThrow (mock:1:1)';
+        throw e;
+      };
+      const dropThrowRes = sandbox.syncFacilityMasterFromKintone({ isManual: false, ss });
+      assert.strictEqual(dropThrowRes.synced, false);
+      assert.strictEqual(dropThrowRes.reason, 'SUDDEN_DROP_GUARD');
+      const logsTextThrow = state.logs.join('\n');
+      assert(logsTextThrow.includes('TypeError'), '例外時はエラー名がログに記録されること');
+      assert(
+        !logsTextThrow.includes('DUMMY_SLACK_THROW_SECRET_MSG') && !logsTextThrow.includes('at mockSlackThrow'),
+        '例外メッセージやスタックがログに含まれないこと'
+      );
+    } finally {
+      resetHandlersB2();
+      if (prevMasterToken !== undefined) state.props.KINTONE_API_TOKEN_MASTER = prevMasterToken;
+      else delete state.props.KINTONE_API_TOKEN_MASTER;
+      if (prevSlackUrl !== undefined) state.props.SLACK_WEBHOOK_URL = prevSlackUrl;
+      else delete state.props.SLACK_WEBHOOK_URL;
+    }
+
+    recordPass(
+      '改善2-6 施設マスター急減警告の安全Slack送信（応答本文・例外詳細非出力）',
+      '急減警告でSlackがHTTP 500応答本文や例外を返してもログに応答本文・例外メッセージ・スタックを出さず、通知内容は件数と状態（ABORTED_SUDDEN_DROP）のみで施設名を含まないこと'
+    );
   }
 }
 
