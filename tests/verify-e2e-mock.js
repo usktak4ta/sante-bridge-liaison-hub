@@ -944,6 +944,9 @@ const sandbox = {
 
       // Slack Webhook
       if (url.includes('hooks.slack.com')) {
+        if (typeof state.slackWebhookHandler === 'function') {
+          return state.slackWebhookHandler(url, options, parsedPayload);
+        }
         return {
           getResponseCode: () => 200,
           getContentText: () => 'ok',
@@ -10677,8 +10680,10 @@ function recordPass(category, description) {
         { menu: '🔄 台帳→kintone同期', kind: 'item', label: '👀 台帳→kintone差分プレビュー（書き込みなし）', fnName: 'previewLedgerSyncManual' },
         { menu: '🔄 台帳→kintone同期', kind: 'item', label: '📌 同期の基準を作成（一致した行のみ）', fnName: 'createLedgerSyncBaselineManual' },
         { menu: '🔄 台帳→kintone同期', kind: 'item', label: '🔄 台帳の修正をkintoneへ同期（担当医・返書ステータス・備考）', fnName: 'runLedgerSyncManual' },
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '🌙 夜間自動同期をON（毎日1時台）', fnName: 'enableLedgerSyncNightlyTriggerMenu' },
+        { menu: '🔄 台帳→kintone同期', kind: 'item', label: '🌙 夜間自動同期をOFF', fnName: 'disableLedgerSyncNightlyTriggerMenu' },
       ],
-      '新サブメニュー「🔄 台帳→kintone同期」の4項目と順序・関数名が完全一致すること'
+      '新サブメニュー「🔄 台帳→kintone同期」の既存4項目＋末尾2項目と順序・関数名が完全一致すること'
     );
     const manualText = ss
       .getSheetByName(SH.MANUAL)
@@ -10941,6 +10946,566 @@ function recordPass(category, description) {
     recordPass(
       '台帳同期⑩ 基準作成のスクリプトロック排他＆確実解放・項目定義チェックのSANTE_CONFIG.PHASES(6分類)動的比較',
       'createLedgerSyncBaselineManualがロック取得不可時に基準を書かず解放保証し、checkKintoneFormFieldsManualがSANTE_CONFIG.PHASES(6分類)から想定選択肢を動的生成して旧4択との差分を検知すること'
+    );
+  }
+
+  // ============================================================================
+  // 4.8 台帳→kintone 夜間自動同期トリガー（毎日1時台・件数上限・ON/OFF・通知・ヘルスチェック）
+  // ============================================================================
+
+  // ① ON/OFF・重複防止・非YES/UI不可保護・既存トリガー温存・onOpen/setupAllSheets非登録
+  {
+    const savedTriggers = (state.triggers || []).slice();
+    try {
+      const ss = new MockSpreadsheet();
+      state.activeSpreadsheet = ss;
+      state.triggers = [
+        { handlerFunction: 'runScheduledFacilityMasterSync', getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { handlerFunction: 'runScheduledUnrepliedReminder', getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { handlerFunction: 'runScheduledUnrepliedReminder', getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+
+      // onOpen と setupAllSheets でトリガーが増えないこと
+      sandbox.onOpen();
+      sandbox.setupAllSheets();
+      assert.strictEqual(state.triggers.length, 3, 'onOpen/setupAllSheetsでトリガーが増えないこと');
+
+      // NO・CLOSE・UI不可・getUi例外では登録されないこと
+      ['NO', 'CLOSE'].forEach((btn) => {
+        state.uiAlertResponse = btn;
+        const r = sandbox.enableLedgerSyncNightlyTriggerMenu();
+        assert.strictEqual(r.enabled, false, `${btn}時は登録されないこと`);
+        assert.strictEqual(state.triggers.length, 3);
+      });
+      state.uiUnavailable = true;
+      try {
+        const rUi = sandbox.enableLedgerSyncNightlyTriggerMenu();
+        assert.strictEqual(rUi.enabled, false);
+        assert.strictEqual(rUi.reason, 'UI_UNAVAILABLE');
+        assert.strictEqual(state.triggers.length, 3);
+      } finally {
+        state.uiUnavailable = false;
+      }
+      state.throwOnGetUi = true;
+      try {
+        const rThrow = sandbox.enableLedgerSyncNightlyTriggerMenu();
+        assert.strictEqual(rThrow.enabled, false);
+        assert.strictEqual(rThrow.reason, 'UI_UNAVAILABLE');
+        assert.strictEqual(state.triggers.length, 3);
+      } finally {
+        state.throwOnGetUi = false;
+      }
+
+      // YES で毎日1時台の夜間トリガーがちょうど1件登録され、確認文に必須説明があること
+      state.uiAlerts = [];
+      state.uiAlertResponse = 'YES';
+      const on1 = sandbox.enableLedgerSyncNightlyTriggerMenu();
+      assert.strictEqual(on1.enabled, true);
+      assert.strictEqual(on1.triggerCount, 1);
+      assert(state.uiAlerts.length >= 1);
+      const confirmPrompt = state.uiAlerts[state.uiAlerts.length - 1].prompt;
+      assert(confirmPrompt.includes('1時台') && confirmPrompt.includes('20件') && confirmPrompt.includes('基準'));
+      const nightlyAfter1 = state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly');
+      assert.strictEqual(nightlyAfter1.length, 1);
+      assert.strictEqual(nightlyAfter1[0].everyDaysCount, 1, '毎日(everyDays(1))設定であること');
+      assert.strictEqual(nightlyAfter1[0].hour, 1, '1時台(atHour(1))設定であること');
+
+      // 2回連続 ON しても重複せずちょうど1件のままであること
+      state.uiAlertResponse = 'YES';
+      const on2 = sandbox.enableLedgerSyncNightlyTriggerMenu();
+      assert.strictEqual(on2.enabled, true);
+      const nightlyAfter2 = state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly');
+      assert.strictEqual(nightlyAfter2.length, 1, '2回ONしても重複せず1件であること');
+      assert.strictEqual(state.triggers.length, 4, '既存3トリガー＋夜間1トリガー＝4件であること');
+
+      // OFF で夜間トリガーだけが消え、施設マスター1件＋未返書リマインド2件は残ること
+      const offRes = sandbox.disableLedgerSyncNightlyTriggerMenu();
+      assert.strictEqual(offRes.disabled, true);
+      assert.strictEqual(offRes.deletedCount, 1);
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledLedgerSyncNightly').length,
+        0
+      );
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledFacilityMasterSync').length,
+        1,
+        '施設マスター同期トリガー1件が残ること'
+      );
+      assert.strictEqual(
+        state.triggers.filter((t) => t.getHandlerFunction() === 'runScheduledUnrepliedReminder').length,
+        2,
+        '未返書リマインドトリガー2件が残ること'
+      );
+    } finally {
+      state.triggers = savedTriggers;
+    }
+
+    recordPass(
+      '夜間自動同期① ON/OFF・重複防止・非YES/UI不可保護・既存トリガー温存・onOpen/setupAllSheets非登録',
+      'ONのYES時のみ毎日1時台でちょうど1件登録され2回押しても重複せず、NO/CLOSE/UI不可やonOpen/setupAllSheetsでは増えず、OFFで夜間トリガーのみ消去され既存3トリガーが温存されること'
+    );
+  }
+
+  // ② 件数上限（21件超過で停止＆PUT0件・メタ/台帳/A列不変・件数のみ通知 / 上限ちょうど20件は送信・カーソル後判定）
+  {
+    const savedSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/NIGHTLY';
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    const db = new Map();
+    const rows = [];
+    // 21件を台帳側のみ変更（上限20件超過）＋1件(ID=99)をkintone側変更（上限超過時に保留記録もされないことの確認用）
+    for (let i = 1; i <= 21; i++) {
+      const id = String(i);
+      rows.push(makeLedgerRow(id, { ourDept: '脳神経内科外科', ourDoctor: '田中淳', remarks: `ダミー夜間修正_${id}` }));
+      db.set(id, { revision: '1', ...base });
+      seedBaselineRow(ss, id, ledger.getName(), base, '1');
+    }
+    rows.push(makeLedgerRow('99', { ourDept: '内科', ourDoctor: '大江健介', remarks: '' }));
+    db.set('99', { revision: '2', ourDept: '内科', ourDoctor: '村山賢一郎', replyStatus: RS.UNCREATED, remarks: 'kintone側変更' });
+    seedBaselineRow(ss, '99', ledger.getName(), base, '1');
+    ledger.getRange(2, 1, rows.length, 19).setValues(rows);
+
+    installMockKintoneDb(db);
+    try {
+      const metaBefore = JSON.stringify(Array.from(sandbox.readSyncMetaState(ss).metaMap.entries()));
+      const ledgerColABefore = ledger.getRange(2, 1, rows.length, 1).getNotes();
+      state.httpRequests.length = 0;
+
+      const overRes = sandbox.runScheduledLedgerSyncNightly({ ss });
+      assert.strictEqual(overRes.executed, false);
+      assert.strictEqual(overRes.reason, 'STOPPED_OVER_LIMIT');
+      assert.strictEqual(overRes.status, '停止（件数超過）');
+      assert.strictEqual(overRes.plannedSendCount, 21);
+      assert.strictEqual(overRes.maxSendCount, 20);
+      const putOver = state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put');
+      assert.strictEqual(putOver.length, 0, '上限超過時はPUTが0件であること');
+      assert.strictEqual(
+        JSON.stringify(Array.from(sandbox.readSyncMetaState(ss).metaMap.entries())),
+        metaBefore,
+        '上限超過時は🔒 同期メタが一切変わらないこと'
+      );
+      assert.deepStrictEqual(
+        ledger.getRange(2, 1, rows.length, 1).getNotes(),
+        ledgerColABefore,
+        '上限超過時は台帳A列メモ（警告）も一切変わらないこと'
+      );
+      const slackOver = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert.strictEqual(slackOver.length, 1, '上限超過時にSlack通知が1件送られること');
+      const slackOverStr = JSON.stringify(slackOver[0].parsedPayload);
+      assert(slackOverStr.includes('停止（件数超過）') && slackOverStr.includes('21件') && slackOverStr.includes('20件'));
+      assert(!slackOverStr.includes('田中淳') && !slackOverStr.includes('ダミー夜間修正'), '通知に医師名・備考が含まれないこと');
+      const auditRowsOver = ss.getSheetByName(SH.AUDIT_LOG).getRange(2, 1, ss.getSheetByName(SH.AUDIT_LOG).getLastRow() - 1, 5).getValues();
+      assert.strictEqual(auditRowsOver.length, 1);
+      assert.strictEqual(auditRowsOver[0][3], '停止（件数超過）');
+      assert.strictEqual(auditRowsOver[0][4], '夜間自動');
+
+      // 1件を元に戻して送信予定ちょうど20件（上限ちょうど）＋カーソル後ちょうど20件なら送信されること
+      ledger.getRange(22, 12).setValue('内科'); // row 22 = ID 21
+      ledger.getRange(22, 13).setValue('大江健介');
+      ledger.getRange(22, 18).setValue('');
+      state.httpRequests.length = 0;
+
+      const exactRes = sandbox.runScheduledLedgerSyncNightly({ ss });
+      assert.strictEqual(exactRes.executed, true);
+      assert.strictEqual(exactRes.reason, 'OK');
+      assert.strictEqual(exactRes.syncedCount, 20, '上限ちょうど20件は送信されること');
+      assert.strictEqual(exactRes.heldCount, 1, 'kintone側変更(ID=99)は保留記録されること');
+      assert.strictEqual(db.get('1').ourDoctor, '田中淳');
+      assert.strictEqual(db.get('20').ourDoctor, '田中淳');
+      assert.strictEqual(db.get('99').ourDoctor, '村山賢一郎', '保留行は上書きされないこと');
+
+      // カーソル後件数判定: 全25件送信予定でも L2='5'（カーソル後20件）なら送信、L2='4'（カーソル後21件）なら停止
+      const ssCur = new MockSpreadsheet();
+      state.activeSpreadsheet = ssCur;
+      const ledgerCur = sandbox.getOrCreateLedgerSheet(2026, ssCur);
+      const dbCur = new Map();
+      const rowsCur = [];
+      for (let i = 1; i <= 25; i++) {
+        const id = String(i);
+        rowsCur.push(makeLedgerRow(id, { ourDept: '整形外科', ourDoctor: '矢野勝巳' }));
+        dbCur.set(id, { revision: '1', ...base });
+        seedBaselineRow(ssCur, id, ledgerCur.getName(), base, '1');
+      }
+      ledgerCur.getRange(2, 1, rowsCur.length, 19).setValues(rowsCur);
+      installMockKintoneDb(dbCur);
+      const metaCurSh = ssCur.getSheetByName(SH.SYNC_META);
+      metaCurSh.getRange(2, 12, 1, 2).setValues([['4', '2026-10-01 01:05:00']]); // カーソル後21件 > 20
+      const curOver = sandbox.runScheduledLedgerSyncNightly({ ss: ssCur });
+      assert.strictEqual(curOver.reason, 'STOPPED_OVER_LIMIT');
+      assert.strictEqual(curOver.plannedSendCount, 21);
+
+      metaCurSh.getRange(2, 12, 1, 2).setValues([['5', '2026-10-01 01:05:00']]); // カーソル後20件 === 20
+      const curOk = sandbox.runScheduledLedgerSyncNightly({ ss: ssCur });
+      assert.strictEqual(curOk.executed, true);
+      assert.strictEqual(curOk.syncedCount, 20, 'カーソル後ちょうど20件なら送信されること');
+      assert.strictEqual(dbCur.get('5').ourDoctor, '大江健介', 'カーソル以前(ID<=5)は送信されないこと');
+      assert.strictEqual(dbCur.get('6').ourDoctor, '矢野勝巳');
+      assert.strictEqual(dbCur.get('25').ourDoctor, '矢野勝巳');
+    } finally {
+      state.props.SLACK_WEBHOOK_URL = savedSlackUrl;
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '夜間自動同期② 件数上限（21件超過で停止＆PUT0件・メタ/台帳/A列不変・件数のみ通知 / 上限ちょうど20件は送信・カーソル後判定）',
+      '送信予定が上限20件を超えるとPUT0件かつ同期メタ/台帳/A列を変更せず停止（件数超過）＋件数のみSlack通知となり、カーソル後ちょうど20件では正常送信されること'
+    );
+  }
+
+  // ③ ロック排他＆見送り通知＆二重ロックなし・UNVERIFIED/由来保留非送信・基準未作成スキップ
+  {
+    const savedSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/NIGHTLY';
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    // 701: UNVERIFIED（kintone不一致 → 夜間1回目で送信結果未確認保留へ移行、PUT=0）
+    // 702: すでにUNVERIFIED由来保留（送信結果未確認（要確認））→ 夜間でもPUT=0かつ重複監査ログなし
+    // 703: 基準未作成・一致 → 夜間では基準登録も送信もしない
+    // 704: 基準未作成・不一致 → 夜間では基準登録も送信もしない
+    ledger.getRange(2, 1, 4, 19).setValues([
+      makeLedgerRow('701', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+      makeLedgerRow('702', { ourDept: '脳神経内科外科', ourDoctor: '田中淳' }),
+      makeLedgerRow('703', { ourDept: '内科', ourDoctor: '大江健介' }),
+      makeLedgerRow('704', { ourDept: '整形外科', ourDoctor: '矢野勝巳' }),
+    ]);
+    const db = new Map([
+      ['701', { revision: '1', ...base }],
+      ['702', { revision: '1', ...base }],
+      ['703', { revision: '1', ...base }],
+      ['704', { revision: '1', ...base }],
+    ]);
+    seedBaselineRow(ss, '701', ledger.getName(), base, '1');
+    seedBaselineRow(ss, '702', ledger.getName(), base, '1');
+    const metaSh = ss.getSheetByName(SH.SYNC_META);
+    metaSh.getRange(2, 9, 1, 2).setValues([['UNVERIFIED', '送信結果未確認（HTTP 500, code: GAIA_SV01）']]);
+    metaSh.getRange(3, 9, 1, 2).setValues([['保留', '送信結果未確認（要確認）']]);
+
+    installMockKintoneDb(db);
+    try {
+      // (a) ロック取得不可: 何も送らず見送り通知し、二重ロックしない
+      state.lockBusy = true;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      const busyRes = sandbox.runScheduledLedgerSyncNightly({ ss });
+      assert.strictEqual(busyRes.reason, 'LOCK_BUSY');
+      assert.strictEqual(state.lockTryCount, 1);
+      assert.strictEqual(state.lockReleaseCount, 0);
+      assert.strictEqual(
+        state.httpRequests.filter((r) => r.url.includes('/k/v1/records.json')).length,
+        0,
+        'ロック取得不可時はkintone通信ゼロであること'
+      );
+      const slackBusy = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert.strictEqual(slackBusy.length, 1);
+      assert(JSON.stringify(slackBusy[0].parsedPayload).includes('ロック使用中のため見送り'));
+
+      // (b) ロック取得可能: ロック1回取得＆1回解放、UNVERIFIED/由来保留はPUT=0、基準未作成703/704は未登録・未送信
+      state.lockBusy = false;
+      state.lockTryCount = 0;
+      state.lockReleaseCount = 0;
+      state.httpRequests.length = 0;
+      const n1 = sandbox.runScheduledLedgerSyncNightly({ ss });
+      assert.strictEqual(state.lockTryCount, 1, 'ロックを二重に取得しないこと');
+      assert.strictEqual(state.lockReleaseCount, 1, '処理後に必ずロックを解放すること');
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0,
+        'UNVERIFIED・由来保留・基準未作成に対しPUT=0であること'
+      );
+      assert.strictEqual(n1.heldCount, 1, '701がUNVERIFIEDから保留へ移行し1件計上、既保留702は重複計上されないこと');
+      const metaAfter1 = sandbox.readSyncMetaState(ss).metaMap;
+      assert.strictEqual(metaAfter1.get('701').status, '保留');
+      assert.strictEqual(metaAfter1.get('701').holdReason, '送信結果未確認（要確認）');
+      assert.strictEqual(metaAfter1.get('702').status, '保留');
+      assert.strictEqual(metaAfter1.has('703'), false, '基準未作成(一致)703の基準を自動作成しないこと');
+      assert.strictEqual(metaAfter1.has('704'), false, '基準未作成(不一致)704の基準を自動作成しないこと');
+
+      // (c) 翌夜（状態変化なし）: 701/702とも同じ保留理由のまま → PUT=0・監査ログ増加0・Slack通知0
+      const auditCountBeforeN2 = ss.getSheetByName(SH.AUDIT_LOG).getLastRow();
+      state.httpRequests.length = 0;
+      const n2 = sandbox.runScheduledLedgerSyncNightly({ ss });
+      assert.strictEqual(n2.notified, false, '既保留のまま変化がない夜はSlack通知しないこと');
+      assert.strictEqual(state.httpRequests.filter((r) => r.url.includes('hooks.slack.com')).length, 0);
+      assert.strictEqual(
+        state.httpRequests.filter((r) => String((r.options && r.options.method) || '').toLowerCase() === 'put').length,
+        0
+      );
+      assert.strictEqual(
+        ss.getSheetByName(SH.AUDIT_LOG).getLastRow(),
+        auditCountBeforeN2,
+        'すでに同じ理由で保留になっている行を毎晩監査ログへ書き足さないこと'
+      );
+    } finally {
+      state.lockBusy = false;
+      state.props.SLACK_WEBHOOK_URL = savedSlackUrl;
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '夜間自動同期③ ロック排他＆見送り通知＆二重ロックなし・UNVERIFIED/由来保留非送信・基準未作成スキップ・既保留の毎晩重複記録抑止',
+      'ロック使用中時は通信ゼロで見送り通知、通常時はロック1回取得・解放、UNVERIFIED/由来保留/基準未作成は送信・基準作成されず、既保留は毎晩監査ログや通知を繰り返さないこと'
+    );
+  }
+
+  // ④ 画面なし環境（getUi例外・toast/alertゼロ）・静かな夜非通知・通知/ログ非露出（医師名・備考・レコードID・応答本文ゼロ）・監査ログ実行方法
+  {
+    const savedSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/NIGHTLY';
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    ledger.getRange(2, 1, 1, 19).setValues([
+      makeLedgerRow('88776', { ourDept: '内科', ourDoctor: '大江健介', remarks: '' }),
+    ]);
+    const db = new Map([['88776', { revision: '1', ...base }]]);
+    seedBaselineRow(ss, '88776', ledger.getName(), base, '1');
+
+    installMockKintoneDb(db);
+    state.throwOnGetUi = true;
+    try {
+      // (a) 何も変化がない静かな夜: getUi例外環境でも完走、toast/alertゼロ、Slack通知ゼロ
+      ss.toasts = [];
+      state.uiAlerts = [];
+      state.httpRequests.length = 0;
+      const quietRes = sandbox.runScheduledLedgerSyncNightly({ year: 2026, month: 12, hour: 1 }); // GAS時間トリガーイベント想定
+      assert.strictEqual(quietRes.notified, false);
+      assert.strictEqual(ss.toasts.length, 0, '夜間処理でtoastを呼ばないこと');
+      assert.strictEqual(state.uiAlerts.length, 0, '夜間処理でui.alertを呼ばないこと');
+      assert.strictEqual(state.httpRequests.filter((r) => r.url.includes('hooks.slack.com')).length, 0, '変化なしの夜はSlack通知しないこと');
+
+      // (b) 1件変更あり＋SlackがHTTP 500＆機密応答本文を返す異常系: 医師名・備考・レコードID・応答本文が通知にもLoggerにも一切出ないこと
+      ledger.getRange(2, 12).setValue('脳神経内科外科');
+      ledger.getRange(2, 13).setValue('田中淳');
+      ledger.getRange(2, 18).setValue('秘密ダミー備考XYZ123');
+      state.logs = [];
+      state.httpRequests.length = 0;
+      state.slackWebhookHandler = () => ({
+        getResponseCode: () => 500,
+        getContentText: () => 'SENSITIVE-SLACK-RESPONSE-BODY-999',
+      });
+      const activeRes = sandbox.runScheduledLedgerSyncNightly({ year: 2026, month: 12, hour: 1 });
+      assert.strictEqual(activeRes.executed, true);
+      assert.strictEqual(activeRes.syncedCount, 1);
+      assert.strictEqual(activeRes.notified, true);
+      assert.strictEqual(ss.toasts.length, 0, '夜間処理でtoastを呼ばないこと');
+      assert.strictEqual(state.uiAlerts.length, 0, '夜間処理でui.alertを呼ばないこと');
+
+      const slackReqs = state.httpRequests.filter((r) => r.url.includes('hooks.slack.com'));
+      assert.strictEqual(slackReqs.length, 1);
+      const allNotifyAndLogs = JSON.stringify(slackReqs[0].parsedPayload) + '\n' + state.logs.join('\n');
+      ['田中淳', '秘密ダミー備考XYZ123', '88776', 'SENSITIVE-SLACK-RESPONSE-BODY-999'].forEach((secret) => {
+        assert(!allNotifyAndLogs.includes(secret), `Slack通知およびログに「${secret}」が含まれないこと`);
+      });
+
+      // 監査ログの実行方法が「夜間自動」で値が書かれないこと
+      const auditSh = ss.getSheetByName(SH.AUDIT_LOG);
+      const auditRow = auditSh.getRange(auditSh.getLastRow(), 1, 1, 5).getValues()[0];
+      assert.strictEqual(auditRow[1], '88776');
+      assert.strictEqual(auditRow[3], '送信');
+      assert.strictEqual(auditRow[4], '夜間自動');
+      const auditText = auditRow.join('\t');
+      assert(!auditText.includes('田中淳') && !auditText.includes('秘密ダミー備考XYZ123'));
+
+      // (c) 手動同期は引き続き「手動」のままであること
+      state.throwOnGetUi = false;
+      ledger.getRange(2, 18).setValue('手動確認ダミー備考');
+      state.uiAlertResponse = 'YES';
+      const manRes = sandbox.runLedgerSyncManual({ ss });
+      assert.strictEqual(manRes.syncedCount, 1);
+      const auditRowManual = auditSh.getRange(auditSh.getLastRow(), 1, 1, 5).getValues()[0];
+      assert.strictEqual(auditRowManual[4], '手動', '手動同期の監査ログ実行方法は「手動」のままであること');
+
+      // (d) スプレッドシート取得不可時も例外停止せず状態のみ通知すること
+      state.throwOnGetUi = true;
+      state.activeSpreadsheet = null;
+      state.httpRequests.length = 0;
+      const noSsRes = sandbox.runScheduledLedgerSyncNightly();
+      assert.strictEqual(noSsRes.reason, 'NO_SPREADSHEET');
+      assert.strictEqual(state.httpRequests.filter((r) => r.url.includes('hooks.slack.com')).length, 1);
+    } finally {
+      state.throwOnGetUi = false;
+      state.slackWebhookHandler = null;
+      state.activeSpreadsheet = ss;
+      state.props.SLACK_WEBHOOK_URL = savedSlackUrl;
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '夜間自動同期④ 画面なし環境（getUi例外・toast/alertゼロ）・静かな夜非通知・通知/ログ非露出・監査ログ実行方法(夜間自動/手動)',
+      'getUi例外環境でtoast/alertゼロのまま完走し、変化なしの夜は非通知、通知・ログに医師名/備考/レコードID/応答本文が出ず、監査ログの実行方法が夜間自動・手動で正しく記録されること'
+    );
+  }
+
+  // ⑤ 270秒超過時の L2:M2 中断保存＆翌日夜間での続き処理（続き用トリガー非作成）
+  {
+    const savedTriggers = (state.triggers || []).slice();
+    const savedSlackUrl = state.props.SLACK_WEBHOOK_URL;
+    state.props.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/NIGHTLY';
+    state.triggers = [];
+    const ss = new MockSpreadsheet();
+    state.activeSpreadsheet = ss;
+    const ledger = sandbox.getOrCreateLedgerSheet(2026, ss);
+    const base = { ourDept: '内科', ourDoctor: '大江健介', replyStatus: RS.UNCREATED, remarks: '' };
+    const db = new Map();
+    const rows = [];
+    ['801', '802', '803', '804'].forEach((id) => {
+      rows.push(makeLedgerRow(id, { ourDept: '整形外科', ourDoctor: '矢野勝巳' }));
+      db.set(id, { revision: '1', ...base });
+      seedBaselineRow(ss, id, ledger.getName(), base, '1');
+    });
+    ledger.getRange(2, 1, rows.length, 19).setValues(rows);
+
+    let putCallCount = 0;
+    let fakeClock = 1700000000000;
+    installMockKintoneDb(db, (url, options, parsedPayload) => {
+      if (String((options && options.method) || '').toLowerCase() === 'put') {
+        putCallCount++;
+        const recs = (parsedPayload && parsedPayload.records) || [];
+        const respRecs = recs.map((item) => {
+          const cur = db.get(String(item.id));
+          cur.ourDept = item.record[fc.OUR_DEPT].value;
+          cur.ourDoctor = item.record[fc.OUR_DOCTOR].value;
+          cur.remarks = item.record[fc.REMARKS].value;
+          cur.revision = String(Number(cur.revision) + 1);
+          return { id: String(item.id), revision: cur.revision };
+        });
+        // 1チャンク目完了後に270秒超過させる
+        fakeClock += 280000;
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ records: respRecs }) };
+      }
+      return { getResponseCode: () => 200, getContentText: () => '{}' };
+    });
+    try {
+      // 1夜目: 2件送信して270秒超過 → L2:M2 へ '802' を保存し、続き用トリガーは一切作らない
+      const night1 = sandbox.runScheduledLedgerSyncNightly({
+        ss,
+        chunkSize: 2,
+        nowFn: () => fakeClock,
+      });
+      assert.strictEqual(night1.interrupted, true);
+      assert.strictEqual(night1.syncedCount, 2);
+      assert.strictEqual(night1.remainingCount, 2);
+      assert.strictEqual(night1.resumeCursor, '802');
+      assert.strictEqual(sandbox.readSyncMetaState(ss).resumeAfterId, '802');
+      assert.strictEqual(state.triggers.length, 0, '270秒中断時に続き用の1回きりトリガーを作成しないこと');
+
+      // 2夜目（翌日夜間想定）: 続き(803, 804)のみ送信し、完了後にカーソルをクリア
+      const night2Clock = 1700086400000;
+      putCallCount = 0;
+      const night2 = sandbox.runScheduledLedgerSyncNightly({
+        ss,
+        chunkSize: 2,
+        nowFn: () => night2Clock,
+      });
+      assert.strictEqual(night2.interrupted, false);
+      assert.strictEqual(night2.syncedCount, 2, '2夜目で残り2件(803, 804)のみ送信されること');
+      assert.strictEqual(putCallCount, 1);
+      assert.strictEqual(sandbox.readSyncMetaState(ss).resumeAfterId, '', '完走後にL2カーソルがクリアされること');
+      assert.strictEqual(db.get('801').revision, '2', '1夜目送信済の801が再送されないこと');
+      assert.strictEqual(db.get('804').revision, '2', '2夜目の804が送信完了していること');
+      assert.strictEqual(state.triggers.length, 0, '2夜目完了後もトリガーを作成しないこと');
+    } finally {
+      state.triggers = savedTriggers;
+      state.props.SLACK_WEBHOOK_URL = savedSlackUrl;
+      resetKintoneMockHandlers();
+    }
+
+    recordPass(
+      '夜間自動同期⑤ 270秒超過時のL2:M2中断保存＆翌日夜間での続き処理（続き用トリガー非作成）',
+      '270秒超過時に🔒 同期メタL2:M2へ途中位置を保存して1回きりトリガーを作らず終了し、翌日の夜間実行で続きのレコードのみ処理してカーソルをクリアすること'
+    );
+  }
+
+  // ⑥ ヘルスチェック（夜間0件OFF正常・1件ON正常・2件重複警告・既存2トリガー判定不変）＆マニュアル夜間説明確認
+  {
+    const savedProps = { ...state.props };
+    const savedTriggers = (state.triggers || []).slice();
+    try {
+      state.props = {
+        KINTONE_DOMAIN: 'dummy-clinic.cybozu.com',
+        KINTONE_APP_ID: '195',
+        KINTONE_MASTER_APP_ID: '175',
+        KINTONE_API_TOKEN: 'dummy-token-195',
+        KINTONE_API_TOKEN_MASTER: 'dummy-token-175',
+        REPORT_TEMPLATE_DOC_ID: 'dummy-tpl-001',
+        REPORT_OUTPUT_FOLDER_ID: 'dummy-folder-001',
+        SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T000/B000/DUMMY',
+        LW_CLIENT_ID: 'dummy-lw-id',
+        LW_CLIENT_SECRET: 'dummy-lw-sec',
+        LW_SERVICE_ACCOUNT: 'dummy@example.com',
+        LW_PRIVATE_KEY: 'dummy-key',
+        LW_BOT_ID: '12345',
+        LW_REMINDER_TARGET_ID: 'dummy-channel',
+      };
+      const ssHc = new MockSpreadsheet();
+      state.activeSpreadsheet = ssHc;
+      sandbox.setupAllSheets();
+
+      // (a) 夜間0件: OFF（未登録）で ✅ 正常
+      state.triggers = [
+        { getHandlerFunction: () => 'runScheduledFacilityMasterSync' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+        { getHandlerFunction: () => 'runScheduledUnrepliedReminder' },
+      ];
+      const hc0 = sandbox.runSystemHealthCheck(ssHc);
+      assert.strictEqual(hc0.ok, true);
+      assert.strictEqual(hc0.triggers.ledgerSyncNightly.count, 0);
+      assert.strictEqual(hc0.triggers.ledgerSyncNightly.status, 'OFF（未登録）');
+      assert(hc0.reportText.includes('✅ 正常（全項目クリア）') && hc0.reportText.includes('OFF（未登録）'));
+
+      // (b) 夜間1件: ON（登録済・1件）で ✅ 正常
+      state.triggers.push({ getHandlerFunction: () => 'runScheduledLedgerSyncNightly' });
+      const hc1 = sandbox.runSystemHealthCheck(ssHc);
+      assert.strictEqual(hc1.ok, true);
+      assert.strictEqual(hc1.triggers.ledgerSyncNightly.count, 1);
+      assert.strictEqual(hc1.triggers.ledgerSyncNightly.status, 'ON（登録済・1件）');
+      assert(hc1.reportText.includes('✅ 正常（全項目クリア）') && hc1.reportText.includes('ON（登録済・1件）'));
+
+      // (c) 夜間2件: 要確認（重複の可能性・2件）で ⚠ 要確認項目あり (ok: false)
+      state.triggers.push({ getHandlerFunction: () => 'runScheduledLedgerSyncNightly' });
+      const hc2 = sandbox.runSystemHealthCheck(ssHc);
+      assert.strictEqual(hc2.ok, false);
+      assert.strictEqual(hc2.triggers.ledgerSyncNightly.count, 2);
+      assert.strictEqual(hc2.triggers.ledgerSyncNightly.status, '要確認（重複の可能性・2件）');
+      assert(hc2.reportText.includes('⚠ 要確認項目あり') && hc2.reportText.includes('要確認（重複の可能性・2件）'));
+
+      // (d) 既存トリガー0件のままなら夜間0件でも ok: false が維持されること
+      state.triggers = [];
+      const hcNone = sandbox.runSystemHealthCheck(ssHc);
+      assert.strictEqual(hcNone.ok, false);
+      assert.strictEqual(hcNone.triggers.ledgerSyncNightly.status, 'OFF（未登録）');
+
+      // (e) マニュアル本文に夜間自動同期の必須記載と新2メニュー名が含まれ、A1:D5に「来院日」がないこと
+      const manualSh = ssHc.getSheetByName(SH.MANUAL);
+      const manualStr = manualSh
+        .getRange(1, 1, manualSh.getLastRow(), 2)
+        .getValues()
+        .map((r) => `${r[0]}\t${r[1]}`)
+        .join('\n');
+      [
+        '14b7cf9',
+        '🌙 夜間自動同期をON（毎日1時台）',
+        '🌙 夜間自動同期をOFF',
+        '毎日1時台',
+        '20件',
+        '翌日の夜間に続きから処理',
+        'kintone から台帳への取り込みはありません',
+      ].forEach((kw) => assert(manualStr.includes(kw), `マニュアルに夜間同期記載「${kw}」が含まれること`));
+    } finally {
+      state.props = savedProps;
+      state.triggers = savedTriggers;
+    }
+
+    recordPass(
+      '夜間自動同期⑥ ヘルスチェック（0件OFF正常・1件ON正常・2件重複警告・既存判定不変）＆マニュアル夜間記載確認',
+      'ヘルスチェックで夜間自動同期が0件OFF/1件ONなら正常・2件以上で要確認となり、既存トリガー判定が不変で、マニュアルにも夜間自動同期の説明と新2メニューが正確に記載されていること'
     );
   }
 }
