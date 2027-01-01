@@ -2253,40 +2253,8 @@ function executeBatchProcess(options) {
         colData.row4Note = '';
       }
 
-      // 同一消込先ID競合チェック（返書・後方共通。🔓重複確認済であっても絶対にバイパスしない）
-      const isReplyOrBackward =
-        colData.phase === SANTE_CONFIG.PHASES.REPLY ||
-        colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
-      const isAlreadyRepliedByNote = String(colData.row18Note || '').includes('[消込完了]');
-      if (
-        isReplyOrBackward &&
-        !isAlreadyRepliedByNote &&
-        parsedManualTarget &&
-        parsedManualTarget.kintoneRecordId
-      ) {
-        const tid = parsedManualTarget.kintoneRecordId;
-        if (seenTargetRecordIdToCol.has(tid)) {
-          const firstLetter = columnNumberToLetter(seenTargetRecordIdToCol.get(tid));
-          const conflictStatus = `${S.TARGET_ID_CONFLICT_PREFIX}（${firstLetter}列と競合）`;
-          setStatusCell(
-            colData.colNumber,
-            conflictStatus,
-            `${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。競合を解消するまで自動消込を停止します（🔓重複ガード解除では通せません）。`
-          );
-          inputSheet
-            .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
-            .setBackground(TARGET_WARNING_BG)
-            .setNote(
-              `⚠ ${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。後の返書日で上書きされるのを防ぐため自動消込を停止しました（🔓重複ガード解除では通せません）。`
-            );
-          colData.syncStatus = conflictStatus;
-          colData._isConflictBlocked = true;
-          return;
-        }
-        seenTargetRecordIdToCol.set(tid, colData.colNumber);
-      }
-
       // 重複・同日別科・バッチ内重複ガード（新規登録対象の前方・後方）
+      // ※同一消込先ID競合チェックより先に判定し、重複で止まる後方列が消込先IDを占有しないようにする
       const isNewRegisterPhase =
         colData.phase === SANTE_CONFIG.PHASES.FORWARD ||
         colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
@@ -2348,6 +2316,40 @@ function executeBatchProcess(options) {
           }
         }
         leftNewRegisterCols.push(colData);
+      }
+
+      // 同一消込先ID競合チェック（返書・後方共通。重複で止まらなかった列のみ対象、🔓重複確認済であっても絶対にバイパスしない）
+      const isReplyOrBackward =
+        colData.phase === SANTE_CONFIG.PHASES.REPLY ||
+        colData.phase === SANTE_CONFIG.PHASES.BACKWARD;
+      const isAlreadyRepliedByNote = String(colData.row18Note || '').includes('[消込完了]');
+      if (
+        !colData._isDuplicateBlocked &&
+        isReplyOrBackward &&
+        !isAlreadyRepliedByNote &&
+        parsedManualTarget &&
+        parsedManualTarget.kintoneRecordId
+      ) {
+        const tid = parsedManualTarget.kintoneRecordId;
+        if (seenTargetRecordIdToCol.has(tid)) {
+          const firstLetter = columnNumberToLetter(seenTargetRecordIdToCol.get(tid));
+          const conflictStatus = `${S.TARGET_ID_CONFLICT_PREFIX}（${firstLetter}列と競合）`;
+          setStatusCell(
+            colData.colNumber,
+            conflictStatus,
+            `${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。競合を解消するまで自動消込を停止します（🔓重複ガード解除では通せません）。`
+          );
+          inputSheet
+            .getRange(rows.TARGET_RECORD_INFO, colData.colNumber)
+            .setBackground(TARGET_WARNING_BG)
+            .setNote(
+              `⚠ ${firstLetter}列と同じ消込先（kintone#${tid}）を指しています。後の返書日で上書きされるのを防ぐため自動消込を停止しました（🔓重複ガード解除では通せません）。`
+            );
+          colData.syncStatus = conflictStatus;
+          colData._isConflictBlocked = true;
+          return;
+        }
+        seenTargetRecordIdToCol.set(tid, colData.colNumber);
       }
     });
 
@@ -2511,37 +2513,74 @@ function executeBatchProcess(options) {
             }));
             appendRecordsToLedger(chunkLedgerRows, ss);
 
-            chunk.forEach((item, idx) => {
-              const colData = item._colData;
-              const colNum = colData.colNumber;
-              const recId = chunkIds[idx] || '';
+            if (chunk.length > 0) {
+              let minCol = chunk[0]._colData.colNumber;
+              let maxCol = minCol;
+              chunk.forEach((item) => {
+                const c = item._colData.colNumber;
+                if (c < minCol) minCol = c;
+                if (c > maxCol) maxCol = c;
+              });
+              const spanCols = maxCol - minCol + 1;
 
-              const visitNote = `kintone登録済: レコードID #${recId} (${nowStr})`;
-              inputSheet.getRange(rows.VISIT_DATE, colNum).setNote(visitNote);
-              colData.row5Note = visitNote;
-              colData._alreadyPosted = true;
+              const visitRange = inputSheet.getRange(rows.VISIT_DATE, minCol, 1, spanCols);
+              const statusRange = inputSheet.getRange(statusRow, minCol, 1, spanCols);
+              const visitNotes = visitRange.getNotes();
+              const statusValues = statusRange.getValues();
+              const statusBgs = statusRange.getBackgrounds();
+              const statusNotes = statusRange.getNotes();
 
-              if (colData._hasPendingReplyPut) {
-                // 消込先がある後方（逆紹介）列は、返書消込PUT完了まで完了扱い・自動クリア対象にしない
-                const awaitStatus = S.POSTED_AWAITING_REPLY_PUT;
-                inputSheet
-                  .getRange(statusRow, colNum)
-                  .setValue(awaitStatus)
-                  .setBackground(getInputStatusCellBackground(awaitStatus))
-                  .clearNote();
-                colData.syncStatus = awaitStatus;
-              } else {
-                inputSheet
-                  .getRange(statusRow, colNum)
-                  .setValue(S.SYNCED)
-                  .setBackground('#d9ead3')
-                  .clearNote();
-                colData.syncStatus = S.SYNCED;
-                if (item._matchType !== 'partial') {
-                  syncedColNumbersSet.add(colNum);
+              const pendingUpdates = [];
+              chunk.forEach((item, idx) => {
+                const colData = item._colData;
+                const colNum = colData.colNumber;
+                const colOffset = colNum - minCol;
+                const recId = chunkIds[idx] || '';
+
+                const visitNote = `kintone登録済: レコードID #${recId} (${nowStr})`;
+                visitNotes[0][colOffset] = visitNote;
+
+                if (colData._hasPendingReplyPut) {
+                  // 消込先がある後方（逆紹介）列は、返書消込PUT完了まで完了扱い・自動クリア対象にしない
+                  const awaitStatus = S.POSTED_AWAITING_REPLY_PUT;
+                  statusValues[0][colOffset] = awaitStatus;
+                  statusBgs[0][colOffset] = getInputStatusCellBackground(awaitStatus);
+                  statusNotes[0][colOffset] = '';
+                  pendingUpdates.push({
+                    colData: colData,
+                    colNum: colNum,
+                    visitNote: visitNote,
+                    syncStatus: awaitStatus,
+                    addSynced: false,
+                  });
+                } else {
+                  statusValues[0][colOffset] = S.SYNCED;
+                  statusBgs[0][colOffset] = '#d9ead3';
+                  statusNotes[0][colOffset] = '';
+                  pendingUpdates.push({
+                    colData: colData,
+                    colNum: colNum,
+                    visitNote: visitNote,
+                    syncStatus: S.SYNCED,
+                    addSynced: item._matchType !== 'partial',
+                  });
                 }
-              }
-            });
+              });
+
+              visitRange.setNotes(visitNotes);
+              statusRange.setValues(statusValues);
+              statusRange.setBackgrounds(statusBgs);
+              statusRange.setNotes(statusNotes);
+
+              pendingUpdates.forEach((u) => {
+                u.colData.row5Note = u.visitNote;
+                u.colData._alreadyPosted = true;
+                u.colData.syncStatus = u.syncStatus;
+                if (u.addSynced) {
+                  syncedColNumbersSet.add(u.colNum);
+                }
+              });
+            }
 
             kintonePosted += chunk.length;
             flushSafe();
@@ -2652,28 +2691,61 @@ function executeBatchProcess(options) {
             try {
               ledgerUpdated += updateLedgerReplyRecords(chunk, ss);
 
-              chunk.forEach((item) => {
-                const colNum = item.colData.colNumber;
-                const targetCell = inputSheet.getRange(rows.TARGET_RECORD_INFO, colNum);
-                const prevNote = targetCell.getNote();
-                targetCell
-                  .setNote(
-                    `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`
-                  )
-                  .setBackground(null);
+              if (chunk.length > 0) {
+                let minCol = chunk[0].colData.colNumber;
+                let maxCol = minCol;
+                chunk.forEach((item) => {
+                  const c = item.colData.colNumber;
+                  if (c < minCol) minCol = c;
+                  if (c > maxCol) maxCol = c;
+                });
+                const spanCols = maxCol - minCol + 1;
 
-                inputSheet
-                  .getRange(statusRow, colNum)
-                  .setValue(S.SYNCED)
-                  .setBackground('#d9ead3')
-                  .clearNote();
-                item.colData.syncStatus = S.SYNCED;
+                const targetRange = inputSheet.getRange(rows.TARGET_RECORD_INFO, minCol, 1, spanCols);
+                const statusRange = inputSheet.getRange(statusRow, minCol, 1, spanCols);
+                const targetNotes = targetRange.getNotes();
+                const targetBgs = targetRange.getBackgrounds();
+                const statusValues = statusRange.getValues();
+                const statusBgs = statusRange.getBackgrounds();
+                const statusNotes = statusRange.getNotes();
 
-                const resolvedFacility = ledgerCache.resolveFacilityCached(item.colData.facilityName);
-                if (resolvedFacility.matchType !== 'partial') {
-                  syncedColNumbersSet.add(colNum);
-                }
-              });
+                const pendingUpdates = [];
+                chunk.forEach((item) => {
+                  const colNum = item.colData.colNumber;
+                  const colOffset = colNum - minCol;
+                  const prevNote = targetNotes[0][colOffset] || '';
+                  const nextTargetNote = `${prevNote ? prevNote + '\n' : ''}[消込完了] kintone#${item.kintoneRecordId} / 返書日:${item.replyDate} (${nowStr})`;
+
+                  targetNotes[0][colOffset] = nextTargetNote;
+                  targetBgs[0][colOffset] = null;
+
+                  statusValues[0][colOffset] = S.SYNCED;
+                  statusBgs[0][colOffset] = '#d9ead3';
+                  statusNotes[0][colOffset] = '';
+
+                  const resolvedFacility = ledgerCache.resolveFacilityCached(item.colData.facilityName);
+                  pendingUpdates.push({
+                    colData: item.colData,
+                    colNum: colNum,
+                    nextTargetNote: nextTargetNote,
+                    addSynced: resolvedFacility.matchType !== 'partial',
+                  });
+                });
+
+                targetRange.setNotes(targetNotes);
+                targetRange.setBackgrounds(targetBgs);
+                statusRange.setValues(statusValues);
+                statusRange.setBackgrounds(statusBgs);
+                statusRange.setNotes(statusNotes);
+
+                pendingUpdates.forEach((u) => {
+                  u.colData.row18Note = u.nextTargetNote;
+                  u.colData.syncStatus = S.SYNCED;
+                  if (u.addSynced) {
+                    syncedColNumbersSet.add(u.colNum);
+                  }
+                });
+              }
 
               kintonePutUpdated += chunk.length;
               flushSafe();
@@ -5312,7 +5384,7 @@ function buildManualSheetRows() {
     [ROWS.FACILITY_DEPT]: '相手先医療機関の診療科（自由記述）。重複・同日別科の比較時は表記ゆれを統一して比べます。',
     [ROWS.FACILITY_DOCTOR]: '相手先の医師名（連名表記にも対応）。5重ロックのロック3と重複チェックに使います。',
     [ROWS.OUR_DEPT]: `5択プルダウン（${K.OUR_DEPT_OPTIONS.join(' / ')}）。`,
-    [ROWS.OUR_DOCTOR]: `現役${K.OUR_DOCTOR_OPTIONS.length}名（常勤7名＋非常勤6名）のプルダウン。登録外の医師名が入ると薄黄色背景と警告メモが付き、そのまま一括実行すると kintone・台帳の担当医師は空欄になって備考欄へ退避されます。`,
+    [ROWS.OUR_DOCTOR]: `現役${K.OUR_DOCTOR_OPTIONS.length}名のプルダウン。登録外の医師名が入ると薄黄色背景と警告メモが付き、そのまま一括実行すると kintone・台帳の担当医師は空欄になって備考欄へ退避されます。`,
     [ROWS.NEED_FIRST_REPORT]: `チェックボックス。「${PH.FORWARD}」かつ受診日確定かつ「${VT.INPATIENT}」のときだけ初期 ON（手動で ON/OFF 変更可）。ON で16行目が空欄の列に対して第一報ドキュメントを作ります。`,
     [ROWS.REPORT_DOC_URL]: '生成された第一報 Google ドキュメントの URL が自動入力されます。すでに URL がある列は再作成されません。',
     [ROWS.FAX_SENT]: `チェックボックス。一括実行時に ON なら FAX送信状況が「${FS.SENT}」（OFF かつ第一報作成 ON なら「${FS.UNSENT}」、両方 OFF なら「${FS.NOT_REQUIRED}」）。処理後の列整理の判定にも使います。`,
