@@ -7914,6 +7914,18 @@ function recordPass(category, description) {
         }
         return origSetValue(v);
       };
+      const origSetValues = rng.setValues.bind(rng);
+      rng.setValues = (matrix) => {
+        if (
+          failSyncedWriteB &&
+          Array.isArray(matrix) &&
+          matrix.some((row) => Array.isArray(row) && row.includes('✅ kintone反映済'))
+        ) {
+          failSyncedWriteB = false;
+          throw new Error('Input sheet setValues failed');
+        }
+        return origSetValues(matrix);
+      };
       return rng;
     };
     state.kintoneCustomHandler = (url, options) => {
@@ -7978,6 +7990,18 @@ function recordPass(category, description) {
               throw new Error('Input sheet PUT status failed');
             }
             return origSetValue(v);
+          };
+          const origSetValues = rng.setValues.bind(rng);
+          rng.setValues = (matrix) => {
+            if (
+              failOnceInputC &&
+              Array.isArray(matrix) &&
+              matrix.some((row) => Array.isArray(row) && row.includes('✅ kintone反映済'))
+            ) {
+              failOnceInputC = false;
+              throw new Error('Input sheet PUT status setValues failed');
+            }
+            return origSetValues(matrix);
           };
           return rng;
         };
@@ -12722,6 +12746,611 @@ function recordPass(category, description) {
     recordPass(
       '改善2-6 施設マスター急減警告の安全Slack送信（応答本文・例外詳細非出力）',
       '急減警告でSlackがHTTP 500応答本文や例外を返してもログに応答本文・例外メッセージ・スタックを出さず、通知内容は件数と状態（ABORTED_SUDDEN_DROP）のみで施設名を含まないこと'
+    );
+  }
+}
+
+// ============================================================================
+// 4-21. 改善対応第3回: マニュアル医師人数表記・一括実行バッチ更新・重複/競合判定順（3-1〜3-3）
+// ============================================================================
+{
+  const santeConfigB3 = vm.runInContext('SANTE_CONFIG', sandbox);
+  const S_B3 = santeConfigB3.COLUMN_SYNC_STATUS;
+
+  // --------------------------------------------------------------------------
+  // 3-1. マニュアルの担当医師説明行から固定内訳「常勤7名＋非常勤6名」を除去し設定人数へ動的追従
+  // --------------------------------------------------------------------------
+  {
+    const origDoctors = santeConfigB3.KINTONE.OUR_DOCTOR_OPTIONS;
+    try {
+      const rowsDefault = sandbox.buildManualSheetRows();
+      const docRowDefault = rowsDefault.find((r) => String(r.colA) === '14行目: 担当医師');
+      assert(docRowDefault, 'buildManualSheetRows に「14行目: 担当医師」行が存在すること');
+      assert(
+        !docRowDefault.colB.includes('常勤') && !docRowDefault.colB.includes('非常勤'),
+        '担当医師の説明行に手書きの常勤・非常勤内訳が含まれないこと'
+      );
+      assert(
+        docRowDefault.colB.includes(`現役${origDoctors.length}名のプルダウン。`),
+        `担当医師の説明行に「現役${origDoctors.length}名のプルダウン。」が含まれること`
+      );
+
+      // 設定の医師配列を差し替えた場合も表示人数が差し替え後の人数に追従すること
+      santeConfigB3.KINTONE.OUR_DOCTOR_OPTIONS = [
+        'ダミー医師1',
+        'ダミー医師2',
+        'ダミー医師3',
+        'ダミー医師4',
+        'ダミー医師5',
+      ];
+      const rowsCustom = sandbox.buildManualSheetRows();
+      const docRowCustom = rowsCustom.find((r) => String(r.colA) === '14行目: 担当医師');
+      assert(
+        docRowCustom && docRowCustom.colB.includes('現役5名のプルダウン。'),
+        '設定の医師数を5名へ差し替えたとき「現役5名のプルダウン。」に自動追従すること'
+      );
+      assert(
+        !docRowCustom.colB.includes('常勤') && !docRowCustom.colB.includes('非常勤'),
+        '差し替え後も常勤・非常勤の固定内訳が含まれないこと'
+      );
+    } finally {
+      santeConfigB3.KINTONE.OUR_DOCTOR_OPTIONS = origDoctors;
+    }
+
+    recordPass(
+      '改善3-1 マニュアル担当医師説明行の手書き内訳除去と設定医師数への動的追従',
+      'buildManualSheetRows()の担当医師説明行に常勤・非常勤の手書き内訳がなく、現役N名のプルダウン表示がSANTE_CONFIG.KINTONE.OUR_DOCTOR_OPTIONSの人数に動的追従すること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 3-2. 一括実行 Step 2 / Step 3 のチャンク成功後入力シート更新を一括バッチ書き込み化
+  // --------------------------------------------------------------------------
+  {
+    const setInputColB3 = (sheet, colNum, o) => {
+      const vals = [
+        [o.status !== undefined ? o.status : S_B3.PENDING],   // 4行目
+        [o.visitDate || ''],                                   // 5行目
+        [o.patientId || ''],                                   // 6行目
+        [o.patientName || ''],                                 // 7行目
+        [o.phase || ''],                                       // 8行目
+        [o.visitType || '外来'],                               // 9行目
+        [o.facilityName || ''],                                // 10行目
+        [o.facilityDept || '内科'],                            // 11行目
+        [o.facilityDoctor || 'ダミー医師A'],                   // 12行目
+        [o.ourDept || '内科'],                                 // 13行目
+        [o.ourDoctor || '大江健介'],                           // 14行目
+        [Boolean(o.needFirstReport)],                          // 15行目
+        [o.reportDocUrl || ''],                                // 16行目
+        [Boolean(o.faxSent)],                                  // 17行目
+        [o.targetRecordInfo || ''],                            // 18行目
+        [o.remarks || ''],                                     // 19行目
+        [o.referralDept || ''],                                // 20行目
+      ];
+      sheet.getRange(4, colNum, 17, 1).setValues(vals);
+    };
+
+    try {
+      // (a) Step 2 (POST): 複数非連続列(C=3, E=5, F=6)を一括更新、中間列D=4は値・メモ・背景すべて不変、書き込み回数は定数回
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ss2 = state.activeSpreadsheet;
+      const input2 = ss2.getSheetByName('紹介・逆紹介入力');
+      const master2 = ss2.getSheetByName('施設マスター');
+      const ledger2 = ss2.getSheetByName(sandbox.getLedgerSheetName());
+      master2.getRange(2, 1, 2, 7).setValues([
+        ['FAC-B3-1', '○○中央病院', 'ダミー住所1', '03-0000-0001', '', '', ''],
+        ['FAC-B3-2', '△△中央病院', 'ダミー住所2', '03-0000-0002', '', '', ''],
+      ]);
+      ledger2.getRange(2, 1, 1, 19).setValues([
+        ['32001', '2026-10-01 09:00:00', '2026-10-01', 'P-3202', 'ダミー後方患者', '前方（紹介・受入）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+      ]);
+
+      // C列(3): 前方（部分一致「中央病院」→完了後もシートに残るので5行目メモ・4行目緑背景・メモ消去を確認可）
+      setInputColB3(input2, 3, {
+        visitDate: '2026-10-10',
+        patientId: 'P-3201',
+        patientName: 'ダミー前方患者C',
+        phase: '前方（紹介・受入）',
+        facilityName: '中央病院',
+      });
+      input2.getRange(4, 3).setNote('消去されるべき事前メモC');
+
+      // D列(4): チャンクに含まれない中間列（送信結果未確認で保護された列 → 値・メモ・背景が変わらないこと）
+      setInputColB3(input2, 4, {
+        status: S_B3.TRANSMISSION_UNCERTAIN,
+        visitDate: '2026-10-10',
+        patientId: 'P-3209',
+        patientName: 'ダミー非対象患者D',
+        phase: '前方（紹介・受入）',
+        facilityName: '○○中央病院',
+      });
+      input2.getRange(4, 4).setBackground('#f4cccc').setNote('非対象4行目メモD');
+      input2.getRange(5, 4).setNote('非対象5行目メモD');
+
+      // E列(5): 消込先あり後方（Step 2 完了時点で「⏳ 返書消込待ち（POST済）」になること）
+      setInputColB3(input2, 5, {
+        visitDate: '2026-10-12',
+        patientId: 'P-3202',
+        patientName: 'ダミー後方患者',
+        phase: '後方（逆紹介・送出）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#32001 (2026-10-01受診分)',
+      });
+      input2.getRange(4, 5).setNote('消去されるべき事前メモE');
+
+      // F列(6): 前方（部分一致「中央病院」→完了後もシートに残る）
+      setInputColB3(input2, 6, {
+        visitDate: '2026-10-11',
+        patientId: 'P-3203',
+        patientName: 'ダミー前方患者F',
+        phase: '前方（紹介・受入）',
+        facilityName: '中央病院',
+      });
+      input2.getRange(4, 6).setNote('消去されるべき事前メモF');
+
+      // Step 2 完了直後に270秒境界で安全中断させ、Step 2 の書き込み結果・回数と E列の消込待ち状態を直接確認
+      let fakeNow2 = 5000000;
+      let step2Active = false;
+      const step2WriteCounts = { setValue: 0, setNote: 0, setBackground: 0, clearNote: 0, setValues: 0, setNotes: 0, setBackgrounds: 0 };
+      const origGetRange2 = input2.getRange.bind(input2);
+      input2.getRange = (...args) => {
+        const rng = origGetRange2(...args);
+        ['setValue', 'setNote', 'setBackground', 'clearNote', 'setValues', 'setNotes', 'setBackgrounds'].forEach((m) => {
+          const origFn = rng[m].bind(rng);
+          rng[m] = (...fnArgs) => {
+            if (step2Active) step2WriteCounts[m]++;
+            return origFn(...fnArgs);
+          };
+        });
+        return rng;
+      };
+      state.kintoneCustomHandler = (url, options) => {
+        if (String((options && options.method) || '').toLowerCase() === 'post') {
+          step2Active = true;
+          fakeNow2 += 280 * 1000; // POST 1チャンク目完了後に270秒境界で中断しStep 3へ進まないようにする
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ ids: ['32101', '32102', '32103'], revisions: ['1', '1', '1'] }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      };
+      const origFlush2 = sandbox.SpreadsheetApp.flush;
+      sandbox.SpreadsheetApp.flush = () => {
+        step2Active = false;
+        return origFlush2();
+      };
+      try {
+        const res2 = sandbox.executeBatchProcess({ ss: ss2, nowFn: () => fakeNow2 });
+        assert.strictEqual(res2.kintonePosted, 3);
+        assert.strictEqual(res2.interrupted, true, 'Step 2直後に安全中断してStep 2結果を検証できること');
+      } finally {
+        sandbox.SpreadsheetApp.flush = origFlush2;
+        input2.getRange = origGetRange2;
+        state.kintoneCustomHandler = null;
+      }
+
+      // 書き込み回数が列数(3列)に比例せず定数回（単一セルAPI 0回、バッチAPIのみ）であること
+      assert.strictEqual(step2WriteCounts.setValue, 0, 'Step 2 onChunkSuccess で列ごとの setValue を使わないこと');
+      assert.strictEqual(step2WriteCounts.setNote, 0, 'Step 2 onChunkSuccess で列ごとの setNote を使わないこと');
+      assert.strictEqual(step2WriteCounts.setBackground, 0, 'Step 2 onChunkSuccess で列ごとの setBackground を使わないこと');
+      assert.strictEqual(step2WriteCounts.clearNote, 0, 'Step 2 onChunkSuccess で列ごとの clearNote を使わないこと');
+      assert.strictEqual(step2WriteCounts.setValues, 1, 'Step 2 でステータス行 setValues はチャンク1回のみ');
+      assert.strictEqual(step2WriteCounts.setBackgrounds, 1, 'Step 2 でステータス行 setBackgrounds はチャンク1回のみ');
+      assert.strictEqual(step2WriteCounts.setNotes, 2, 'Step 2 で setNotes は5行目・4行目の計2回のみ');
+
+      // C列・F列（通常新規POST完了）
+      assert(input2.getRange(5, 3).getNote().includes('kintone登録済: レコードID #32101'));
+      assert.strictEqual(input2.getRange(4, 3).getValue(), S_B3.SYNCED);
+      assert.strictEqual(input2.getRange(4, 3).getBackground().toLowerCase(), '#d9ead3');
+      assert.strictEqual(input2.getRange(4, 3).getNote(), '');
+      assert(input2.getRange(5, 6).getNote().includes('kintone登録済: レコードID #32103'));
+      assert.strictEqual(input2.getRange(4, 6).getValue(), S_B3.SYNCED);
+      assert.strictEqual(input2.getRange(4, 6).getBackground().toLowerCase(), '#d9ead3');
+      assert.strictEqual(input2.getRange(4, 6).getNote(), '');
+
+      // E列（消込先あり後方 → POST済・返書消込待ち）
+      assert(input2.getRange(5, 5).getNote().includes('kintone登録済: レコードID #32102'));
+      assert.strictEqual(input2.getRange(4, 5).getValue(), S_B3.POSTED_AWAITING_REPLY_PUT);
+      assert.strictEqual(
+        input2.getRange(4, 5).getBackground().toLowerCase(),
+        String(sandbox.getInputStatusCellBackground(S_B3.POSTED_AWAITING_REPLY_PUT) || '').toLowerCase()
+      );
+      assert.strictEqual(input2.getRange(4, 5).getNote(), '');
+
+      // 中間列 D列(4) は値・メモ・背景色が一切変わっていないこと
+      assert.strictEqual(input2.getRange(4, 4).getValue(), S_B3.TRANSMISSION_UNCERTAIN);
+      assert.strictEqual(input2.getRange(4, 4).getBackground().toLowerCase(), '#f4cccc');
+      assert.strictEqual(input2.getRange(4, 4).getNote(), '非対象4行目メモD');
+      assert.strictEqual(input2.getRange(5, 4).getNote(), '非対象5行目メモD');
+
+      // (b) Step 3 (PUT): 複数非連続列(C=3, E=5)を一括更新、中間列D=4は値・メモ・背景すべて不変、書き込み回数は定数回
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ss3 = state.activeSpreadsheet;
+      const input3 = ss3.getSheetByName('紹介・逆紹介入力');
+      const master3 = ss3.getSheetByName('施設マスター');
+      const ledger3 = ss3.getSheetByName(sandbox.getLedgerSheetName());
+      master3.getRange(2, 1, 2, 7).setValues([
+        ['FAC-B3-1', '○○中央病院', 'ダミー住所1', '03-0000-0001', '', '', ''],
+        ['FAC-B3-2', '△△中央病院', 'ダミー住所2', '03-0000-0002', '', '', ''],
+      ]);
+      ledger3.getRange(2, 1, 2, 19).setValues([
+        ['32201', '2026-10-01 09:00:00', '2026-10-01', 'P-3221', 'ダミー返書患者C', '前方（紹介・受入）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+        ['32202', '2026-10-02 09:00:00', '2026-10-02', 'P-3222', 'ダミー返書患者E', '前方（紹介・受入）', '外来', 'FAC-B3-2', '△△中央病院', '内科', 'ダミー医師B', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+      ]);
+
+      // C列(3)とE列(5)は施設名「中央病院」(partial)にして完了後もシートに残して確認可能にする
+      setInputColB3(input3, 3, {
+        visitDate: '2026-10-15',
+        patientId: 'P-3221',
+        patientName: 'ダミー返書患者C',
+        phase: '返書（経過・結果報告）',
+        facilityName: '中央病院',
+        targetRecordInfo: 'kintone#32201 (2026-10-01受診分)',
+      });
+      input3.getRange(18, 3).setNote('事前18行目メモC').setBackground('#fff2cc');
+      input3.getRange(4, 3).setNote('消去対象4行目メモC');
+
+      // D列(4): チャンクに含まれない中間列
+      setInputColB3(input3, 4, {
+        status: S_B3.TRANSMISSION_UNCERTAIN,
+        visitDate: '2026-10-15',
+        patientId: 'P-3229',
+        patientName: 'ダミー非対象患者D3',
+        phase: '返書（経過・結果報告）',
+        facilityName: '中央病院',
+        targetRecordInfo: 'kintone#99999 (2026-10-01受診分)',
+      });
+      input3.getRange(4, 4).setBackground('#f4cccc').setNote('非対象4行目メモD3');
+      input3.getRange(18, 4).setBackground('#cfe2f3').setNote('非対象18行目メモD3');
+
+      setInputColB3(input3, 5, {
+        visitDate: '2026-10-16',
+        patientId: 'P-3222',
+        patientName: 'ダミー返書患者E',
+        phase: '返書（経過・結果報告）',
+        facilityName: '中央病院',
+        targetRecordInfo: 'kintone#32202 (2026-10-02受診分)',
+      });
+      input3.getRange(18, 5).setNote('事前18行目メモE').setBackground('#fff2cc');
+      input3.getRange(4, 5).setNote('消去対象4行目メモE');
+
+      let step3Active = false;
+      const step3WriteCounts = { setValue: 0, setNote: 0, setBackground: 0, clearNote: 0, setValues: 0, setNotes: 0, setBackgrounds: 0 };
+      const origGetRange3 = input3.getRange.bind(input3);
+      input3.getRange = (...args) => {
+        const rng = origGetRange3(...args);
+        ['setValue', 'setNote', 'setBackground', 'clearNote', 'setValues', 'setNotes', 'setBackgrounds'].forEach((m) => {
+          const origFn = rng[m].bind(rng);
+          rng[m] = (...fnArgs) => {
+            if (step3Active) step3WriteCounts[m]++;
+            return origFn(...fnArgs);
+          };
+        });
+        return rng;
+      };
+      state.kintoneCustomHandler = (url, options, parsedPayload) => {
+        if (String((options && options.method) || '').toLowerCase() === 'put') {
+          step3Active = true;
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                records: ((parsedPayload && parsedPayload.records) || []).map((r) => ({ id: String(r.id), revision: '2' })),
+              }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      };
+      const origFlush3 = sandbox.SpreadsheetApp.flush;
+      sandbox.SpreadsheetApp.flush = () => {
+        step3Active = false;
+        return origFlush3();
+      };
+      try {
+        const res3 = sandbox.executeBatchProcess({ ss: ss3 });
+        assert.strictEqual(res3.kintonePutUpdated, 2);
+      } finally {
+        sandbox.SpreadsheetApp.flush = origFlush3;
+        input3.getRange = origGetRange3;
+        state.kintoneCustomHandler = null;
+      }
+
+      assert.strictEqual(step3WriteCounts.setValue, 0);
+      assert.strictEqual(step3WriteCounts.setNote, 0);
+      assert.strictEqual(step3WriteCounts.setBackground, 0);
+      assert.strictEqual(step3WriteCounts.clearNote, 0);
+      assert.strictEqual(step3WriteCounts.setValues, 1);
+      assert.strictEqual(step3WriteCounts.setNotes, 2, 'Step 3 で setNotes は18行目・4行目の計2回のみ');
+      assert.strictEqual(step3WriteCounts.setBackgrounds, 2, 'Step 3 で setBackgrounds は18行目・4行目の計2回のみ');
+
+      // C列(3)・E列(5)（partial かつ D列残存のため左詰めされても C=3, D=4, E=5 のまま残存）
+      [3, 5].forEach((col, i) => {
+        const expectedId = i === 0 ? '32201' : '32202';
+        const expectedPrev = i === 0 ? '事前18行目メモC' : '事前18行目メモE';
+        const note18 = input3.getRange(18, col).getNote();
+        assert(note18.includes(expectedPrev) && note18.includes(`[消込完了] kintone#${expectedId}`), `col ${col} の18行目に[消込完了]が追記されること`);
+        assert.strictEqual(input3.getRange(18, col).getBackground(), '', `col ${col} の18行目背景色が外れること`);
+        assert.strictEqual(input3.getRange(4, col).getValue(), S_B3.SYNCED);
+        assert.strictEqual(input3.getRange(4, col).getBackground().toLowerCase(), '#d9ead3');
+        assert.strictEqual(input3.getRange(4, col).getNote(), '');
+      });
+      // 中間列 D列(4) は値・メモ・背景色が一切変わっていないこと
+      assert.strictEqual(input3.getRange(4, 4).getValue(), S_B3.TRANSMISSION_UNCERTAIN);
+      assert.strictEqual(input3.getRange(4, 4).getBackground().toLowerCase(), '#f4cccc');
+      assert.strictEqual(input3.getRange(4, 4).getNote(), '非対象4行目メモD3');
+      assert.strictEqual(input3.getRange(18, 4).getBackground().toLowerCase(), '#cfe2f3');
+      assert.strictEqual(input3.getRange(18, 4).getNote(), '非対象18行目メモD3');
+
+      // (c) バッチ反映途中で例外が起きたとき「送信結果未確認」になること（Step 2 setNotes 失敗）
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ssErr = state.activeSpreadsheet;
+      const inputErr = ssErr.getSheetByName('紹介・逆紹介入力');
+      const masterErr = ssErr.getSheetByName('施設マスター');
+      masterErr.getRange(2, 1, 1, 7).setValues([['FAC-B3-1', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', '']]);
+      setInputColB3(inputErr, 3, {
+        visitDate: '2026-10-18',
+        patientId: 'P-3299',
+        patientName: 'ダミー例外患者',
+        phase: '前方（紹介・受入）',
+        facilityName: '○○中央病院',
+      });
+      let failOnceNotes = true;
+      const origGetRangeErr = inputErr.getRange.bind(inputErr);
+      inputErr.getRange = (...args) => {
+        const rng = origGetRangeErr(...args);
+        const origSetNotes = rng.setNotes.bind(rng);
+        rng.setNotes = (m) => {
+          if (failOnceNotes && args[0] === 5) {
+            failOnceNotes = false;
+            throw new Error('Simulated batch setNotes failure');
+          }
+          return origSetNotes(m);
+        };
+        return rng;
+      };
+      state.kintoneCustomHandler = (url, options) => {
+        if (String((options && options.method) || '').toLowerCase() === 'post') {
+          return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ids: ['32999'], revisions: ['1'] }) };
+        }
+        return { getResponseCode: () => 200, getContentText: () => '{}' };
+      };
+      let caughtBatchErr = null;
+      try {
+        sandbox.executeBatchProcess({ ss: ssErr });
+      } catch (e) {
+        caughtBatchErr = e;
+      } finally {
+        inputErr.getRange = origGetRangeErr;
+        state.kintoneCustomHandler = null;
+      }
+      assert(caughtBatchErr && caughtBatchErr.isPostSendReflectionError, 'バッチ反映途中エラーで送信後反映例外が送出されること');
+      assert.strictEqual(inputErr.getRange(4, 3).getValue(), S_B3.TRANSMISSION_UNCERTAIN, '対象列が送信結果未確認になること');
+    } finally {
+      state.kintoneCustomHandler = null;
+    }
+
+    recordPass(
+      '改善3-2 一括実行Step2/Step3チャンク成功後のバッチ書き込み化・非対象列保護・途中失敗時未確認化',
+      'Step2/Step3ともバッチAPIで定数回書き込みし、結果（値・メモ・背景・消込待ち・[消込完了]）が従来と同一、中間非対象列が無変更、反映途中エラー時は送信結果未確認となること'
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // 3-3. 一括実行 Step 0 で重複チェックを同一消込先ID競合チェックより先に実施
+  // --------------------------------------------------------------------------
+  {
+    const setColB3_3 = (sheet, colNum, o) => {
+      const vals = [
+        [o.status !== undefined ? o.status : S_B3.PENDING],
+        [o.visitDate || ''],
+        [o.patientId || ''],
+        [o.patientName || ''],
+        [o.phase || ''],
+        [o.visitType || '外来'],
+        [o.facilityName || ''],
+        [o.facilityDept || '内科'],
+        [o.facilityDoctor || 'ダミー医師A'],
+        [o.ourDept || '内科'],
+        [o.ourDoctor || '大江健介'],
+        [false],
+        [''],
+        [false],
+        [o.targetRecordInfo || ''],
+        [o.remarks || ''],
+        [o.referralDept || ''],
+      ];
+      sheet.getRange(4, colNum, 17, 1).setValues(vals);
+    };
+
+    try {
+      // (a) 左が重複停止の後方、右が同じ消込先IDを指す正常な返書 → 右は競合停止にならず正常消込される
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ssA = state.activeSpreadsheet;
+      const inputA = ssA.getSheetByName('紹介・逆紹介入力');
+      const masterA = ssA.getSheetByName('施設マスター');
+      const ledgerA = ssA.getSheetByName(sandbox.getLedgerSheetName());
+      masterA.getRange(2, 1, 1, 7).setValues([
+        ['FAC-B3-1', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+      ]);
+      ledgerA.getRange(2, 1, 2, 19).setValues([
+        // 3301: 未返書前方（消込先）
+        ['3301', '2026-10-01 09:00:00', '2026-10-01', 'P-3301', 'ダミー重複競合患者', '前方（紹介・受入）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+        // 3302: すでに登録済みの後方（左列 C列と完全重複）
+        ['3302', '2026-10-10 09:00:00', '2026-10-10', 'P-3301', 'ダミー重複競合患者', '後方（逆紹介・送出）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '対象外', '', '', '不要', '', ''],
+      ]);
+
+      // C列(3): 重複停止になる後方（同じ消込先 kintone#3301 を持つ）
+      setColB3_3(inputA, 3, {
+        visitDate: '2026-10-10',
+        patientId: 'P-3301',
+        patientName: 'ダミー重複競合患者',
+        phase: '後方（逆紹介・送出）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3301 (2026-10-01受診分)',
+      });
+      // D列(4): 同じ消込先 kintone#3301 を指す正常な返書
+      setColB3_3(inputA, 4, {
+        visitDate: '2026-10-12',
+        patientId: 'P-3301',
+        patientName: 'ダミー重複競合患者',
+        phase: '返書（経過・結果報告）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3301 (2026-10-01受診分)',
+      });
+
+      const putIdsA = [];
+      state.kintoneCustomHandler = (url, options, parsedPayload) => {
+        const m = String((options && options.method) || '').toLowerCase();
+        if (m === 'put') {
+          ((parsedPayload && parsedPayload.records) || []).forEach((r) => putIdsA.push(String(r.id)));
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                records: ((parsedPayload && parsedPayload.records) || []).map((r) => ({ id: String(r.id), revision: '2' })),
+              }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ids: ['99999'], revisions: ['1'] }) };
+      };
+      const resA = sandbox.executeBatchProcess({ ss: ssA });
+      assert.strictEqual(resA.kintonePosted, 0, '重複停止の左列(後方)はPOSTされないこと');
+      assert.strictEqual(resA.kintonePutUpdated, 1, '右列の正常な返書は競合停止にならず消込PUTされること');
+      assert.deepStrictEqual(putIdsA, ['3301']);
+      assert(
+        String(inputA.getRange(4, 3).getValue()).startsWith(S_B3.DUPLICATE_PREFIX),
+        '左列は重複停止のままシートに残ること'
+      );
+      assert.strictEqual(inputA.getRange(4, 4).getValue(), '', '正常に消込完了した右列はクリアされていること');
+      assert.strictEqual(ledgerA.getRange(2, 14).getValue(), '作成・送付完了');
+      assert.strictEqual(ledgerA.getRange(2, 15).getValue(), '2026-10-12');
+
+      // (b) 両方とも重複でない2列が同じ消込先IDを指すとき → これまでどおり右が競合停止になる
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ssB = state.activeSpreadsheet;
+      const inputB = ssB.getSheetByName('紹介・逆紹介入力');
+      const masterB = ssB.getSheetByName('施設マスター');
+      const ledgerB = ssB.getSheetByName(sandbox.getLedgerSheetName());
+      masterB.getRange(2, 1, 1, 7).setValues([
+        ['FAC-B3-1', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+      ]);
+      ledgerB.getRange(2, 1, 1, 19).setValues([
+        ['3305', '2026-10-01 09:00:00', '2026-10-01', 'P-3305', 'ダミー通常競合患者', '前方（紹介・受入）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+      ]);
+      setColB3_3(inputB, 3, {
+        visitDate: '2026-10-11',
+        patientId: 'P-3305',
+        patientName: 'ダミー通常競合患者',
+        phase: '後方（逆紹介・送出）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3305 (2026-10-01受診分)',
+      });
+      setColB3_3(inputB, 4, {
+        visitDate: '2026-10-13',
+        patientId: 'P-3305',
+        patientName: 'ダミー通常競合患者',
+        phase: '返書（経過・結果報告）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3305 (2026-10-01受診分)',
+      });
+      const putIdsB = [];
+      state.kintoneCustomHandler = (url, options, parsedPayload) => {
+        const m = String((options && options.method) || '').toLowerCase();
+        if (m === 'put') {
+          ((parsedPayload && parsedPayload.records) || []).forEach((r) => putIdsB.push(String(r.id)));
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                records: ((parsedPayload && parsedPayload.records) || []).map((r) => ({ id: String(r.id), revision: '2' })),
+              }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ids: ['3309'], revisions: ['1'] }) };
+      };
+      const resB = sandbox.executeBatchProcess({ ss: ssB });
+      assert.strictEqual(resB.kintonePosted, 1, '重複でない左列(後方)はPOSTされること');
+      assert.strictEqual(resB.kintonePutUpdated, 1, '左列のみPUTされ右列は競合停止で二重PUTされないこと');
+      assert.deepStrictEqual(putIdsB, ['3305']);
+      // 完了した左列クリア後、競合停止の右列が左詰めされてC列に残っていること
+      assert(
+        String(inputB.getRange(4, 3).getValue()).startsWith(S_B3.TARGET_ID_CONFLICT_PREFIX),
+        '両方非重複で同一消込先IDを指すとき右列が競合停止になること'
+      );
+
+      // (c) 🔓 重複確認済の列でも競合チェックがバイパスされないこと
+      state.activeSpreadsheet = new MockSpreadsheet();
+      sandbox.setupAllSheets();
+      const ssC = state.activeSpreadsheet;
+      const inputC = ssC.getSheetByName('紹介・逆紹介入力');
+      const masterC = ssC.getSheetByName('施設マスター');
+      const ledgerC = ssC.getSheetByName(sandbox.getLedgerSheetName());
+      masterC.getRange(2, 1, 1, 7).setValues([
+        ['FAC-B3-1', '○○中央病院', 'ダミー住所', '03-0000-0001', '', '', ''],
+      ]);
+      ledgerC.getRange(2, 1, 2, 19).setValues([
+        ['3306', '2026-10-01 09:00:00', '2026-10-01', 'P-3306', 'ダミー解除競合患者', '前方（紹介・受入）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '未作成', '', '', '不要', '', '内科'],
+        ['3307', '2026-10-10 09:00:00', '2026-10-10', 'P-3306', 'ダミー解除競合患者', '後方（逆紹介・送出）', '外来', 'FAC-B3-1', '○○中央病院', '内科', 'ダミー医師A', '内科', '大江健介', '対象外', '', '', '不要', '', ''],
+      ]);
+      // 左(C列): 正常な返書（kintone#3306）
+      setColB3_3(inputC, 3, {
+        visitDate: '2026-10-11',
+        patientId: 'P-3306',
+        patientName: 'ダミー解除競合患者',
+        phase: '返書（経過・結果報告）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3306 (2026-10-01受診分)',
+      });
+      // 右(D列): 🔓 重複確認済（有効ハッシュ付き）の後方で同じ kintone#3306 を指す → 競合チェックで必ず停止すること
+      setColB3_3(inputC, 4, {
+        status: S_B3.DUPLICATE_UNLOCKED,
+        visitDate: '2026-10-10',
+        patientId: 'P-3306',
+        patientName: 'ダミー解除競合患者',
+        phase: '後方（逆紹介・送出）',
+        facilityName: '○○中央病院',
+        targetRecordInfo: 'kintone#3306 (2026-10-01受診分)',
+      });
+      const unlockedCols = sandbox.readAllInputColumns(inputC);
+      const col4Hash = sandbox.computeColumnDuplicateFingerprint(unlockedCols[1]);
+      inputC.getRange(4, 4).setNote(sandbox.buildUnlockNote(col4Hash));
+
+      const putIdsC = [];
+      state.kintoneCustomHandler = (url, options, parsedPayload) => {
+        const m = String((options && options.method) || '').toLowerCase();
+        if (m === 'put') {
+          ((parsedPayload && parsedPayload.records) || []).forEach((r) => putIdsC.push(String(r.id)));
+          return {
+            getResponseCode: () => 200,
+            getContentText: () =>
+              JSON.stringify({
+                records: ((parsedPayload && parsedPayload.records) || []).map((r) => ({ id: String(r.id), revision: '2' })),
+              }),
+          };
+        }
+        return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ ids: ['3310'], revisions: ['1'] }) };
+      };
+      const resC = sandbox.executeBatchProcess({ ss: ssC });
+      assert.strictEqual(resC.kintonePutUpdated, 1, '左の正常返書のみPUTされること');
+      assert.strictEqual(resC.kintonePosted, 0, '🔓重複確認済の右列は競合停止になるためPOST/PUTされないこと');
+      assert.deepStrictEqual(putIdsC, ['3306']);
+      assert(
+        String(inputC.getRange(4, 3).getValue()).startsWith(S_B3.TARGET_ID_CONFLICT_PREFIX),
+        '🔓重複確認済でも同一消込先ID競合チェックがバイパスされないこと'
+      );
+    } finally {
+      state.kintoneCustomHandler = null;
+    }
+
+    recordPass(
+      '改善3-3 一括実行Step0の重複チェック先行化（重複停止後方による誤競合防止）',
+      '左列が重複停止の後方でも右列の同じ消込先の正常返書が競合停止にならず、両方非重複の同一消込先および🔓重複確認済列では従来どおり競合チェックが働くこと'
     );
   }
 }
